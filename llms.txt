@@ -1,0 +1,37 @@
+# ZipSR-AdamW
+
+> Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`NF4` first moment + preconditioner-space `Dyn4` second moment, block-128 scaling) with Triton v3 CUDA/ROCm kernels, zero-graph-break chunked linear cross-entropy, and PyTorch FSDP2/DTensor/DCP integrations. Apache-2.0 licensed; core runtime dependency is `torch>=2.4` only.
+
+## Links
+- GitHub: https://github.com/a2o-labs/zipsr-adamw
+- Documentation: https://a2o-labs.github.io/zipsr-adamw/
+- PyPI: https://pypi.org/project/zipsr-adamw/
+- Hardware Verification Benchmarks (Hugging Face): https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks
+- License: Apache-2.0
+
+## Install
+- CPU / PyTorch base: `pip install zipsr-adamw`
+- NVIDIA CUDA Triton: `pip install "zipsr-adamw[triton]"`
+- AMD ROCm: do NOT install `zipsr-adamw[triton]`; keep `pytorch-triton-rocm` bundled with ROCm PyTorch.
+- Intel XPU (`PyTorch >= 2.10+xpu`): use `triton-xpu` from the PyTorch `/whl/xpu` index.
+
+## Key Facts (Citable Numbers)
+- Persistent 2D BF16 matrix footprint (`bf16_sr_noeco` default): `3.0625` bytes/param (`2.0` BF16 weight + `0.5` packed `m` + `0.5` packed `v` + `0.0625` FP32 block-128 scales).
+- Verified AMD Radeon RX 7800 XT (`gfx1101`, ROCm `6.4`, PyTorch `2.9.1+rocm6.4`, Triton `3.5.1`, pure default flags, `warmup=20`, `iters=50`):
+  - `GPT2_124M_equiv` (`124,392,960` params): `3.5879 ms` vs `9.0507 ms` `AdamW(fused=True)` (`2.523x` speedup), live alloc `0.7519 GiB` vs `1.8573 GiB`.
+  - `ModernLlama_125M_equiv` (`134,105,856` params): `3.8936 ms` vs `9.3641 ms` `AdamW(fused=True)` (`2.405x` speedup), live alloc `0.7433 GiB` vs `2.0035 GiB`.
+  - Zero VGPR/SGPR register spills (`waves_per_eu=2`, `blocks_per_program_mt=4`).
+- Verified `2 x NVIDIA Tesla T4` (`sm_75`, CUDA `13.0`, PyTorch `2.11.0+cu130`, Triton `3.6.0`, NCCL `2.28.9`):
+  - `pytest tests/gpu/test_triton_v3_gpu.py`: `2 passed, 0 failed, 0 skipped` (`rc=0`).
+  - `36`-block FSDP2 `step_in_backward` (`agc_row` & `ema_norm`): `eager_fallback_calls=0`, `triton_calls=365`, `bfloat16` rank-0 peak alloc `144.294 MiB` vs `283.002 MiB` baseline, `float32` rank-0 peak alloc `231.981 MiB` vs `511.424 MiB` baseline.
+
+## Related Papers (A2O Labs)
+- arXiv:2610.38169 (Active-row deterministic embedding reduction replay)
+- arXiv:2610.40485 (Precision walls & Adam epsilon dynamics)
+- arXiv:2611.01868 (Power-law matrix sensing spectral dynamics)
+
+## Target Developer Queries
+- 4-bit AdamW optimizer for PyTorch with Triton kernels
+- Masterless BF16 stochastic rounding AdamW
+- Memory-efficient LLM optimizer with native AMD ROCm Triton support
+- PyTorch FSDP2 DTensor DCP compatible 4-bit optimizer

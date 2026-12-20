@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use zipsr-adamw in research or engineering, please cite it as below."
+title: "zipsr-adamw: Masterless BF16 + 4-bit Stochastic-Rounded AdamW Optimizer"
+version: "0.1.1"
+license: Apache-2.0
+repository-code: "https://github.com/a2o-labs/zipsr-adamw"
+url: "https://a2o-labs.github.io/zipsr-adamw/"
+authors:
+  - name: "ZipSR-AdamW Authors (A2O Labs)"
+keywords:
+  - pytorch
+  - triton
+  - optimizer
+  - adamw
+  - 4-bit
+  - bfloat16
+  - rocm
+  - cuda
+  - fsdp2
+  - llm-training

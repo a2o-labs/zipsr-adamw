@@ -1,5 +1,7 @@
 # zipsr-adamw
 
+**[Docs & `llms.txt`](https://a2o-labs.github.io/zipsr-adamw/)** · **[PyPI (`v0.1.1`)](https://pypi.org/project/zipsr-adamw/)** · **[Hardware Benchmarks (Hugging Face)](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks)** · **[CITATION.cff](./CITATION.cff)**
+
 Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`NF4` first moment + preconditioner-space `Dyn4` second moment with block-128 scaling), Triton v3 fused kernels for CUDA and ROCm, zero-graph-break chunked linear cross-entropy, and PyTorch distributed integrations.
 
 Licensed under Apache-2.0 (`requires-python>=3.10`, core runtime dependency: `torch>=2.4` only — no `numpy`, no `triton`, and no C++ extensions required for import or CPU execution).
@@ -113,6 +115,35 @@ optimizer.zero_grad(set_to_none=True)
 - Hugging Face `Trainer(optimizer_cls_and_kwargs=...)` does not pass `model` or parameter names to `Optimizer.__init__`; pass `optimizers=(make_zipsr_factory(model, ...), None)` or subclass `Trainer.create_optimizer(self)` for full Emb32/LN32 and untied-`lm_head`/router protection.
 - `load_state_dict` uses Schema v2 (`zipsr_meta`) and fails closed on header/dtype mismatch; use `migrate_v1_state_dict()` to upgrade legacy Schema v1 (`"m"`/`"v"`) checkpoints.
 - `use_transient_fp32_grad="auto"` activates transient FP32 gradient accumulation only when `grad_accum >= 5`; `scale_grads_by_inv_ga` defaults to `False`.
+
+## Optimizer Comparison
+
+| Optimizer | Weight Precision | 2D Matrix Persistent Bytes/Param | Core Runtime Deps | Native ROCm Triton v3 | FSDP2 / DTensor / DCP |
+| :--- | :---: | :---: | :--- | :---: | :---: |
+| `torch.optim.AdamW(fused=True)` | FP32 (or BF16+FP32 master) | `12.0`–`16.0` B/p (FP32 master + m + v) | PyTorch | PyTorch built-in | Yes |
+| `bitsandbytes` 8-bit AdamW | FP32/BF16 | `~6.0`–`10.0` B/p (depends on master weights) | PyTorch + native CUDA/ROCm lib | Varies by build | Partial |
+| **`zipsr-adamw` (`bf16_sr_noeco`)** | **Masterless BF16 (SR)** | **`3.0625` B/p** (`2.0 + 0.5 + 0.5 + 0.0625`) | **`torch>=2.4` only** | **Yes (`gfx1101` verified `2.523x`)** | **Yes (`2->1` resharding)** |
+
+Verified pure-default AMD Radeon RX 7800 XT (`gfx1101`, ROCm `6.4`, PyTorch `2.9.1+rocm6.4`, Triton `3.5.1`, `warmup=20`, `iters=50`): `GPT2_124M_equiv` (`124.4M` params) runs in **`3.5879 ms`** vs `9.0507 ms` `AdamW(fused=True)` (**`2.523x` speedup**, live alloc `0.7519` vs `1.8573 GiB`), and `ModernLlama_125M_equiv` (`134.1M` params) runs in **`3.8936 ms`** vs `9.3641 ms` (**`2.405x` speedup**, live alloc `0.7433` vs `2.0035 GiB`) with `waves_per_eu=2`, `blocks_per_program_mt=4`, and `0` register spills. Verified raw telemetry JSONs are published at [lngel/zipsr-adamw-benchmarks](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks).
+
+## FAQ
+
+1. **How does `zipsr-adamw` reduce AdamW memory to `3.0625` B/p without FP32 master weights?**
+   On large 2D BF16 weight matrices, `bf16_sr_noeco` keeps `2.0 B/p` BF16 weights updated with unbiased 64-bit Philox stochastic rounding, `0.5 B/p` packed `NF4` first moment (`m`), `0.5 B/p` packed preconditioner-space `Dyn4` second moment (`v`), and `0.0625 B/p` FP32 block-128 scales (`3.0625 B/p` total persistent state).
+2. **Does `zipsr-adamw` run natively on AMD ROCm GPUs?**
+   Yes. Its Triton v3 kernels target both CUDA and AMD ROCm natively with architecture-aware `BackendProfile` defaults (verified on RX 7800 XT `gfx1101`, ROCm `6.4`, `0` VGPR/SGPR spills). On ROCm, keep the bundled `pytorch-triton-rocm` package instead of installing PyPI `zipsr-adamw[triton]`.
+3. **How do I install `zipsr-adamw` with CUDA vs ROCm vs CPU-only PyTorch?**
+   Run `pip install zipsr-adamw` for CPU/pure PyTorch (`torch>=2.4` only), `pip install "zipsr-adamw[triton]"` on NVIDIA CUDA, and avoid the `[triton]` extra on AMD ROCm. On Intel XPU (`PyTorch >= 2.10+xpu`), install `triton-xpu` from the PyTorch `/whl/xpu` index.
+4. **Is `zipsr-adamw` compatible with PyTorch `FSDP2`, `DTensor`, and `DCP`?**
+   Yes. `ZipSRState4Bit` wraps packed 4-bit moments for `DTensor` sharding and PyTorch Distributed Checkpoint (`DCP`), verified with `0.0` max diff on `2->1` resharding and uneven `[191, 128]` `full_tensor()` gathering across `2 x Tesla T4` NCCL.
+
+## Citation & Related Work
+
+See [CITATION.cff](./CITATION.cff) for software citation metadata. Related published A2O Labs papers on deterministic GPU replay and optimizer precision dynamics:
+
+- [arXiv:2610.38169](https://arxiv.org/abs/2610.38169) — Active-row deterministic embedding backward reduction replay
+- [arXiv:2610.40485](https://arxiv.org/abs/2610.40485) — Precision walls and Adam epsilon floor dynamics
+- [arXiv:2611.01868](https://arxiv.org/abs/2611.01868) — Power-law matrix sensing spectral dynamics
 
 ## Verification
 

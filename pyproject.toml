@@ -19,16 +19,30 @@ keywords = [
     "stochastic-rounding",
     "triton",
     "bf16",
+    "bfloat16",
     "distributed",
+    "rocm",
+    "cuda",
+    "fsdp2",
+    "dtensor",
+    "llm-training",
+    "chunked-cross-entropy",
+    "masterless",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
 ]
 dependencies = [
     "torch>=2.4",
@@ -36,7 +50,9 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/a2o-labs/zipsr-adamw"
+Documentation = "https://a2o-labs.github.io/zipsr-adamw/"
 Repository = "https://github.com/a2o-labs/zipsr-adamw"
+Benchmarks = "https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks"
 Issues = "https://github.com/a2o-labs/zipsr-adamw/issues"
 Changelog = "https://github.com/a2o-labs/zipsr-adamw/releases"
 
