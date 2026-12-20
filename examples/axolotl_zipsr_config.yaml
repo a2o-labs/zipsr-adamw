@@ -1,0 +1,34 @@
+# Example Axolotl configuration template for ZipSR-AdamW (Apache-2.0)
+# IMPORTANT (P1-08): `zipsr_adamw_4bit` is NOT in upstream Axolotl's `OptimizerNames` enum.
+# You MUST register a custom optimizer plugin (using `zipsr_adamw.integrations.ZipSROptimizerFactory`)
+# before loading this YAML; otherwise Pydantic config validation will reject `optimizer:`.
+base_model: Qwen/Qwen2.5-3B
+tokenizer_type: AutoTokenizer
+
+sequence_len: 4096
+sample_packing: true
+gradient_checkpointing: true
+bf16: true
+
+# Requires custom Axolotl optimizer plugin registration returning `ZipSROptimizerFactory()(model, args)`
+optimizer: zipsr_adamw_4bit
+lr_scheduler: cosine
+learning_rate: 2.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.05
+
+# Optional kwargs forwarded to `ZipSROptimizerFactory` by the custom plugin
+optimizer_kwargs:
+  mode: bf16_sr_noeco
+  use_cautious: true
+  cautious_2d_only: true
+  emb_state_fp32: false
+  use_l1_lut: true
+  m_nf4_sr: false
+
+micro_batch_size: 2
+gradient_accumulation_steps: 4
+num_epochs: 1
+save_strategy: steps
+save_steps: 100
+output_dir: ./outputs/zipsr-adamw-sft

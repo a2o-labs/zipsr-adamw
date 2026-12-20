@@ -1,0 +1,5 @@
+# Default owners for review routing.
+* @LngelKyo
+/src/zipsr_adamw/kernels/ @LngelKyo
+/src/zipsr_adamw/distributed/ @LngelKyo
+/.github/workflows/ @LngelKyo
