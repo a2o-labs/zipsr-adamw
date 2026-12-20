@@ -32,29 +32,50 @@ from typing import Any
 
 import torch
 
+from .._device import (
+    get_device_module,
+    is_accelerator_tensor,
+    safe_pin_memory,
+)
 from ..optim import ZipSRAdamW, _unwrap_local
 from .state_subclass import ZipSRState4Bit
 
 
-def _pin_if_possible(t: torch.Tensor, *, use_pin_memory: bool) -> torch.Tensor:
+def _pin_if_possible(
+    t: torch.Tensor,
+    *,
+    use_pin_memory: bool,
+    target_device: torch.device | None = None,
+) -> torch.Tensor:
     if t.device.type != "cpu":
         t = t.detach().to(device="cpu")
-    if use_pin_memory and torch.cuda.is_available() and not t.is_pinned():
-        try:
-            return t.pin_memory()
-        except Exception:
-            return t
-    return t
+    return safe_pin_memory(t, device=target_device, enabled=use_pin_memory)
 
 
-def _state_item_to_host(val: Any, *, use_pin_memory: bool, dst_existing: Any = None) -> Any:
+def _state_item_to_host(
+    val: Any,
+    *,
+    use_pin_memory: bool,
+    dst_existing: Any = None,
+    target_device: torch.device | None = None,
+) -> Any:
     if isinstance(val, ZipSRState4Bit):
         if isinstance(dst_existing, ZipSRState4Bit) and dst_existing._shape == val._shape:
-            dst_existing.codes.copy_(val.codes.detach(), non_blocking=val.codes.is_cuda and dst_existing.codes.is_pinned())
-            dst_existing.scale.copy_(val.scale.detach(), non_blocking=val.scale.is_cuda and dst_existing.scale.is_pinned())
+            nb_c = is_accelerator_tensor(val.codes) and dst_existing.codes.is_pinned()
+            nb_s = is_accelerator_tensor(val.scale) and dst_existing.scale.is_pinned()
+            dst_existing.codes.copy_(val.codes.detach(), non_blocking=nb_c)
+            dst_existing.scale.copy_(val.scale.detach(), non_blocking=nb_s)
             return dst_existing
-        codes_cpu = _pin_if_possible(val.codes.detach().to(device="cpu").clone(), use_pin_memory=use_pin_memory)
-        scale_cpu = _pin_if_possible(val.scale.detach().to(device="cpu").clone(), use_pin_memory=use_pin_memory)
+        codes_cpu = _pin_if_possible(
+            val.codes.detach().to(device="cpu").clone(),
+            use_pin_memory=use_pin_memory,
+            target_device=target_device,
+        )
+        scale_cpu = _pin_if_possible(
+            val.scale.detach().to(device="cpu").clone(),
+            use_pin_memory=use_pin_memory,
+            target_device=target_device,
+        )
         return ZipSRState4Bit(
             codes_cpu,
             scale_cpu,
@@ -66,9 +87,13 @@ def _state_item_to_host(val: Any, *, use_pin_memory: bool, dst_existing: Any = N
     if isinstance(val, torch.Tensor):
         v_loc = _unwrap_local(val)
         if isinstance(dst_existing, torch.Tensor) and dst_existing.shape == v_loc.shape and dst_existing.dtype == v_loc.dtype:
-            dst_existing.copy_(v_loc.detach(), non_blocking=v_loc.is_cuda and dst_existing.is_pinned())
+            dst_existing.copy_(v_loc.detach(), non_blocking=is_accelerator_tensor(v_loc) and dst_existing.is_pinned())
             return dst_existing
-        return _pin_if_possible(v_loc.detach().to(device="cpu").clone(), use_pin_memory=use_pin_memory)
+        return _pin_if_possible(
+            v_loc.detach().to(device="cpu").clone(),
+            use_pin_memory=use_pin_memory,
+            target_device=target_device,
+        )
     return val
 
 
@@ -77,6 +102,7 @@ def _state_dict_to_host(
     *,
     use_pin_memory: bool,
     existing: dict[str, Any] | None = None,
+    target_device: torch.device | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in st.items():
@@ -87,7 +113,12 @@ def _state_dict_to_host(
                 out[k] = int(v)
             continue
         prev = existing.get(k) if existing is not None else None
-        out[k] = _state_item_to_host(v, use_pin_memory=use_pin_memory, dst_existing=prev)
+        out[k] = _state_item_to_host(
+            v,
+            use_pin_memory=use_pin_memory,
+            dst_existing=prev,
+            target_device=target_device,
+        )
     return out
 
 
@@ -165,12 +196,17 @@ class CPUOffloadZipSR:
         self.use_pin_memory = bool(pin_memory)
         self.double_buffer = bool(double_buffer)
         self.host_state: dict[torch.Tensor, dict[str, Any]] = {}
-        self._copy_streams: dict[int, tuple[Any, Any]] = {}
+        self._copy_streams: dict[tuple[str, int], tuple[Any, Any]] = {}
 
         # Offload any pre-existing state on the wrapped optimizer immediately.
         if self.base_optimizer.state:
             for p, st in list(self.base_optimizer.state.items()):
-                self.host_state[p] = _state_dict_to_host(st, use_pin_memory=self.use_pin_memory)
+                p_dev = _unwrap_local(p).device
+                self.host_state[p] = _state_dict_to_host(
+                    st,
+                    use_pin_memory=self.use_pin_memory,
+                    target_device=p_dev if p_dev.type != "cpu" else None,
+                )
             self.base_optimizer.state.clear()
             self.base_optimizer._mt_cache.clear()
 
@@ -191,11 +227,13 @@ class CPUOffloadZipSR:
         return self.base_optimizer._transient_grad_overrides
 
     def _get_copy_streams(self, device: torch.device) -> tuple[Any, Any]:
-        idx = int(device.index if device.index is not None else torch.cuda.current_device())
-        pair = self._copy_streams.get(idx)
+        mod = get_device_module(device)
+        idx = int(device.index if device.index is not None else mod.current_device())
+        key = (device.type, idx)
+        pair = self._copy_streams.get(key)
         if pair is None:
-            pair = (torch.cuda.Stream(device=device), torch.cuda.Stream(device=device))
-            self._copy_streams[idx] = pair
+            pair = (mod.Stream(device=device), mod.Stream(device=device))
+            self._copy_streams[key] = pair
         return pair
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
@@ -217,9 +255,18 @@ class CPUOffloadZipSR:
         raw_st = self.base_optimizer._init_param_state(
             p_cpu_view, group, use_fp32_state=use_fp32, capturable=capturable
         )
-        host_st = _state_dict_to_host(raw_st, use_pin_memory=self.use_pin_memory)
+        host_st = _state_dict_to_host(
+            raw_st,
+            use_pin_memory=self.use_pin_memory,
+            target_device=p_local.device if p_local.device.type != "cpu" else None,
+        )
         self.host_state[p] = host_st
         return host_st, True
+
+    @staticmethod
+    def _group_lr_is_zero(group: dict[str, Any]) -> bool:
+        lr = group["lr"]
+        return float(lr.item() if isinstance(lr, torch.Tensor) else lr) == 0.0
 
     def _step_param_cpu(
         self,
@@ -229,50 +276,68 @@ class CPUOffloadZipSR:
         global_idx: int,
         *,
         grad_override: torch.Tensor | None = None,
+        lr_scale: torch.Tensor | None = None,
     ) -> None:
-        host_st, _ = self._ensure_host_state(p, group)
+        capturable = bool(group.get("capturable", self.base_optimizer.capturable))
+        host_st, newly_init = self._ensure_host_state(p, group)
+        if newly_init and not capturable and self._group_lr_is_zero(group):
+            return
         self.base_optimizer.state[p] = host_st
         try:
             self.base_optimizer._step_one_param(
-                p, group, local_idx, global_idx, grad_override=grad_override
+                p, group, local_idx, global_idx, grad_override=grad_override, lr_scale=lr_scale
             )
             self.host_state[p] = self.base_optimizer.state[p]
         finally:
             self.base_optimizer.state.pop(p, None)
 
-    def _step_params_cuda(
+    def _step_params_device(
         self,
-        work_items: list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None]],
+        work_items: list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]],
     ) -> None:
         if not work_items:
             return
+        # Partition by device so double-buffered streams/events never cross devices.
+        by_device: dict[tuple[str, int | None], list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]]] = {}
+        for item in work_items:
+            d = _unwrap_local(item[3]).device
+            by_device.setdefault((d.type, d.index), []).append(item)
+        if len(by_device) > 1:
+            for dev_bucket in by_device.values():
+                self._step_params_device(dev_bucket)
+            return
+
         if not self.double_buffer or len(work_items) == 1:
-            for group, local_idx, global_idx, p, g_ovr in work_items:
+            for group, local_idx, global_idx, p, g_ovr, lr_sc in work_items:
                 p_dev = _unwrap_local(p).device
+                mod = get_device_module(p_dev)
                 capturable = bool(group.get("capturable", self.base_optimizer.capturable))
                 host_st, newly_init = self._ensure_host_state(p, group)
-                if newly_init and not capturable and float(group["lr"].item() if isinstance(group["lr"], torch.Tensor) else group["lr"]) == 0.0:
+                if newly_init and not capturable and self._group_lr_is_zero(group):
                     continue
                 s0, _ = self._get_copy_streams(p_dev)
-                cur_stream = torch.cuda.current_stream(p_dev)
-                with torch.cuda.stream(s0):
+                cur_stream = mod.current_stream(p_dev)
+                with mod.stream(s0):
                     dev_st = _state_dict_to_device(host_st, p_dev, capturable=capturable)
-                    ev_h2d = torch.cuda.Event()
+                    ev_h2d = mod.Event()
                     ev_h2d.record(s0)
                 cur_stream.wait_event(ev_h2d)
                 self.base_optimizer.state[p] = dev_st
                 try:
                     self.base_optimizer._step_one_param(
-                        p, group, local_idx, global_idx, grad_override=g_ovr
+                        p, group, local_idx, global_idx, grad_override=g_ovr, lr_scale=lr_sc
                     )
-                    ev_cmp = torch.cuda.Event()
+                    ev_cmp = mod.Event()
                     ev_cmp.record(cur_stream)
                     s0.wait_event(ev_cmp)
-                    with torch.cuda.stream(s0):
+                    with mod.stream(s0):
                         self.host_state[p] = _state_dict_to_host(
-                            dev_st, use_pin_memory=self.use_pin_memory, existing=host_st
+                            dev_st,
+                            use_pin_memory=self.use_pin_memory,
+                            existing=host_st,
+                            target_device=p_dev,
                         )
-                        ev_d2h = torch.cuda.Event()
+                        ev_d2h = mod.Event()
                         ev_d2h.record(s0)
                     cur_stream.wait_event(ev_d2h)
                 finally:
@@ -280,54 +345,75 @@ class CPUOffloadZipSR:
                     self.base_optimizer._mt_cache.clear()
             return
 
-        # Double-buffered ping-pong H2D prefetch / compute / D2H writeback.
-        first_dev = _unwrap_local(work_items[0][3]).device
+        # Filter zero-LR newly-initialized params before double-buffered prefetch.
+        active_items: list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None, dict[str, Any]]] = []
+        for grp, li, gi, param, govr, lrsc in work_items:
+            cap = bool(grp.get("capturable", self.base_optimizer.capturable))
+            h_st, newly_init = self._ensure_host_state(param, grp)
+            if newly_init and not cap and self._group_lr_is_zero(grp):
+                continue
+            active_items.append((grp, li, gi, param, govr, lrsc, h_st))
+        if not active_items:
+            return
+        if len(active_items) == 1:
+            g0, l0, gl0, p0, go0, ls0, _h0 = active_items[0]
+            self._step_params_device([(g0, l0, gl0, p0, go0, ls0)])
+            return
+
+        # Double-buffered ping-pong H2D prefetch / compute / D2H writeback (single device).
+        first_dev = _unwrap_local(active_items[0][3]).device
+        mod = get_device_module(first_dev)
         streams = self._get_copy_streams(first_dev)
-        cur_stream = torch.cuda.current_stream(first_dev)
+        cur_stream = mod.current_stream(first_dev)
         pending_d2h: list[Any] = [None, None]
         staged: list[tuple[dict[str, Any], dict[str, Any], Any] | None] = [None, None]
 
         def _enqueue_prefetch(idx: int) -> None:
-            grp, _li, _gi, param, _govr = work_items[idx]
+            grp, _li, _gi, param, _govr, _lrsc, h_st = active_items[idx]
             slot = idx & 1
             st_stream = streams[slot]
             p_dev = _unwrap_local(param).device
+            p_mod = get_device_module(p_dev)
             cap = bool(grp.get("capturable", self.base_optimizer.capturable))
-            h_st, _ = self._ensure_host_state(param, grp)
             if pending_d2h[slot] is not None:
                 st_stream.wait_event(pending_d2h[slot])
-            with torch.cuda.stream(st_stream):
+            with p_mod.stream(st_stream):
                 d_st = _state_dict_to_device(h_st, p_dev, capturable=cap)
-                ev_in = torch.cuda.Event()
+                ev_in = p_mod.Event()
                 ev_in.record(st_stream)
             staged[slot] = (h_st, d_st, ev_in)
 
         _enqueue_prefetch(0)
-        for idx, (group, local_idx, global_idx, p, g_ovr) in enumerate(work_items):
+        for idx, (group, local_idx, global_idx, p, g_ovr, lr_sc, _h_st) in enumerate(active_items):
             slot = idx & 1
             item = staged[slot]
             assert item is not None
             host_st, dev_st, ev_h2d = item
             staged[slot] = None
 
+            p_dev = _unwrap_local(p).device
+            p_mod = get_device_module(p_dev)
             cur_stream.wait_event(ev_h2d)
-            if idx + 1 < len(work_items):
+            if idx + 1 < len(active_items):
                 _enqueue_prefetch(idx + 1)
 
             self.base_optimizer.state[p] = dev_st
             try:
                 self.base_optimizer._step_one_param(
-                    p, group, local_idx, global_idx, grad_override=g_ovr
+                    p, group, local_idx, global_idx, grad_override=g_ovr, lr_scale=lr_sc
                 )
-                ev_cmp = torch.cuda.Event()
+                ev_cmp = p_mod.Event()
                 ev_cmp.record(cur_stream)
                 wb_stream = streams[slot]
                 wb_stream.wait_event(ev_cmp)
-                with torch.cuda.stream(wb_stream):
+                with p_mod.stream(wb_stream):
                     self.host_state[p] = _state_dict_to_host(
-                        dev_st, use_pin_memory=self.use_pin_memory, existing=host_st
+                        dev_st,
+                        use_pin_memory=self.use_pin_memory,
+                        existing=host_st,
+                        target_device=p_dev,
                     )
-                    ev_out = torch.cuda.Event()
+                    ev_out = p_mod.Event()
                     ev_out.record(wb_stream)
                     pending_d2h[slot] = ev_out
             finally:
@@ -338,11 +424,14 @@ class CPUOffloadZipSR:
                 ev.synchronize()
         self.base_optimizer._mt_cache.clear()
 
+    _step_params_cuda = _step_params_device
+
     def step_single_param(
         self,
         param: torch.Tensor,
         *,
         grad_override: torch.Tensor | None = None,
+        lr_scale: torch.Tensor | None = None,
     ) -> None:
         """Update a single parameter with immediate host->device->host cycle (`step_in_backward`)."""
         info = self.base_optimizer._param_index_cache.get(id(param))
@@ -356,10 +445,12 @@ class CPUOffloadZipSR:
         if g is None:
             return
         with torch.no_grad():
-            if _unwrap_local(param).is_cuda:
-                self._step_params_cuda([(group, local_idx, global_idx, param, grad_override)])
+            if is_accelerator_tensor(_unwrap_local(param)):
+                self._step_params_device([(group, local_idx, global_idx, param, grad_override, lr_scale)])
             else:
-                self._step_param_cpu(param, group, local_idx, global_idx, grad_override=grad_override)
+                self._step_param_cpu(
+                    param, group, local_idx, global_idx, grad_override=grad_override, lr_scale=lr_scale
+                )
 
     def step(self, closure: Callable[[], Any] | None = None) -> Any:
         """Run one optimizer step while keeping persistent states off-device in CPU RAM."""
@@ -369,23 +460,23 @@ class CPUOffloadZipSR:
                 loss = closure()
 
         cpu_items: list[tuple[dict[str, Any], int, int, torch.Tensor]] = []
-        cuda_items: list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None]] = []
+        dev_items: list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
         with torch.no_grad():
             global_idx = 0
             for group in self.base_optimizer.param_groups:
                 for local_idx, p in enumerate(group["params"]):
                     g = self._transient_grad_overrides.get(id(p), p.grad)
                     if g is not None:
-                        if _unwrap_local(p).is_cuda:
-                            cuda_items.append((group, local_idx, global_idx, p, None))
+                        if is_accelerator_tensor(_unwrap_local(p)):
+                            dev_items.append((group, local_idx, global_idx, p, None, None))
                         else:
                             cpu_items.append((group, local_idx, global_idx, p))
                     global_idx += 1
 
             for group, local_idx, global_idx, p in cpu_items:
                 self._step_param_cpu(p, group, local_idx, global_idx)
-            if cuda_items:
-                self._step_params_cuda(cuda_items)
+            if dev_items:
+                self._step_params_device(dev_items)
         return loss
 
     def state_dict(self) -> dict[str, Any]:
@@ -412,7 +503,12 @@ class CPUOffloadZipSR:
         )
         new_host: dict[torch.Tensor, dict[str, Any]] = {}
         for p, st in self.base_optimizer.state.items():
-            new_host[p] = _state_dict_to_host(st, use_pin_memory=self.use_pin_memory)
+            p_dev = _unwrap_local(p).device
+            new_host[p] = _state_dict_to_host(
+                st,
+                use_pin_memory=self.use_pin_memory,
+                target_device=p_dev if p_dev.type != "cpu" else None,
+            )
         self.host_state = new_host
         self.base_optimizer.state.clear()
         self.base_optimizer._mt_cache.clear()

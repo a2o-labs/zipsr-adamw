@@ -16,9 +16,11 @@
 from .chunked_ce import (
     chunked_linear_cross_entropy,
     chunked_lm_head_cross_entropy,
+    chunked_per_token_logps_and_entropy,
 )
 
 __all__ = [
     "chunked_linear_cross_entropy",
     "chunked_lm_head_cross_entropy",
+    "chunked_per_token_logps_and_entropy",
 ]

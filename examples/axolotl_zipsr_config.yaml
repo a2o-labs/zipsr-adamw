@@ -10,8 +10,17 @@ sample_packing: true
 gradient_checkpointing: true
 bf16: true
 
-# Requires custom Axolotl optimizer plugin registration returning `ZipSROptimizerFactory()(model, args)`
+# Register ZipSRAxolotlPlugin so `optimizer: zipsr_adamw_4bit` resolves cleanly
+plugins:
+  - zipsr_adamw.integrations.axolotl.ZipSRAxolotlPlugin
+
 optimizer: zipsr_adamw_4bit
+zipsr_chunked_ce: true
+zipsr_chunk_size: 2048
+zipsr_weight_mode: bf16_sr_noeco
+zipsr_use_cautious: true
+zipsr_state_format: auto
+zipsr_cpu_offload: false
 lr_scheduler: cosine
 learning_rate: 2.0e-5
 weight_decay: 0.01

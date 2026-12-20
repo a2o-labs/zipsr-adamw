@@ -269,7 +269,8 @@ def test_maxnreg_guard_mock_hip_and_xpu_no_typeerror() -> None:
             warnings.simplefilter("always")
             kw_hip = triton_launch_kwargs("cuda", maxnreg=64)
         assert "maxnreg" not in kw_hip
-        assert kw_hip["num_warps"] == 4
+        # Direction #1 RC-2: HIP/ROCm default num_warps is 1 (RDNA3/4 & CDNA3 profile).
+        assert kw_hip["num_warps"] == 1
         assert len(w_hip) == 1
 
     with patch.object(torch.version, "hip", None):

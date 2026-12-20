@@ -25,6 +25,8 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from .._device import get_device_module, is_accelerator_tensor
+
 
 def _is_compiling() -> bool:
     return bool(
@@ -245,11 +247,14 @@ class DDPTransientFP32GradController:
         else:
             active_mask = [bool(v) for v in local_active]
 
-        launch_stream = torch.cuda.current_stream(fp32_buf.device) if fp32_buf.is_cuda else None
+        is_acc = is_accelerator_tensor(fp32_buf)
+        dev_mod = get_device_module(fp32_buf.device) if is_acc else None
+        launch_stream = dev_mod.current_stream(fp32_buf.device) if dev_mod is not None else None
 
         def _store_and_return(reduced_tensor: torch.Tensor, *, record_event: bool = False) -> torch.Tensor:
-            if record_event and reduced_tensor.is_cuda and launch_stream is not None:
-                with torch.cuda.stream(launch_stream):
+            if record_event and is_accelerator_tensor(reduced_tensor) and launch_stream is not None:
+                r_mod = get_device_module(reduced_tensor.device)
+                with r_mod.stream(launch_stream):
                     for (p, start, end), is_act in zip(slices, active_mask, strict=True):
                         if not is_act:
                             continue
@@ -257,9 +262,9 @@ class DDPTransientFP32GradController:
                         shard = reduced_tensor[start:end].reshape(p.shape).clone()
                         self._fp32_grads[pid] = shard
                         self._touched_ids.add(pid)
-                    ev = torch.cuda.Event()
+                    ev = r_mod.Event()
                     ev.record(launch_stream)
-                    self._pending_events.append(ev)
+                    self._pending_events.append((reduced_tensor.device, ev))
             else:
                 for (p, start, end), is_act in zip(slices, active_mask, strict=True):
                     # Skip truly unused parameters (flag=0 across all ranks) so they remain
@@ -361,9 +366,13 @@ class DDPTransientFP32GradController:
         if opt is None:
             raise ValueError("No optimizer provided to step_and_release()")
         if self._pending_events:
-            for ev in self._pending_events:
-                if torch.cuda.is_available():
-                    torch.cuda.current_stream().wait_event(ev)
+            for item in self._pending_events:
+                if isinstance(item, tuple) and len(item) == 2:
+                    ev_dev, ev = item
+                    if ev_dev.type in ("cuda", "xpu"):
+                        get_device_module(ev_dev).current_stream(ev_dev).wait_event(ev)
+                elif torch.cuda.is_available():
+                    torch.cuda.current_stream().wait_event(item)
             self._pending_events.clear()
         if self._world_size() > 1 and self._comm_hook_registered:
             missing = self._touched_ids - self._synced_param_ids

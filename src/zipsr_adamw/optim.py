@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import math
 import warnings
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -27,16 +28,21 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.optim import Optimizer
 
+from ._device import (
+    get_device_module,
+    is_accelerator_tensor,
+    is_triton_device,
+)
 from .controller import DEFAULT_TRANSIENT_FP32_MIN_GA, ZipsrEmb32StepController
 from .distributed.ddp_controller import DDPTransientFP32GradController
 from .distributed.state_subclass import ZipSRState4Bit, wrap_local_state_for_dtensor
 from .grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
+    _name_matches_patterns,
     match_exempt_cautious_param_ids,
     split_zipsr_param_groups,
 )
 from .kernels.triton_v3 import (
-    DEFAULT_BLOCKS_PER_PROGRAM,
     TRITON_ZIPSR_AVAILABLE,
     WEIGHT_MODE_BF16_INT8_KAHAN,
     WEIGHT_MODE_BF16_RTN_ECO050,
@@ -45,6 +51,7 @@ from .kernels.triton_v3 import (
     _is_compiling,
     launch_zipsr_multitensor_step,
     launch_zipsr_single_step,
+    resolve_backend_profile,
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
@@ -203,10 +210,12 @@ class ZipSRAdamW(Optimizer):
         use_l1_lut: bool = True,
         triton_kernel_version: str = "v3",
         triton_num_warps: int | None = None,
-        triton_num_stages: int = 2,
+        triton_num_stages: int | None = None,
         triton_maxnreg: int | None = None,
-        blocks_per_program: int = DEFAULT_BLOCKS_PER_PROGRAM,
+        triton_waves_per_eu: int | None = None,
+        blocks_per_program: int | None = None,
         mt_max_numel: int | None = None,
+        mt_cache_max_entries: int = 128,
         capturable: bool = False,
         global_seed: int = 0,
         sharded_optimizer: bool = False,
@@ -252,10 +261,14 @@ class ZipSRAdamW(Optimizer):
         self.use_l1_lut = bool(use_l1_lut)
         self.triton_kernel_version = str(triton_kernel_version)
         self.triton_num_warps = triton_num_warps
-        self.triton_num_stages = int(triton_num_stages)
+        self.triton_num_stages = int(triton_num_stages) if triton_num_stages is not None else None
         self.triton_maxnreg = triton_maxnreg
-        self.blocks_per_program = int(blocks_per_program)
+        self.triton_waves_per_eu = int(triton_waves_per_eu) if triton_waves_per_eu is not None else None
+        self.blocks_per_program: int | None = (
+            int(blocks_per_program) if blocks_per_program is not None else None
+        )
         self.mt_max_numel = int(mt_max_numel) if mt_max_numel is not None else None
+        self._mt_cache_max_entries = max(1, int(mt_cache_max_entries))
         self.capturable = bool(capturable)
         self.global_seed = int(global_seed)
         self.sharded_optimizer = bool(sharded_optimizer)
@@ -268,7 +281,8 @@ class ZipSRAdamW(Optimizer):
         self._warned_dcp_stripped_meta: bool = False
         self._fp32_state_decision_cache: dict[int, bool] = {}
         self._param_index_cache: dict[int, tuple[dict[str, Any], int, int]] = {}
-        self._mt_cache: dict[Any, Any] = {}
+        self._mt_cache: OrderedDict[Any, Any] = OrderedDict()
+        self._mt_cache_builds: int = 0
         self._transient_grad_overrides: dict[int, torch.Tensor] = {}
 
         defaults: dict[str, Any] = {
@@ -684,23 +698,35 @@ class ZipSRAdamW(Optimizer):
         eff_mode: int,
         base_seed: int,
         step_counter: int | torch.Tensor,
+        lr_sc_dev: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply mode-specific weight writeback (FP32 master / BF16 SR / Kahan / bounded ECO)."""
+        keep_mask = (lr_sc_dev > 0.0) if lr_sc_dev is not None else None
+        is_lr_t = isinstance(lr_f, torch.Tensor)
+        nz_lr = (lr_f != 0.0) if is_lr_t else (float(lr_f) != 0.0)
+
+        def _ideal(w_base: torch.Tensor) -> torch.Tensor:
+            w_dec = w_base * decay
+            if is_lr_t:
+                return torch.where(nz_lr, w_dec - lr_f * upd, w_dec)  # type: ignore[arg-type]
+            return (w_dec - lr_f * upd) if nz_lr else w_dec
+
         if eff_mode == WEIGHT_MODE_FP32_MASTER:
-            w_ideal = w_flat * decay - lr_f * upd
-            p_local.copy_(w_ideal.to(dtype=p_local.dtype).view_as(p_local))
+            w_ideal = _ideal(w_flat)
+            w_out = w_ideal.to(dtype=p_local.dtype).view_as(p_local)
+            p_local.copy_(torch.where(keep_mask, w_out, p_local) if keep_mask is not None else w_out)
             return m_new
 
         if eff_mode == WEIGHT_MODE_BF16_SR_NOECO:
-            w_ideal = w_flat * decay - lr_f * upd
+            w_ideal = _ideal(w_flat)
             n_el = w_ideal.numel()
             pair_offs = torch.arange((n_el + 1) // 2, device=w_ideal.device, dtype=torch.int64)
             r0, _r1, _r2, _r3 = philox4x32(
                 base_seed, pair_offs, step_counter=step_counter, n_rounds=self.philox_rounds
             )
             r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=1).reshape(-1)[:n_el]
-            w_out = fp32_to_bf16_sr_u16(w_ideal, r16).to(dtype=p_local.dtype)
-            p_local.copy_(w_out.view_as(p_local))
+            w_out = fp32_to_bf16_sr_u16(w_ideal, r16).to(dtype=p_local.dtype).view_as(p_local)
+            p_local.copy_(torch.where(keep_mask, w_out, p_local) if keep_mask is not None else w_out)
             return m_new
 
         if eff_mode == WEIGHT_MODE_BF16_INT8_KAHAN:
@@ -710,26 +736,37 @@ class ZipSRAdamW(Optimizer):
                 st["kahan_i8"] = k_buf
             k_prev = k_buf.to(dtype=torch.float32)
             w_eff = w_flat + (k_prev * (1.0 / 127.0)) * bf16_half_ulp_f32(w_flat)
-            w_ideal = w_eff * decay - lr_f * upd
+            w_ideal = _ideal(w_eff)
             w_bf16 = w_ideal.to(dtype=torch.bfloat16)
             w_bf16_f32 = w_bf16.to(dtype=torch.float32)
             k_new = pack_kahan_i8_rtn(w_ideal - w_bf16_f32, bf16_half_ulp_f32(w_bf16_f32))
-            k_buf.copy_(k_new)
-            p_local.copy_(w_bf16.to(dtype=p_local.dtype).view_as(p_local))
+            k_buf.copy_(torch.where(keep_mask, k_new, k_buf) if keep_mask is not None else k_new)
+            w_out = w_bf16.to(dtype=p_local.dtype).view_as(p_local)
+            p_local.copy_(torch.where(keep_mask, w_out, p_local) if keep_mask is not None else w_out)
             return m_new
 
         # WEIGHT_MODE_BF16_RTN_ECO050
-        w_ideal = w_flat * decay - lr_f * upd
+        w_ideal = _ideal(w_flat)
         w_bf16 = w_ideal.to(dtype=torch.bfloat16)
-        p_local.copy_(w_bf16.to(dtype=p_local.dtype).view_as(p_local))
+        w_out = w_bf16.to(dtype=p_local.dtype).view_as(p_local)
+        p_local.copy_(torch.where(keep_mask, w_out, p_local) if keep_mask is not None else w_out)
         inv_lr = (
             1.0 / torch.clamp(lr_f, min=1e-8)
-            if isinstance(lr_f, torch.Tensor)
-            else 1.0 / max(lr_f, 1e-8)
+            if is_lr_t
+            else 1.0 / max(float(lr_f), 1e-8)
         )
         fb = self.eco_ef_gain * (w_bf16.to(dtype=torch.float32) - w_ideal) * den * bc1 * inv_lr
+        if is_lr_t:
+            fb = torch.where(nz_lr, fb, torch.zeros_like(fb))  # type: ignore[arg-type]
+        elif not nz_lr:
+            fb = torch.zeros_like(fb)
         cap = torch.maximum(m_new.abs(), g_flat.abs()) * self.eco_ef_cap
-        return m_new + torch.clamp(fb, min=-cap, max=cap)
+        m_out = m_new + torch.clamp(fb, min=-cap, max=cap)
+        if keep_mask is not None:
+            return torch.where(keep_mask, m_out, m_new)
+        if is_lr_t:
+            return torch.where(nz_lr, m_out, m_new)  # type: ignore[arg-type]
+        return m_out if nz_lr else m_new
 
     def _step_fp32_state_param(
         self,
@@ -745,17 +782,23 @@ class ZipSRAdamW(Optimizer):
         capturable: bool,
         use_cautious: bool,
         base_seed: int = 0,
+        lr_scale: torch.Tensor | None = None,
     ) -> None:
         m = st["exp_avg"]
         v = st["exp_avg_sq"]
         g_f32 = g_local.to(dtype=torch.float32)
+        lr_sc_dev = (
+            lr_scale.to(device=p_local.device, dtype=torch.float32).reshape(())
+            if lr_scale is not None
+            else None
+        )
 
         if capturable:
             step_t = st["step"]
             if not isinstance(step_t, torch.Tensor):
                 step_t = torch.tensor(float(step_t), dtype=torch.float32, device=p_local.device)
                 st["step"] = step_t
-            step_t.add_(1.0)
+            step_t.add_(1.0 if lr_sc_dev is None else lr_sc_dev)
             bc1: float | torch.Tensor = 1.0 - (b1 ** step_t)
             bc2: float | torch.Tensor = 1.0 - (b2 ** step_t)
             inv_sqrt_bc2: float | torch.Tensor = torch.rsqrt(torch.clamp(bc2, min=1e-30))
@@ -766,18 +809,31 @@ class ZipSRAdamW(Optimizer):
             )
             step_counter: int | torch.Tensor = step_t
         else:
-            step_next = int(st["step"].item()) + 1 if isinstance(st["step"], torch.Tensor) else int(st["step"]) + 1
-            st["step"] = step_next
+            prev_s = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
+            if lr_sc_dev is None or float(lr_sc_dev.item()) > 0.0:
+                step_next = prev_s + 1
+                st["step"] = step_next
+            else:
+                step_next = max(prev_s, 1)
+                st["step"] = prev_s
             bc1 = 1.0 - (b1 ** step_next)
             bc2 = 1.0 - (b2 ** step_next)
             inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
             lr_t = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
             step_counter = step_next
 
-        m.mul_(b1).add_(g_f32, alpha=1.0 - b1)
-        v.mul_(b2).addcmul_(g_f32, g_f32, value=1.0 - b2)
+        if lr_sc_dev is not None:
+            lr_t = lr_t * lr_sc_dev
+            keep_mask = lr_sc_dev > 0.0
+            m_next = b1 * m + (1.0 - b1) * g_f32
+            v_next = b2 * v + (1.0 - b2) * (g_f32 * g_f32)
+            m.copy_(torch.where(keep_mask, m_next, m))
+            v.copy_(torch.where(keep_mask, v_next, v))
+        else:
+            m.mul_(b1).add_(g_f32, alpha=1.0 - b1)
+            v.mul_(b2).addcmul_(g_f32, g_f32, value=1.0 - b2)
         den = torch.sqrt(torch.clamp(v, min=0.0)) * inv_sqrt_bc2 + eps
-        upd = (m / bc1) / den
+        upd = (m / (bc1 if not isinstance(bc1, torch.Tensor) else torch.clamp(bc1, min=1e-30))) / den
         if use_cautious and upd.numel() >= self.block_size and upd.numel() % self.block_size == 0:
             upd = _apply_cautious_block128(upd.reshape(-1), m.reshape(-1), g_f32.reshape(-1)).view_as(upd)
 
@@ -787,8 +843,12 @@ class ZipSRAdamW(Optimizer):
             w = p_local.to(dtype=torch.float32)
             if wd != 0.0:
                 w = w * decay
-            w = w - lr_t * upd
-            p_local.copy_(w.to(dtype=p_local.dtype))
+            if isinstance(lr_t, torch.Tensor):
+                w = torch.where(lr_t != 0.0, w - lr_t * upd, w)
+            elif float(lr_t) != 0.0:
+                w = w - lr_t * upd
+            w_out = w.to(dtype=p_local.dtype)
+            p_local.copy_(torch.where(lr_sc_dev > 0.0, w_out, p_local) if lr_sc_dev is not None else w_out)
         else:
             m_store = self._writeback_bf16_policy(
                 p_local,
@@ -804,6 +864,7 @@ class ZipSRAdamW(Optimizer):
                 eff_mode=eff_mode,
                 base_seed=base_seed,
                 step_counter=step_counter,
+                lr_sc_dev=lr_sc_dev,
             )
             if eff_mode == WEIGHT_MODE_BF16_RTN_ECO050:
                 m.copy_(m_store.view_as(m))
@@ -822,18 +883,24 @@ class ZipSRAdamW(Optimizer):
         base_seed: int,
         capturable: bool,
         use_cautious: bool,
+        lr_scale: torch.Tensor | None = None,
     ) -> None:
         numel = p_local.numel()
         n_blk = numel // self.block_size
         dev = p_local.device
         eff_mode = self._effective_weight_mode(p_local)
+        lr_sc_dev = (
+            lr_scale.to(device=dev, dtype=torch.float32).reshape(())
+            if lr_scale is not None
+            else None
+        )
 
         if capturable:
             step_t = st["step"]
             if not isinstance(step_t, torch.Tensor):
                 step_t = torch.tensor(float(step_t), dtype=torch.float32, device=dev)
                 st["step"] = step_t
-            step_t.add_(1.0)
+            step_t.add_(1.0 if lr_sc_dev is None else lr_sc_dev)
             bc1: float | torch.Tensor = 1.0 - (b1 ** step_t)
             bc2: float | torch.Tensor = 1.0 - (b2 ** step_t)
             inv_bc1: float | torch.Tensor = 1.0 / torch.clamp(bc1, min=1e-30)
@@ -843,18 +910,27 @@ class ZipSRAdamW(Optimizer):
                 if isinstance(lr, torch.Tensor)
                 else torch.tensor(float(lr), dtype=torch.float32, device=dev)
             )
+            if lr_sc_dev is not None:
+                lr_f = lr_f * lr_sc_dev
             is_first_step = False
             step_counter: int | torch.Tensor = step_t
         else:
             prev_step = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
-            is_first_step = prev_step == 0
-            step_next = prev_step + 1
-            st["step"] = step_next
+            if lr_sc_dev is None or float(lr_sc_dev.item()) > 0.0:
+                is_first_step = prev_step == 0
+                step_next = prev_step + 1
+                st["step"] = step_next
+            else:
+                is_first_step = prev_step == 0
+                step_next = max(prev_step, 1)
+                st["step"] = prev_step
             bc1 = 1.0 - (b1 ** step_next)
             bc2 = 1.0 - (b2 ** step_next)
             inv_bc1 = 1.0 / max(bc1, 1e-30)
             inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
             lr_f = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
+            if lr_sc_dev is not None:
+                lr_f = lr_f * lr_sc_dev
             step_counter = step_next
 
         if self.state_format == "subclass":
@@ -884,6 +960,10 @@ class ZipSRAdamW(Optimizer):
 
         m_new = b1 * m_prev + (1.0 - b1) * g_flat
         v_new = b2 * v_prev + (1.0 - b2) * (g_flat * g_flat)
+        if lr_sc_dev is not None:
+            keep_mask = lr_sc_dev > 0.0
+            m_new = torch.where(keep_mask, m_new, m_prev)
+            v_new = torch.where(keep_mask, v_new, v_prev)
         v_pos = torch.clamp(v_new, min=0.0)
         sqrt_v_bc2 = torch.sqrt(v_pos) * inv_sqrt_bc2
         den = sqrt_v_bc2 + eps
@@ -898,13 +978,21 @@ class ZipSRAdamW(Optimizer):
             base_seed, pair_offs, step_counter=step_counter, n_rounds=self.philox_rounds
         )
         decay = 1.0 - lr_f * wd
+        is_lr_t = isinstance(lr_f, torch.Tensor)
+        nz_lr = (lr_f != 0.0) if is_lr_t else (float(lr_f) != 0.0)
+
+        def _ideal_q(w_base: torch.Tensor) -> torch.Tensor:
+            w_dec = w_base * decay
+            if is_lr_t:
+                return torch.where(nz_lr, w_dec - lr_f * upd, w_dec)  # type: ignore[arg-type]
+            return (w_dec - lr_f * upd) if nz_lr else w_dec
 
         if eff_mode == WEIGHT_MODE_FP32_MASTER:
-            w_ideal = w_flat * decay - lr_f * upd
+            w_ideal = _ideal_q(w_flat)
             w_out = w_ideal.to(dtype=p_local.dtype)
             m_store = m_new
         elif eff_mode == WEIGHT_MODE_BF16_SR_NOECO:
-            w_ideal = w_flat * decay - lr_f * upd
+            w_ideal = _ideal_q(w_flat)
             r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=1).reshape(-1)
             w_out = fp32_to_bf16_sr_u16(w_ideal, r16).to(dtype=p_local.dtype)
             m_store = m_new
@@ -915,27 +1003,44 @@ class ZipSRAdamW(Optimizer):
                 st["kahan_i8"] = k_buf
             k_prev = k_buf.to(dtype=torch.float32)
             w_eff = w_flat + (k_prev * (1.0 / 127.0)) * bf16_half_ulp_f32(w_flat)
-            w_ideal = w_eff * decay - lr_f * upd
+            w_ideal = _ideal_q(w_eff)
             w_bf16 = w_ideal.to(dtype=torch.bfloat16)
             w_bf16_f32 = w_bf16.to(dtype=torch.float32)
             k_new = pack_kahan_i8_rtn(w_ideal - w_bf16_f32, bf16_half_ulp_f32(w_bf16_f32))
-            k_buf.copy_(k_new)
+            if lr_sc_dev is not None:
+                k_buf.copy_(torch.where(lr_sc_dev > 0.0, k_new, k_buf))
+            else:
+                k_buf.copy_(k_new)
             w_out = w_bf16.to(dtype=p_local.dtype)
             m_store = m_new
         else:  # WEIGHT_MODE_BF16_RTN_ECO050
-            w_ideal = w_flat * decay - lr_f * upd
+            w_ideal = _ideal_q(w_flat)
             w_bf16 = w_ideal.to(dtype=torch.bfloat16)
             w_out = w_bf16.to(dtype=p_local.dtype)
             inv_lr = (
                 1.0 / torch.clamp(lr_f, min=1e-8)
-                if isinstance(lr_f, torch.Tensor)
-                else 1.0 / max(lr_f, 1e-8)
+                if is_lr_t
+                else 1.0 / max(float(lr_f), 1e-8)
             )
             fb = self.eco_ef_gain * (w_bf16.to(dtype=torch.float32) - w_ideal) * den * bc1 * inv_lr
+            if is_lr_t:
+                fb = torch.where(nz_lr, fb, torch.zeros_like(fb))  # type: ignore[arg-type]
+            elif not nz_lr:
+                fb = torch.zeros_like(fb)
             cap = torch.maximum(m_new.abs(), g_flat.abs()) * self.eco_ef_cap
-            m_store = m_new + torch.clamp(fb, min=-cap, max=cap)
+            m_eco = m_new + torch.clamp(fb, min=-cap, max=cap)
+            if lr_sc_dev is not None:
+                m_store = torch.where(lr_sc_dev > 0.0, m_eco, m_new)
+            elif is_lr_t:
+                m_store = torch.where(nz_lr, m_eco, m_new)  # type: ignore[arg-type]
+            else:
+                m_store = m_eco if nz_lr else m_new
 
-        p_local.copy_(w_out.view_as(p_local))
+        if lr_sc_dev is not None:
+            keep_mask = lr_sc_dev > 0.0
+            p_local.copy_(torch.where(keep_mask, w_out.view_as(p_local), p_local))
+        else:
+            p_local.copy_(w_out.view_as(p_local))
 
         m_2d = m_store.view(n_blk, self.block_size)
         v_2d = v_pos.view(n_blk, self.block_size)
@@ -974,10 +1079,19 @@ class ZipSRAdamW(Optimizer):
             eps,
             uv,
         )
-        m_q.copy_(pack_uint4(q_m))
-        v_q.copy_(pack_uint4(q_v))
-        m_scale.copy_(m_sc_new)
-        v_scale.copy_(v_sc_new)
+        m_q_new = pack_uint4(q_m)
+        v_q_new = pack_uint4(q_v)
+        if lr_sc_dev is not None:
+            keep_mask = lr_sc_dev > 0.0
+            m_q.copy_(torch.where(keep_mask, m_q_new, m_q))
+            v_q.copy_(torch.where(keep_mask, v_q_new, v_q))
+            m_scale.copy_(torch.where(keep_mask, m_sc_new, m_scale))
+            v_scale.copy_(torch.where(keep_mask, v_sc_new, v_scale))
+        else:
+            m_q.copy_(m_q_new)
+            v_q.copy_(v_q_new)
+            m_scale.copy_(m_sc_new)
+            v_scale.copy_(v_sc_new)
 
     def _step_one_param(
         self,
@@ -987,6 +1101,7 @@ class ZipSRAdamW(Optimizer):
         global_p_idx: int,
         *,
         grad_override: torch.Tensor | None = None,
+        lr_scale: torch.Tensor | None = None,
     ) -> None:
         g = grad_override if grad_override is not None else self._transient_grad_overrides.get(id(p), p.grad)
         if g is None:
@@ -1009,8 +1124,13 @@ class ZipSRAdamW(Optimizer):
         use_fp32_state = self._should_use_fp32_state(p, group)
 
         st = self.state.get(p)
-        if st is None or len(st) == 0:
-            st = self._init_param_state(p, group, use_fp32_state=use_fp32_state, capturable=capturable)
+        if st is None or "step" not in st:
+            init_st = self._init_param_state(p, group, use_fp32_state=use_fp32_state, capturable=capturable)
+            if st is None:
+                st = init_st
+            else:
+                for k, v in init_st.items():
+                    st.setdefault(k, v)
             self.state[p] = st
             # Zero-step materialization guard for TorchTitan `init_optim_state` (`lr == 0.0`).
             if not capturable and _is_zero_lr(lr):
@@ -1030,6 +1150,7 @@ class ZipSRAdamW(Optimizer):
                 capturable=capturable,
                 use_cautious=self._should_apply_cautious(p, group),
                 base_seed=base_seed_fp32,
+                lr_scale=lr_scale,
             )
             return
 
@@ -1038,8 +1159,9 @@ class ZipSRAdamW(Optimizer):
         base_seed = self._derive_seed(p, group, p_idx, global_p_idx, 0)
         eff_mode = self._effective_weight_mode(p_local)
         use_cautious = self._should_apply_cautious(p, group)
+        dev_triton = is_triton_device(p_local.device)
 
-        if self.use_triton and TRITON_ZIPSR_AVAILABLE and p_local.is_cuda:
+        if self.use_triton and TRITON_ZIPSR_AVAILABLE and dev_triton:
             if not g_local.is_contiguous():
                 g_local = g_local.contiguous()
             if not p_local.is_contiguous():
@@ -1047,17 +1169,17 @@ class ZipSRAdamW(Optimizer):
                 if pid not in self._warned_non_contig_ids:
                     self._warned_non_contig_ids.add(pid)
                     warnings.warn(
-                        f"Non-contiguous CUDA parameter (shape={tuple(p_local.shape)}); "
+                        f"Non-contiguous accelerator parameter (shape={tuple(p_local.shape)}); "
                         "falling back to PyTorch eager path (allocates temporary Philox tensors).",
                         UserWarning,
                         stacklevel=3,
                     )
 
-        # Dispatch to Triton v3 on CUDA/ROCm when enabled, contiguous, and dtype-compatible.
+        # Dispatch to Triton v3 on CUDA/ROCm/XPU when enabled, contiguous, and dtype-compatible.
         can_triton = (
             self.use_triton
             and TRITON_ZIPSR_AVAILABLE
-            and p_local.is_cuda
+            and dev_triton
             and p_local.is_contiguous()
             and g_local.is_contiguous()
         )
@@ -1074,12 +1196,22 @@ class ZipSRAdamW(Optimizer):
             can_triton = False
 
         if can_triton:
-            if capturable:
+            bpp_s = (
+                self.blocks_per_program
+                if self.blocks_per_program is not None
+                else resolve_backend_profile(p_local.device).blocks_per_program
+            )
+            if capturable or lr_scale is not None:
                 step_t = st["step"]
                 if not isinstance(step_t, torch.Tensor):
                     step_t = torch.tensor(float(step_t), dtype=torch.float32, device=p_local.device)
                     st["step"] = step_t
-                step_t.add_(1.0)
+                if lr_scale is not None:
+                    lr_sc_dev = lr_scale.to(device=p_local.device, dtype=torch.float32).reshape(())
+                    step_t.add_(lr_sc_dev)
+                else:
+                    lr_sc_dev = None
+                    step_t.add_(1.0)
                 if self.state_format == "subclass":
                     m_obj = _unwrap_local(st["exp_avg"])
                     v_obj = _unwrap_local(st["exp_avg_sq"])
@@ -1109,7 +1241,7 @@ class ZipSRAdamW(Optimizer):
                     eco_ef_cap=self.eco_ef_cap,
                     base_seed=base_seed,
                     step_t=step_t,
-                    blocks_per_program=self.blocks_per_program,
+                    blocks_per_program=bpp_s,
                     is_first_step=False,
                     weight_mode=eff_mode,
                     use_cautious=use_cautious,
@@ -1119,6 +1251,8 @@ class ZipSRAdamW(Optimizer):
                     num_warps=self.triton_num_warps,
                     num_stages=self.triton_num_stages,
                     maxnreg=self.triton_maxnreg,
+                    waves_per_eu=self.triton_waves_per_eu,
+                    lr_scale=lr_sc_dev,
                 )
                 return
 
@@ -1160,7 +1294,7 @@ class ZipSRAdamW(Optimizer):
                 eco_ef_cap=self.eco_ef_cap,
                 base_seed=base_seed,
                 step_counter=step_next,
-                blocks_per_program=self.blocks_per_program,
+                blocks_per_program=bpp_s,
                 is_first_step=is_first,
                 weight_mode=eff_mode,
                 use_cautious=use_cautious,
@@ -1170,6 +1304,7 @@ class ZipSRAdamW(Optimizer):
                 num_warps=self.triton_num_warps,
                 num_stages=self.triton_num_stages,
                 maxnreg=self.triton_maxnreg,
+                waves_per_eu=self.triton_waves_per_eu,
             )
             return
 
@@ -1194,6 +1329,7 @@ class ZipSRAdamW(Optimizer):
             base_seed=base_seed,
             capturable=capturable,
             use_cautious=use_cautious,
+            lr_scale=lr_scale,
         )
 
     def _flush_fp32_foreach_bucket(self, items: list[dict[str, Any]]) -> None:
@@ -1219,21 +1355,29 @@ class ZipSRAdamW(Optimizer):
         denoms = torch._foreach_sqrt(vs)
         torch._foreach_mul_(denoms, inv_sqrt_bc2)
         torch._foreach_add_(denoms, eps)
-        if wd != 0.0:
+        if wd != 0.0 and lr_f != 0.0:
             torch._foreach_mul_(ps, 1.0 - lr_f * wd)
-        torch._foreach_addcdiv_(ps, ms, denoms, value=-step_size)
+        if lr_f != 0.0:
+            torch._foreach_addcdiv_(ps, ms, denoms, value=-step_size)
 
     def _build_or_get_mt_bucket(
         self,
-        key: tuple[Any, ...],
+        topo_key: tuple[Any, ...],
         items: list[dict[str, Any]],
+        *,
+        blocks_per_program: int | None = None,
     ) -> dict[str, Any]:
-        """Cache multi-tensor pointer tables per homogeneous eager bucket (`P1-01`)."""
+        """Cache static multi-tensor pointer tables per topology with race-free `g_ptrs` H2D staging (RC-1/RT-04)."""
         dev = items[0]["p_local"].device
-        sig = tuple(
+        if blocks_per_program is None:
+            blocks_per_program = (
+                self.blocks_per_program
+                if self.blocks_per_program is not None
+                else resolve_backend_profile(dev).blocks_per_program_mt
+            )
+        static_sig = tuple(
             (
                 it["p_local"].data_ptr(),
-                it["g_local"].data_ptr(),
                 it["m_q"].data_ptr(),
                 it["m_scale"].data_ptr(),
                 it["v_q"].data_ptr(),
@@ -1245,14 +1389,25 @@ class ZipSRAdamW(Optimizer):
             )
             for it in items
         )
-        cached = self._mt_cache.get(key)
-        if cached is not None and cached["sig"] == sig:
+        g_ptr_vals = tuple(int(it["g_local"].data_ptr()) for it in items)
+
+        cached = self._mt_cache.get(topo_key)
+        if cached is not None and cached["static_sig"] == static_sig:
+            self._mt_cache.move_to_end(topo_key)
+            if cached["last_g_sig"] != g_ptr_vals:
+                # Fresh unpinned 1D staging tensor avoids mutating a live async H2D pinned buffer on CPU.
+                g_host_new = torch.tensor(g_ptr_vals, dtype=torch.int64, device="cpu")
+                cached["g_ptrs"].copy_(g_host_new)
+                cached["last_g_sig"] = g_ptr_vals
+            # Refresh live tensor references for compile fallback without reallocating GPU tables.
+            for entry, it in zip(cached["entries"], items, strict=True):
+                entry["g"] = it["g_local"]
             return cached
 
         cta_starts: list[int] = []
         n_blks: list[int] = []
         cur = 0
-        bpp = self.blocks_per_program
+        bpp = int(blocks_per_program)
         for it in items:
             cta_starts.append(cur)
             nb = int(it["n_blk"])
@@ -1273,16 +1428,21 @@ class ZipSRAdamW(Optimizer):
             }
             for it in items
         ]
+        n = len(items)
+        g_dev = torch.tensor(g_ptr_vals, dtype=torch.int64, device=dev)
+
         bucket: dict[str, Any] = {
-            "sig": sig,
+            "static_sig": static_sig,
+            "last_g_sig": g_ptr_vals,
             "device": dev,
-            "n_tensors": len(items),
+            "blocks_per_program": bpp,
+            "n_tensors": n,
             "total_ctas": cur,
             "p_is_bf16": items[0]["p_local"].dtype == torch.bfloat16,
             "g_is_bf16": items[0]["g_local"].dtype == torch.bfloat16,
             "entries": entries,
             "p_ptrs": torch.tensor([it["p_local"].data_ptr() for it in items], dtype=torch.int64, device=dev),
-            "g_ptrs": torch.tensor([it["g_local"].data_ptr() for it in items], dtype=torch.int64, device=dev),
+            "g_ptrs": g_dev,
             "mq_ptrs": torch.tensor([it["m_q"].data_ptr() for it in items], dtype=torch.int64, device=dev),
             "ms_ptrs": torch.tensor([it["m_scale"].data_ptr() for it in items], dtype=torch.int64, device=dev),
             "vq_ptrs": torch.tensor([it["v_q"].data_ptr() for it in items], dtype=torch.int64, device=dev),
@@ -1297,7 +1457,11 @@ class ZipSRAdamW(Optimizer):
             "seeds": torch.tensor([int(it["seed_i64"]) for it in items], dtype=torch.int64, device=dev),
             "wds": torch.tensor([float(it["wd"]) for it in items], dtype=torch.float32, device=dev),
         }
-        self._mt_cache[key] = bucket
+        self._mt_cache[topo_key] = bucket
+        self._mt_cache.move_to_end(topo_key)
+        self._mt_cache_builds += 1
+        while len(self._mt_cache) > self._mt_cache_max_entries:
+            self._mt_cache.popitem(last=False)
         return bucket
 
     def step_single_param(
@@ -1305,6 +1469,7 @@ class ZipSRAdamW(Optimizer):
         param: torch.Tensor,
         *,
         grad_override: torch.Tensor | None = None,
+        lr_scale: torch.Tensor | None = None,
     ) -> None:
         """Update a single parameter in O(1) via cached index map (`step_in_backward=True`)."""
         info = self._param_index_cache.get(id(param))
@@ -1315,7 +1480,14 @@ class ZipSRAdamW(Optimizer):
             return
         group, local_idx, global_idx = info
         with torch.no_grad():
-            self._step_one_param(param, group, local_idx, global_idx, grad_override=grad_override)
+            self._step_one_param(
+                param,
+                group,
+                local_idx,
+                global_idx,
+                grad_override=grad_override,
+                lr_scale=lr_scale,
+            )
 
     def step(self, closure: Callable[[], Any] | None = None) -> Any:
         """Perform a single optimization step following the standard PyTorch `Optimizer` contract."""
@@ -1359,8 +1531,13 @@ class ZipSRAdamW(Optimizer):
 
                     use_fp32_state = self._should_use_fp32_state(p, group)
                     st = self.state.get(p)
-                    if st is None or len(st) == 0:
-                        st = self._init_param_state(p, group, use_fp32_state=use_fp32_state, capturable=False)
+                    if st is None or "step" not in st:
+                        init_st = self._init_param_state(p, group, use_fp32_state=use_fp32_state, capturable=False)
+                        if st is None:
+                            st = init_st
+                        else:
+                            for k, v in init_st.items():
+                                st.setdefault(k, v)
                         self.state[p] = st
                         if _is_zero_lr(lr):
                             global_idx += 1
@@ -1417,15 +1594,21 @@ class ZipSRAdamW(Optimizer):
                         global_idx += 1
                         continue
 
-                    # Multi-tensor Triton v3 bucket routing (eager, non-capturable CUDA/ROCm).
+                    # Multi-tensor Triton v3 bucket routing (eager, non-capturable CUDA/ROCm/XPU).
+                    raw_mt_cap = (
+                        resolve_backend_profile(p_local.device).mt_max_numel
+                        if self.mt_max_numel is None
+                        else self.mt_max_numel
+                    )
+                    eff_mt_cap = None if raw_mt_cap < 0 else int(raw_mt_cap)
                     can_mt = (
                         self.use_triton
                         and TRITON_ZIPSR_AVAILABLE
-                        and p_local.is_cuda
+                        and is_triton_device(p_local.device)
                         and not isinstance(lr, torch.Tensor)
                         and p_local.is_contiguous()
                         and validate_triton_kernel_dtypes(p_local, g_local, strict=False)
-                        and (self.mt_max_numel is None or p_local.numel() <= self.mt_max_numel)
+                        and (eff_mt_cap is None or p_local.numel() <= eff_mt_cap)
                     )
                     if can_mt:
                         if not g_local.is_contiguous():
@@ -1506,13 +1689,18 @@ class ZipSRAdamW(Optimizer):
                 else:
                     self._flush_fp32_foreach_bucket(f_items)
 
-            for mkey, m_items in mt_buckets.items():
+            for _mkey, m_items in mt_buckets.items():
                 first = m_items[0]
                 bc1 = 1.0 - (first["b1"] ** first["step_next"])
                 bc2 = 1.0 - (first["b2"] ** first["step_next"])
                 inv_bc1 = 1.0 / max(bc1, 1e-30)
                 inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
                 if len(m_items) == 1:
+                    bpp_s = (
+                        self.blocks_per_program
+                        if self.blocks_per_program is not None
+                        else resolve_backend_profile(first["p_local"].device).blocks_per_program
+                    )
                     launch_zipsr_single_step(
                         first["p_local"],
                         first["g_local"],
@@ -1533,7 +1721,7 @@ class ZipSRAdamW(Optimizer):
                         eco_ef_cap=self.eco_ef_cap,
                         base_seed=first["seed_i64"],
                         step_counter=first["step_next"],
-                        blocks_per_program=self.blocks_per_program,
+                        blocks_per_program=bpp_s,
                         is_first_step=first["is_first"],
                         weight_mode=first["eff_mode"],
                         use_cautious=first["use_cautious"],
@@ -1543,9 +1731,37 @@ class ZipSRAdamW(Optimizer):
                         num_warps=self.triton_num_warps,
                         num_stages=self.triton_num_stages,
                         maxnreg=self.triton_maxnreg,
+                        waves_per_eu=self.triton_waves_per_eu,
                     )
                 else:
-                    bucket = self._build_or_get_mt_bucket(mkey, m_items)
+                    dev = first["p_local"].device
+                    bpp_mt = (
+                        self.blocks_per_program
+                        if self.blocks_per_program is not None
+                        else resolve_backend_profile(dev).blocks_per_program_mt
+                    )
+                    stream_key = 0
+                    if is_accelerator_tensor(first["p_local"]):
+                        try:
+                            cur_s = get_device_module(dev).current_stream(dev)
+                            stream_key = int(
+                                getattr(cur_s, "cuda_stream", getattr(cur_s, "xpu_stream", id(cur_s)))
+                            )
+                        except Exception:
+                            stream_key = 0
+                    topo_key = (
+                        str(dev),
+                        stream_key,
+                        bpp_mt,
+                        first["p_local"].dtype == torch.bfloat16,
+                        first["g_local"].dtype == torch.bfloat16,
+                        first["eff_mode"],
+                        first["use_cautious"],
+                        tuple(id(it["p_local"]) for it in m_items),
+                    )
+                    bucket = self._build_or_get_mt_bucket(
+                        topo_key, m_items, blocks_per_program=bpp_mt
+                    )
                     launch_zipsr_multitensor_step(
                         bucket,
                         lr=first["lr_f"],
@@ -1558,7 +1774,7 @@ class ZipSRAdamW(Optimizer):
                         eco_ef_gain=self.eco_ef_gain,
                         eco_ef_cap=self.eco_ef_cap,
                         step_counter=first["step_next"],
-                        blocks_per_program=self.blocks_per_program,
+                        blocks_per_program=bpp_mt,
                         is_first_step=first["is_first"],
                         weight_mode=first["eff_mode"],
                         use_cautious=first["use_cautious"],
@@ -1568,6 +1784,7 @@ class ZipSRAdamW(Optimizer):
                         num_warps=self.triton_num_warps,
                         num_stages=self.triton_num_stages,
                         maxnreg=self.triton_maxnreg,
+                        waves_per_eu=self.triton_waves_per_eu,
                     )
         return loss
 
@@ -1722,8 +1939,10 @@ def build_zipsr_adamw(
     use_triton: bool = True,
     use_l1_lut: bool = True,
     triton_num_warps: int | None = None,
+    triton_num_stages: int | None = None,
     triton_maxnreg: int | None = None,
-    blocks_per_program: int = DEFAULT_BLOCKS_PER_PROGRAM,
+    triton_waves_per_eu: int | None = None,
+    blocks_per_program: int | None = None,
     mt_max_numel: int | None = None,
     capturable: bool = False,
     grad_accum: int = 1,
@@ -1769,11 +1988,16 @@ def build_zipsr_adamw(
         eps=eps,
         promote_embeddings=promote_embeddings,
         promote_norms=promote_norms,
+        emb_state_fp32=emb_state_fp32,
         exempt_cautious_patterns=pats,
     )
     if mode != "fp32_master" and cast_2d_to_bf16:
+        cast_count = 0
         for grp in quant_groups:
-            for p in grp["params"]:
+            p_names = grp.get("param_names") or [""] * len(grp["params"])
+            for name, p in zip(p_names, grp["params"], strict=True):
+                if name and _name_matches_patterns(name, ("lora_a", "lora_b")):
+                    continue
                 p_loc = _unwrap_local(p)
                 if (
                     p_loc.is_floating_point()
@@ -1783,6 +2007,16 @@ def build_zipsr_adamw(
                     and id(p) not in norm_ids
                 ):
                     p.data = p.data.to(dtype=torch.bfloat16)
+                    cast_count += 1
+        if cast_count > 0 and (emb_ids or norm_ids):
+            warnings.warn(
+                f"build_zipsr_adamw cast {cast_count} 2D parameter(s) to BF16 while keeping "
+                "promoted embeddings/norms in FP32. Run forward passes under "
+                "torch.amp.autocast(..., dtype=torch.bfloat16) or pass cast_2d_to_bf16=False "
+                "to avoid mixed-dtype Linear errors.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats)
     all_groups = quant_groups + fp32_groups
@@ -1804,7 +2038,9 @@ def build_zipsr_adamw(
         use_triton=use_triton,
         use_l1_lut=use_l1_lut,
         triton_num_warps=triton_num_warps,
+        triton_num_stages=triton_num_stages,
         triton_maxnreg=triton_maxnreg,
+        triton_waves_per_eu=triton_waves_per_eu,
         blocks_per_program=blocks_per_program,
         mt_max_numel=mt_max_numel,
         capturable=capturable,

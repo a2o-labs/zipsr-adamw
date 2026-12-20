@@ -43,7 +43,11 @@ from .kernels import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
-from .losses import chunked_linear_cross_entropy, chunked_lm_head_cross_entropy
+from .losses import (
+    chunked_linear_cross_entropy,
+    chunked_lm_head_cross_entropy,
+    chunked_per_token_logps_and_entropy,
+)
 from .optim import (
     SUPPORTED_MODES,
     ZIPSR_STATE_SCHEMA_VERSION,
@@ -72,7 +76,7 @@ from .seed import (
     to_signed_i64,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "ADAMW4BIT_BLOCK_SIZE",
@@ -99,6 +103,7 @@ __all__ = [
     "build_zipsr_v3_l1_tables",
     "chunked_linear_cross_entropy",
     "chunked_lm_head_cross_entropy",
+    "chunked_per_token_logps_and_entropy",
     "compute_ddp_sr_step_seed",
     "derive_hsdp_sr_seed",
     "dyn4_sr_prob_and_quant_l1_nodiv_cpu",

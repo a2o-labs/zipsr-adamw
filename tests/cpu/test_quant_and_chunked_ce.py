@@ -74,11 +74,14 @@ def test_dyn4_sr_zero_mismatch_100098_cpu_mirror() -> None:
     assert float((p_ref - p_reg).abs().max().item()) == 0.0
 
     # Dedicated eps-dominated test: scale_sqrt_bc2 (~4.47e-6) << eps (1e4) so d_r == d_l in FP32.
+    # RT-05: unconditional at_hi ensures exact codebook levels [0..15] (including v_bar == 1.0 -> 15) are preserved.
     v_tiny_scale = torch.full((16,), 1e-12, dtype=torch.float32)
     v_tiny_pos = levels * 1e-12
     u_tiny = torch.rand(16, generator=gen)
-    _, p_eps_dom = dyn4_sr_prob_and_quant_lut_ref(v_tiny_pos, v_tiny_scale, inv_sbc2, 1e4, u_tiny)
-    assert torch.all(p_eps_dom == 1.0)
+    q_eps_dom, p_eps_dom = dyn4_sr_prob_and_quant_lut_ref(v_tiny_pos, v_tiny_scale, inv_sbc2, 1e4, u_tiny)
+    assert torch.equal(q_eps_dom, torch.arange(16, dtype=torch.uint8))
+    assert float(p_eps_dom[0].item()) == 1.0
+    assert float(p_eps_dom[15].item()) == 0.0
 
 
 def _reference_ce(

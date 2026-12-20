@@ -22,7 +22,139 @@ from typing import Any
 import torch.nn as nn
 
 from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
+from ..losses.chunked_ce import _is_plain_linear, chunked_linear_cross_entropy
 from ..optim import ZipSRAdamW, build_zipsr_adamw
+
+_WARNED_SOFTCAP_FALLBACK: set[int] = set()
+
+
+def _is_dtensor(t: Any) -> bool:
+    return hasattr(t, "device_mesh") and hasattr(t, "placements")
+
+
+def resolve_base_and_lm_head(model: nn.Module) -> tuple[nn.Module, nn.Linear] | None:
+    """Unwrap DDP/FSDP2/PEFT wrappers to locate `(backbone, lm_head)` without allocating logits.
+
+    Fails closed (returns `None`) for custom/non-Linear heads (including PEFT `lora.Linear` and
+    quantized heads), sharded `DTensor` `lm_head.weight`, or models declaring
+    `final_logit_softcapping` or non-unit `logit_scale` / `logits_scaling`.
+    """
+    raw = model.module if hasattr(model, "module") else model
+    if hasattr(raw, "get_base_model") and callable(raw.get_base_model):
+        inner = raw.get_base_model()
+    else:
+        inner = raw
+    lm_head = getattr(inner, "lm_head", None) or getattr(inner, "embed_out", None)
+    backbone = (
+        getattr(inner, "model", None)
+        or getattr(inner, "transformer", None)
+        or getattr(inner, "gpt_neox", None)
+    )
+    if backbone is None or lm_head is None or not _is_plain_linear(lm_head):
+        return None
+    if _is_dtensor(lm_head.weight):
+        return None
+    cfg = getattr(inner, "config", None)
+    softcap = getattr(cfg, "final_logit_softcapping", None)
+    logit_scale = getattr(cfg, "logit_scale", None)
+    logits_scaling = getattr(cfg, "logits_scaling", None)
+    bad_scale = (
+        (logit_scale is not None and float(logit_scale) != 1.0)
+        or (logits_scaling is not None and float(logits_scaling) != 1.0)
+    )
+    if softcap is not None or bad_scale:
+        mid = id(inner)
+        if mid not in _WARNED_SOFTCAP_FALLBACK:
+            _WARNED_SOFTCAP_FALLBACK.add(mid)
+            reason = (
+                "final_logit_softcapping"
+                if softcap is not None
+                else "non-unit logit_scale/logits_scaling"
+            )
+            warnings.warn(
+                f"resolve_base_and_lm_head: model declares {reason}; "
+                "failing closed to standard forward/loss.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return None
+    return backbone, lm_head
+
+
+def compute_chunked_ce_loss(
+    model: nn.Module,
+    inputs: dict[str, Any],
+    *,
+    chunk_size: int = 2048,
+    num_items_in_batch: Any = None,
+    ignore_index: int = -100,
+) -> Any | None:
+    """Compute exact chunked CE loss without `[B, T, V]` logits, honoring `num_items_in_batch`."""
+    if "labels" not in inputs:
+        return None
+    resolved = resolve_base_and_lm_head(model)
+    if resolved is None:
+        return None
+    backbone, lm_head = resolved
+    labels = inputs["labels"]
+    fwd_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+    out = backbone(**fwd_inputs, use_cache=False)
+    hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+    return chunked_linear_cross_entropy(
+        hidden,
+        lm_head.weight,
+        labels,
+        bias=getattr(lm_head, "bias", None),
+        ignore_index=ignore_index,
+        shift_labels=True,
+        n_items=num_items_in_batch,
+        chunk_size=chunk_size,
+        reduction="mean",
+    )
+
+
+class ZipSRTrainerMixin:
+    """Shared HF `Trainer` / `LLaMA-Factory` mixin attaching `ZipSRAdamW` + optional chunked CE."""
+
+    zipsr_optimizer_overrides: dict[str, Any] | None = None
+    zipsr_chunked_ce: bool = False
+    zipsr_chunked_ce_chunk_size: int = 2048
+
+    def create_optimizer(self) -> Any:
+        if getattr(self, "optimizer", None) is None:
+            factory = ZipSROptimizerFactory(
+                mode="bf16_sr_noeco",
+                use_cautious=True,
+                cautious_2d_only=True,
+                emb_state_fp32=False,
+                use_l1_lut=True,
+                **dict(self.zipsr_optimizer_overrides or {}),
+            )
+            self.optimizer = factory(self.model, self.args)  # type: ignore[attr-defined]
+        return self.optimizer  # type: ignore[attr-defined]
+
+    def compute_loss(
+        self,
+        model: nn.Module,
+        inputs: dict[str, Any],
+        return_outputs: bool = False,
+        num_items_in_batch: Any = None,
+    ) -> Any:
+        if self.zipsr_chunked_ce and not return_outputs and "labels" in inputs:
+            loss = compute_chunked_ce_loss(
+                model,
+                inputs,
+                chunk_size=self.zipsr_chunked_ce_chunk_size,
+                num_items_in_batch=num_items_in_batch,
+            )
+            if loss is not None:
+                return loss
+        return super().compute_loss(  # type: ignore[misc]
+            model,
+            inputs,
+            return_outputs=return_outputs,
+            num_items_in_batch=num_items_in_batch,
+        )
 
 
 def make_zipsr_factory(

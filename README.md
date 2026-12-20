@@ -74,7 +74,16 @@ pip install "zipsr-adamw[bench]"
 pip install "zipsr-adamw[scaling]"
 ```
 
-> **ROCm Warning**: On AMD ROCm systems, **do NOT** run `pip install "zipsr-adamw[triton]"`. Installing PyPI `triton>=3.0` can overwrite `pytorch-triton-rocm`. Use the Triton wheel bundled with your ROCm PyTorch installation.
+> **ROCm & Intel XPU Warning**: On AMD ROCm systems, **do NOT** run `pip install "zipsr-adamw[triton]"`; PyPI `triton>=3.0` can overwrite `pytorch-triton-rocm`. Use the Triton wheel bundled with your ROCm PyTorch installation. On Intel XPU with PyTorch `>=2.10+xpu`, use `triton-xpu` from the PyTorch `/whl/xpu` index (not legacy `pytorch-triton-xpu`).
+
+## What's New in `v0.1.1`
+
+- **ROCm RDNA3/4 & CDNA3 + Intel `torch.xpu` Backend Profiles**: Hardware-aware Triton v3 launch defaults (`num_warps=1`, `num_stages=1`, `waves_per_eu=2` strictly on `IS_HIP`, `blocks_per_program_mt=4`, uncapped `mt_max_numel`), explicit `LUT_CACHE_MOD=".ca"` preserved across CUDA/ROCm/XPU (avoiding `triton-xpu` `.cg` bypass), scalar 64-bit SGPR block bases + `_philox4x32_scalar_hi`, and race-free `_mt_cache` LRU (`128` entries, stream-keyed).
+- **Verified Hardware Gains (`v0.1.1`)**:
+  - **AMD RX 7800 XT (ROCm 6.4, pure default settings, `0` register spills)**: `GPT-2 124M` **`2.52x`** (`3.59 ms` vs `9.05 ms` `AdamW(fused)`, `0.75 GiB` alloc) and `ModernLlama 125M` **`2.41x`** (`3.89 ms` vs `9.36 ms`, `0.74 GiB` alloc), up from `0.78x` / `0.83x` in `v0.1.0`; `2/2` GPU pytest PASS, `emb_fp32_numel=0`, `40`-group LLRD `0` thrashing.
+  - **NVIDIA `2x Tesla T4` (CUDA 13.0 NCCL)**: `2/2` GPU pytest PASS, `0` Triton bypass / `365` Triton calls per rank in internal FSDP2 step-in-backward verification, `DCP 2->1` & uneven `[191, 128]` `0.0` diff, `40`-group LLRD `0` thrashing, and `0.0 * NaN = NaN` Triton protection.
+- **RLVR Chunked Log-Probs & Entropy (`zipsr_adamw.losses.chunked_per_token_logps_and_entropy`)**: Zero-`.item()` exact chunked per-token log-probabilities and Shannon entropy with causal-shift leakage guard (`shift_inputs=True`) and autograd-safe empty returns.
+- **Apache-2.0 Framework Integrations (`zipsr_adamw.integrations`)**: `trl` (`ZipSRSFTTrainer`, `ZipSRGRPOTrainer`), `verl` (`build_verl_tier0_config`, `tag_verl_model_for_zipsr`, `ZipSRVerlAdamW`), `axolotl` (`ZipSRAxolotlPlugin`), and `llamafactory` (`ZipSRTrainerMixin`, `build_llamafactory_zipsr_optimizer`, `patch_llamafactory_custom_trainer`).
 
 ## Minimal Usage
 
@@ -87,17 +96,20 @@ model = MyModel()
 bundle = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=1e-3, weight_decay=0.1)
 optimizer = bundle.optimizer
 
-loss = chunked_linear_cross_entropy(hidden, lm_head, labels=input_ids, shift_labels=True)
+with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+    loss = chunked_linear_cross_entropy(hidden, lm_head, labels=input_ids, shift_labels=True)
 loss.backward()
 optimizer.step()
 optimizer.zero_grad(set_to_none=True)
 ```
 
-## Known Limitations (`v0.1.0`)
+## Known Limitations (`v0.1.1`)
 
-- GPU Triton kernels (`tests/gpu/`), live `CUDAGraph` capture, `2^31`-element HBM addressing, NCCL async stream synchronization, and `torchao` subclass MRO require GPU hardware verification.
+- When `promote_embeddings=True` / `promote_norms=True` is combined with `cast_2d_to_bf16=True`, run forward passes under `torch.amp.autocast(..., dtype=torch.bfloat16)` (or pass `cast_2d_to_bf16=False`) to avoid FP32-embedding into BF16-linear dtype mismatches.
+- Direction #3 (`FSDP2StepInBackwardController` and `ZeroSyncInBackwardClipper`) is deferred out of the top-level `v0.1.1` API to `v0.2` (remains internal under `zipsr_adamw.distributed.fsdp2_controller` while GA/offload/multi-GPU checks finalize).
+- Live hardware verification on Intel XPU (`torch.xpu` + `triton-xpu`) and AMD CDNA3 (`gfx942`/`gfx950`) awaits external hardware windows.
 - `step_in_backward=True` auto-installs backward hooks in `ZipsrEmb32StepController.__init__` and flushes leftover microstep grads in `controller.step()`, but remains structurally incompatible with global `max_grad_norm`, `DTensor` sharded parameters, `DDPTransientFP32GradController` hooks, and `GradScaler`.
-- `fsdp2_unshard=True` in `chunked_linear_cross_entropy` wraps only forward chunk execution; preventing repeated FSDP2 resharding during `loss.backward()` requires configuring `set_reshard_after_forward(False)` outside the loss call.
+- `fsdp2_unshard=True` in `chunked_linear_cross_entropy` and `chunked_per_token_logps_and_entropy` wraps only forward chunk execution; preventing repeated FSDP2 resharding during `loss.backward()` requires configuring `set_reshard_after_forward(False)` outside the loss call.
 - Hugging Face `Trainer(optimizer_cls_and_kwargs=...)` does not pass `model` or parameter names to `Optimizer.__init__`; pass `optimizers=(make_zipsr_factory(model, ...), None)` or subclass `Trainer.create_optimizer(self)` for full Emb32/LN32 and untied-`lm_head`/router protection.
 - `load_state_dict` uses Schema v2 (`zipsr_meta`) and fails closed on header/dtype mismatch; use `migrate_v1_state_dict()` to upgrade legacy Schema v1 (`"m"`/`"v"`) checkpoints.
 - `use_transient_fp32_grad="auto"` activates transient FP32 gradient accumulation only when `grad_accum >= 5`; `scale_grads_by_inv_ga` defaults to `False`.

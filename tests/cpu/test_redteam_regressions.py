@@ -326,6 +326,7 @@ def test_p1_01_chunked_ce_legacy_signature_and_mt_foreach_wiring() -> None:
     mt_calls: list[int] = []
     with (
         patch("zipsr_adamw.optim.TRITON_ZIPSR_AVAILABLE", True),
+        patch("zipsr_adamw.optim.is_triton_device", return_value=True),
         patch.object(torch.Tensor, "is_cuda", new=True),
         patch("zipsr_adamw.optim.launch_zipsr_multitensor_step", side_effect=lambda b, **kw: mt_calls.append(b["n_tensors"])),
         patch.object(torch, "_foreach_addcdiv_", wraps=torch._foreach_addcdiv_) as spy_fe,
@@ -552,9 +553,15 @@ def test_p1_07_and_p1_08_defaults_mixin_and_packaging() -> None:
 
     pyproject_txt = (_PKG_ROOT / "pyproject.toml").read_text()
     assert "triton>=3.0" in pyproject_txt
+    assert "https://github.com/a2o-labs/zipsr-adamw" in pyproject_txt
     assert "github.com/example" not in pyproject_txt
+    codeowners_txt = (_PKG_ROOT / "CODEOWNERS").read_text()
+    assert "placeholder" not in codeowners_txt.lower()
+    assert "zipsr-adamw-maintainers" not in codeowners_txt
+    assert any(ln.strip().startswith("*") and "@" in ln for ln in codeowners_txt.splitlines())
     readme_txt = (_PKG_ROOT / "README.md").read_text()
     assert "pytorch-triton-rocm" in readme_txt
+    assert "triton-xpu" in readme_txt
 
     # Validate LLaMA-Factory Trainer mixin signature `create_optimizer(self)`
     import importlib.util
@@ -682,7 +689,8 @@ def test_p2_01_p2_02_p2_03_p2_04_p2_05_p2_06() -> None:
             maxnreg=64,
         )
     assert spy_op.call_count == 1
-    assert spy_op.call_args.args[-1] == 64
+    # Trailing args after eff_maxnreg: (eff_cache_mod, eff_wpe).
+    assert spy_op.call_args.args[-3] == 64
 
     # P2-06: full 64-bit seed (k1 != 0, 0 collisions in 112k draws) & Philox upper key/offset sensitivity
     seeds: set[int] = set()

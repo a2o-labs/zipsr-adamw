@@ -59,7 +59,6 @@ _EMBED_NAME_TOKENS: tuple[str, ...] = (
     "position_embeddings",
     "token_embedding",
     "pos_embedding",
-    "lm_head",
 )
 
 
@@ -74,11 +73,10 @@ def is_1d_norm_module(module: nn.Module) -> bool:
 
 
 def is_embedding_module(module: nn.Module, name: str = "") -> bool:
-    """Return True if `module` is an embedding layer (or matches common embedding/head names)."""
+    """Return True if `module` is an embedding layer (dot-segment match; excludes untied `lm_head`)."""
     if isinstance(module, nn.Embedding):
         return True
-    low = name.lower()
-    return any(tok in low for tok in _EMBED_NAME_TOKENS)
+    return bool(name) and _name_matches_patterns(name, _EMBED_NAME_TOKENS)
 
 
 _DIRECT_EMBED_PARAM_TOKENS: tuple[str, ...] = (
@@ -117,17 +115,24 @@ def _name_matches_patterns(name: str, patterns: Sequence[str]) -> bool:
     return False
 
 
+def match_exempt_cautious_names(
+    names: Sequence[str],
+    patterns: Sequence[str] | None = None,
+) -> set[str]:
+    """Return canonical parameter names from a sequence exempt from Cautious masking."""
+    pats = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS if patterns is None else tuple(patterns)
+    return {str(name) for name in names if _name_matches_patterns(str(name), pats)}
+
+
 def match_exempt_cautious_param_names(
     model: nn.Module,
     patterns: Sequence[str] | None = None,
 ) -> set[str]:
     """Return canonical parameter names exempt from Cautious masking via segment matching."""
-    pats = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS if patterns is None else tuple(patterns)
-    matched: set[str] = set()
-    for name, _p in model.named_parameters(remove_duplicate=False):
-        if _name_matches_patterns(name, pats):
-            matched.add(str(name))
-    return matched
+    return match_exempt_cautious_names(
+        [str(name) for name, _p in model.named_parameters(remove_duplicate=False)],
+        patterns=patterns,
+    )
 
 
 def match_exempt_cautious_param_ids(
@@ -206,6 +211,7 @@ def split_zipsr_param_groups(
     eps: float = 1e-8,
     promote_embeddings: bool = True,
     promote_norms: bool = True,
+    emb_state_fp32: bool = False,
     exempt_cautious_patterns: Sequence[str] | None = None,
     no_decay_1d: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
@@ -270,7 +276,7 @@ def split_zipsr_param_groups(
             "weight_decay": float(weight_decay) if use_decay else 0.0,
             "zipsr_emb": bool(is_emb),
             "zipsr_norm": bool(is_norm),
-            "fp32_state": bool(is_fp32_grp),
+            "fp32_state": bool(is_norm or (is_emb and emb_state_fp32)),
             "cautious_exempt": bool(is_exempt),
         }
         if is_fp32_grp:

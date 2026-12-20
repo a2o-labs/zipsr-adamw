@@ -20,14 +20,17 @@ from .triton_v3 import (
     WEIGHT_MODE_BF16_RTN_ECO050,
     WEIGHT_MODE_BF16_SR_NOECO,
     WEIGHT_MODE_FP32_MASTER,
+    BackendProfile,
     build_zipsr_v3_l1_tables,
     launch_zipsr_multitensor_step,
     launch_zipsr_single_step,
+    resolve_backend_profile,
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
 
 __all__ = [
+    "BackendProfile",
     "DEFAULT_BLOCKS_PER_PROGRAM",
     "TRITON_ZIPSR_AVAILABLE",
     "WEIGHT_MODE_BF16_INT8_KAHAN",
@@ -37,6 +40,7 @@ __all__ = [
     "build_zipsr_v3_l1_tables",
     "launch_zipsr_multitensor_step",
     "launch_zipsr_single_step",
+    "resolve_backend_profile",
     "triton_launch_kwargs",
     "validate_triton_kernel_dtypes",
 ]

@@ -88,6 +88,7 @@ def test_dyn4_sr_0_mismatch_100098_gpu() -> None:
             u_rand,
             packed_tbl_ptr,
             sqrt_pair_ptr,
+            LUT_CACHE_MOD=".ca",
         )
         tl.store(q_reg_ptr + offs, q_reg, mask=mask)
         tl.store(q_l1_ptr + offs, q_l1, mask=mask)

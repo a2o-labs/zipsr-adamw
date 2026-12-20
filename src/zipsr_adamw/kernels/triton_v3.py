@@ -31,10 +31,12 @@ from __future__ import annotations
 
 import inspect
 import warnings
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 
+from .._device import is_xpu_bf16_supported
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
     build_l1_tables,
@@ -78,6 +80,140 @@ _ALLOWED_PARAM_DTYPES = (torch.bfloat16, torch.float32)
 _ALLOWED_GRAD_DTYPES = (torch.bfloat16, torch.float32)
 _WARNED_MAXNREG_DEVICES: set[str] = set()
 _L1_TABLE_CACHE: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor]] = {}
+_BACKEND_PROFILE_CACHE: dict[tuple[str, int | None, str | None], BackendProfile] = {}
+
+
+@dataclass(frozen=True)
+class BackendProfile:
+    """Backend-specific Triton v3 launch defaults resolved from device architecture."""
+
+    family: str
+    num_warps: int
+    num_stages: int
+    blocks_per_program: int
+    blocks_per_program_mt: int
+    use_l1_lut: bool
+    lut_cache_mod: str
+    mt_max_numel: int
+    waves_per_eu: int | None
+    allow_maxnreg: bool
+
+
+def _detect_hip_family(device: torch.device) -> str:
+    """Classify AMD ROCm GPU architecture from `gcnArchName`."""
+    try:
+        props = torch.cuda.get_device_properties(device)
+        arch = str(getattr(props, "gcnArchName", "") or "").lower().split(":")[0]
+    except Exception:
+        return "hip_generic"
+    if arch.startswith(("gfx11", "gfx12")):
+        return "rdna34"
+    if arch.startswith(("gfx94", "gfx95")):
+        return "cdna3"
+    if arch.startswith("gfx90"):
+        return "cdna2"
+    return "hip_generic"
+
+
+def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
+    """Resolve and cache hardware-tuned Triton v3 defaults for CUDA/ROCm/XPU/CPU."""
+    dev = torch.device(device)
+    hip_ver = getattr(torch.version, "hip", None)
+    key = (dev.type, dev.index, str(hip_ver) if hip_ver is not None else None)
+    cached = _BACKEND_PROFILE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    if dev.type == "xpu":
+        prof = BackendProfile(
+            family="xpu",
+            num_warps=4,
+            num_stages=1,
+            blocks_per_program=4,
+            blocks_per_program_mt=4,
+            use_l1_lut=True,
+            lut_cache_mod=".ca",
+            mt_max_numel=-1,
+            waves_per_eu=None,
+            allow_maxnreg=False,
+        )
+    elif dev.type == "cuda" and hip_ver is not None:
+        fam = _detect_hip_family(dev)
+        if fam == "rdna34":
+            prof = BackendProfile(
+                family="rdna34",
+                num_warps=1,
+                num_stages=1,
+                blocks_per_program=8,
+                blocks_per_program_mt=4,
+                use_l1_lut=True,
+                lut_cache_mod=".ca",
+                mt_max_numel=-1,
+                waves_per_eu=2,
+                allow_maxnreg=False,
+            )
+        elif fam == "cdna3":
+            prof = BackendProfile(
+                family="cdna3",
+                num_warps=1,
+                num_stages=1,
+                blocks_per_program=4,
+                blocks_per_program_mt=4,
+                use_l1_lut=True,
+                lut_cache_mod=".ca",
+                mt_max_numel=-1,
+                waves_per_eu=2,
+                allow_maxnreg=False,
+            )
+        else:
+            prof = BackendProfile(
+                family=fam,
+                num_warps=1,
+                num_stages=1,
+                blocks_per_program=4,
+                blocks_per_program_mt=4,
+                use_l1_lut=True,
+                lut_cache_mod=".ca",
+                mt_max_numel=-1,
+                waves_per_eu=2,
+                allow_maxnreg=False,
+            )
+    elif dev.type == "cuda":
+        bpp = 8
+        try:
+            major, _minor = torch.cuda.get_device_capability(dev)
+            if major < 8:
+                bpp = 4
+        except Exception:
+            pass
+        prof = BackendProfile(
+            family="cuda",
+            num_warps=1,
+            num_stages=2,
+            blocks_per_program=bpp,
+            blocks_per_program_mt=bpp,
+            use_l1_lut=True,
+            lut_cache_mod=".ca",
+            mt_max_numel=-1,
+            waves_per_eu=None,
+            allow_maxnreg=True,
+        )
+    else:
+        prof = BackendProfile(
+            family="cpu",
+            num_warps=1,
+            num_stages=1,
+            blocks_per_program=4,
+            blocks_per_program_mt=4,
+            use_l1_lut=False,
+            lut_cache_mod="",
+            mt_max_numel=-1,
+            waves_per_eu=None,
+            allow_maxnreg=False,
+        )
+
+    _BACKEND_PROFILE_CACHE[key] = prof
+    return prof
 
 
 def build_zipsr_v3_l1_tables(device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
@@ -100,22 +236,57 @@ def validate_triton_kernel_dtypes(
 ) -> bool:
     """Validate parameter and gradient dtypes accepted by the Triton v3 kernels.
 
-    Supports `{bfloat16, float32}` only. Returns False (or raises `TypeError` if `strict=True`)
-    for `float16`, `float64`, integer, or complex tensors.
+    Supports `{bfloat16, float32}` only. On Intel XPU, verifies `torch.xpu.is_bf16_supported()`
+    before allowing the BF16 Triton path. Returns False (or raises `TypeError` / `RuntimeError`
+    if `strict=True`) when unsupported.
     """
     ok = param.dtype in _ALLOWED_PARAM_DTYPES and grad.dtype in _ALLOWED_GRAD_DTYPES
-    if not ok and strict:
-        raise TypeError(
-            f"ZipSR Triton v3 supports BF16/FP32 only, got param={param.dtype}, grad={grad.dtype}"
-        )
-    return ok
+    if not ok:
+        if strict:
+            raise TypeError(
+                f"ZipSR Triton v3 supports BF16/FP32 only, got param={param.dtype}, grad={grad.dtype}"
+            )
+        return False
+    if param.device.type == "xpu" and (
+        param.dtype == torch.bfloat16 or grad.dtype == torch.bfloat16
+    ):
+        if not is_xpu_bf16_supported(param.device):
+            if strict:
+                raise RuntimeError(
+                    "Intel XPU device does not report BF16 support (torch.xpu.is_bf16_supported() == False)."
+                )
+            return False
+    return True
+
+
+def _supports_hip_launch_kwarg(kernel_fn: Any, name: str) -> bool:
+    """Runtime probe whether a Triton HIP kernel launcher accepts `name` (e.g., `waves_per_eu`)."""
+    if getattr(torch.version, "hip", None) is None or not TRITON_ZIPSR_AVAILABLE or kernel_fn is None:
+        return False
+    for attr in ("run", "__call__"):
+        fn = getattr(kernel_fn, attr, None)
+        if fn is None:
+            continue
+        try:
+            sig = inspect.signature(fn)
+            if name in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return True
+        except (TypeError, ValueError):
+            pass
+    try:
+        from triton.backends.amd.compiler import HIPOptions  # type: ignore[import-not-found]
+
+        return name in getattr(HIPOptions, "__dataclass_fields__", {}) or hasattr(HIPOptions, name)
+    except Exception:
+        return False
 
 
 def _supports_maxnreg(kernel_fn: Any) -> bool:
     """Runtime probe whether a Triton kernel launcher accepts `maxnreg`."""
     if not TRITON_ZIPSR_AVAILABLE or kernel_fn is None:
         return False
-    # Check triton.compiler.AttrsDescriptor or JITFunction.run signature heuristically.
     for attr in ("run", "__call__"):
         fn = getattr(kernel_fn, attr, None)
         if fn is None:
@@ -130,7 +301,6 @@ def _supports_maxnreg(kernel_fn: Any) -> bool:
         import triton.runtime.driver as _drv  # type: ignore[import-not-found]
 
         _ = _drv
-        # Triton 3.x CUDA backend accepts `maxnreg` via compiler options/kwargs.
         ver = getattr(triton, "__version__", "0.0")
         major = int(str(ver).split(".")[0])
         return major >= 3
@@ -142,37 +312,44 @@ def triton_launch_kwargs(
     device: torch.device | str,
     *,
     num_warps: int | None = None,
-    num_stages: int = 2,
+    num_stages: int | None = None,
     maxnreg: int | None = None,
+    waves_per_eu: int | None = None,
     kernel_fn: Any = None,
 ) -> dict[str, Any]:
-    """Build backend-safe Triton kernel launch kwargs.
+    """Build backend-safe Triton kernel launch kwargs (`CUDA`, `ROCm`, `XPU`).
 
-    - Default `num_warps`: `1` on non-HIP CUDA, `4` on ROCm/HIP.
-    - `maxnreg` is injected ONLY when `device.type == "cuda"`, `torch.version.hip is None`,
-      AND the installed Triton launcher supports `maxnreg`.
+    - Defaults via `resolve_backend_profile`:
+      - Non-HIP CUDA: `num_warps=1`, `num_stages=2`, `maxnreg` allowed when supported.
+      - ROCm RDNA3/4 (`gfx11xx`/`gfx12xx`) & CDNA3 (`gfx942`/`gfx950`):
+        `num_warps=1`, `num_stages=1`, optional `waves_per_eu` only if launcher accepts it.
+      - Intel XPU (`torch.xpu`): `num_warps=4`, `num_stages=1`, `maxnreg` omitted.
     - Explicit `maxnreg` on ROCm/HIP, XPU, MPS, or CPU emits a `UserWarning` and omits it.
     """
     dev = torch.device(device)
     hip_ver = getattr(torch.version, "hip", None)
-    is_non_hip_cuda = dev.type == "cuda" and hip_ver is None
+    is_hip = dev.type == "cuda" and hip_ver is not None
+    profile = resolve_backend_profile(dev)
 
-    if num_warps is None:
-        eff_warps = 1 if is_non_hip_cuda else 4
-    else:
-        eff_warps = max(1, int(num_warps))
+    eff_warps = profile.num_warps if num_warps is None else max(1, int(num_warps))
+    eff_stages = profile.num_stages if num_stages is None else max(1, int(num_stages))
 
     kwargs: dict[str, Any] = {
         "num_warps": eff_warps,
-        "num_stages": max(1, int(num_stages)),
+        "num_stages": eff_stages,
     }
+    if is_hip:
+        eff_wpe = profile.waves_per_eu if waves_per_eu is None else int(waves_per_eu)
+        if eff_wpe is not None and eff_wpe > 0 and _supports_hip_launch_kwarg(kernel_fn, "waves_per_eu"):
+            kwargs["waves_per_eu"] = eff_wpe
+
     if maxnreg is not None:
-        if is_non_hip_cuda and _supports_maxnreg(kernel_fn):
+        if profile.allow_maxnreg and _supports_maxnreg(kernel_fn):
             kwargs["maxnreg"] = int(maxnreg)
         else:
             reason = (
                 f"HIP/ROCm ({hip_ver})"
-                if hip_ver is not None
+                if is_hip
                 else f"device={dev.type!r} / unsupported Triton signature"
             )
             tag = f"{dev.type}:{hip_ver}"
@@ -184,6 +361,56 @@ def triton_launch_kwargs(
                     stacklevel=2,
                 )
     return kwargs
+
+
+@_triton_jit
+def _philox4x32_scalar_hi(
+    seed_u64,
+    c0_vec,
+    c1_scalar,
+    c2_scalar,
+    c3_scalar,
+    N_ROUNDS: tl.constexpr,
+):
+    """Bit-exact Random123 Philox-4x32 keeping `(c1, c2, c3)` as SGPR scalars in round 0."""
+    M0: tl.constexpr = 0xD2511F53
+    M1: tl.constexpr = 0xCD9E8D57
+    W0: tl.constexpr = 0x9E3779B9
+    W1: tl.constexpr = 0xBB67AE85
+    M0_U64: tl.constexpr = 0x00000000D2511F53
+    M1_U64: tl.constexpr = 0x00000000CD9E8D57
+
+    k0 = (seed_u64 & 0xFFFFFFFF).to(tl.uint32)
+    k1 = ((seed_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
+
+    # Round 0: c0_vec is vector, (c1, c2, c3) are scalar SGPRs (no hoisted vector counters).
+    m0_vec = tl.full([64], M0, dtype=tl.uint32)
+    m1_vec = tl.full([64], M1, dtype=tl.uint32)
+    hi0 = tl.umulhi(c0_vec, m0_vec)
+    lo0 = c0_vec * m0_vec
+    p1_s = c2_scalar.to(tl.uint64) * M1_U64
+    hi1_s = (p1_s >> 32).to(tl.uint32)
+    lo1_s = (p1_s & 0xFFFFFFFF).to(tl.uint32)
+
+    z64 = tl.zeros([64], dtype=tl.uint32)
+    ctr0 = (hi1_s ^ c1_scalar ^ k0) + z64
+    ctr1 = lo1_s + z64
+    ctr2 = hi0 ^ c3_scalar ^ k1
+    ctr3 = lo0
+
+    for _r in tl.static_range(1, N_ROUNDS):
+        _ = M0_U64  # keep constant documented alongside M1_U64
+        k0 = k0 + W0
+        k1 = k1 + W1
+        h0 = tl.umulhi(ctr0, m0_vec)
+        l0 = ctr0 * m0_vec
+        h1 = tl.umulhi(ctr2, m1_vec)
+        l1 = ctr2 * m1_vec
+        ctr0 = h1 ^ ctr1 ^ k0
+        ctr1 = l1
+        ctr2 = h0 ^ ctr3 ^ k1
+        ctr3 = l0
+    return ctr0, ctr1, ctr2, ctr3
 
 
 # =============================================================================
@@ -375,7 +602,7 @@ def _quant_nf4_sr_reg_mul(val, inv_s, u_rand):
 
 
 @_triton_jit
-def _quant_nf4_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr):
+def _quant_nf4_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr, LUT_CACHE_MOD: tl.constexpr):
     y = tl.minimum(tl.maximum(val * inv_s, -1.0), 1.0)
     gt3 = y > 0.0795803
     t2 = tl.where(gt3, 0.4407098, -0.2844414)
@@ -398,8 +625,8 @@ def _quant_nf4_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr):
         | (gt1.to(tl.int32) << 1)
         | gt0.to(tl.int32)
     )
-    lo_val = tl.load(packed_tbl_ptr + lo, cache_modifier=".ca")
-    hi_val = tl.load(packed_tbl_ptr + lo + 1, cache_modifier=".ca")
+    lo_val = tl.load(packed_tbl_ptr + lo, cache_modifier=LUT_CACHE_MOD)
+    hi_val = tl.load(packed_tbl_ptr + lo + 1, cache_modifier=LUT_CACHE_MOD)
     span = tl.maximum(hi_val - lo_val, 1e-30)
     prob_hi = tl.minimum(tl.maximum((y - lo_val) / span, 0.0), 1.0)
     chosen = tl.where(u_rand < prob_hi, lo + 1, lo)
@@ -418,7 +645,8 @@ def _quant_zipsr_dyn4_reg_nodiv(
     eps,
     u_rand,
 ):
-    """Zero-div Dyn4 preconditioner-space SR with `d_r > d_l` and exact endpoint guards."""
+    """Zero-div Dyn4 preconditioner-space SR with `d_r > d_l` and zero extra endpoint trees."""
+    _ = v_sc
     v_bar = tl.minimum(tl.maximum(v_pos * inv_v_sc, 0.0), 1.0)
     gt3 = v_bar > 0.26875
     t2 = tl.where(gt3, 0.71875, 0.04375)
@@ -448,16 +676,18 @@ def _quant_zipsr_dyn4_reg_nodiv(
     sqrt_lo = _dequant_sqrt_dyn4_reg(lo)
     sqrt_hi = _dequant_sqrt_dyn4_reg(hi)
     inv_dsqrt = _dequant_inv_dsqrt_dyn4_reg(lo)
-    d_l = sqrt_lo * scale_sqrt_bc2 + eps
-    d_r = sqrt_hi * scale_sqrt_bc2 + eps
-    diff_r = sqrt_hi * scale_sqrt_bc2 - sqrt_v_bc2
+    d_l_raw = sqrt_lo * scale_sqrt_bc2
+    d_r_raw = sqrt_hi * scale_sqrt_bc2
+    d_l = d_l_raw + eps
+    d_r = d_r_raw + eps
+    diff_r = d_r_raw - sqrt_v_bc2
     prob_left_raw = (inv_den * d_l) * (diff_r * inv_dsqrt) * inv_scale_sqrt_bc2
     valid = (scale_sqrt_bc2 > 1e-30) & (d_r > d_l)
     prob_left = tl.where(valid, tl.minimum(tl.maximum(prob_left_raw, 0.0), 1.0), 1.0)
     at_lo = (v_bar <= lo_lvl) | ((v_sc > 0.0) & (v_pos <= lo_lvl * v_sc))
     at_hi = (v_bar >= hi_lvl) | ((v_sc > 0.0) & (v_pos >= hi_lvl * v_sc))
     prob_left = tl.where(valid & at_lo, 1.0, prob_left)
-    prob_left = tl.where(valid & at_hi, 0.0, prob_left)
+    prob_left = tl.where(at_hi, 0.0, prob_left)
     chosen = tl.where(u_rand < prob_left, lo, hi)
     return chosen.to(tl.uint8) & 0x0F
 
@@ -475,8 +705,9 @@ def _quant_zipsr_dyn4_l1_nodiv(
     u_rand,
     packed_tbl_ptr,
     sqrt_pair_u64_ptr,
+    LUT_CACHE_MOD: tl.constexpr,
 ):
-    """L1-cached zero-div Dyn4 preconditioner-space SR with `d_r > d_l` and exact endpoint guards."""
+    """L1-cached zero-div Dyn4 SR with exact `lo_lvl`/`hi_lvl` guards and `d_r > d_l`."""
     v_bar = tl.minimum(tl.maximum(v_pos * inv_v_sc, 0.0), 1.0)
     gt3 = v_bar > 0.26875
     t2 = tl.where(gt3, 0.71875, 0.04375)
@@ -499,23 +730,26 @@ def _quant_zipsr_dyn4_l1_nodiv(
         | (gt1.to(tl.int32) << 1)
         | gt0.to(tl.int32)
     )
-    lo_lvl = tl.load(packed_tbl_ptr + 16 + lo, cache_modifier=".ca")
-    hi_lvl = tl.load(packed_tbl_ptr + 16 + lo + 1, cache_modifier=".ca")
-    pair_u64 = tl.load(sqrt_pair_u64_ptr + lo, cache_modifier=".ca")
+    hi = lo + 1
+    lo_lvl = tl.load(packed_tbl_ptr + 16 + lo, cache_modifier=LUT_CACHE_MOD)
+    hi_lvl = tl.load(packed_tbl_ptr + 16 + hi, cache_modifier=LUT_CACHE_MOD)
+    pair_u64 = tl.load(sqrt_pair_u64_ptr + lo, cache_modifier=LUT_CACHE_MOD)
     sqrt_lo = (pair_u64 & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
     sqrt_hi = ((pair_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
-    inv_dsqrt = tl.load(packed_tbl_ptr + 48 + lo, cache_modifier=".ca")
-    d_l = sqrt_lo * scale_sqrt_bc2 + eps
-    d_r = sqrt_hi * scale_sqrt_bc2 + eps
-    diff_r = sqrt_hi * scale_sqrt_bc2 - sqrt_v_bc2
+    inv_dsqrt = tl.load(packed_tbl_ptr + 48 + lo, cache_modifier=LUT_CACHE_MOD)
+    d_l_raw = sqrt_lo * scale_sqrt_bc2
+    d_r_raw = sqrt_hi * scale_sqrt_bc2
+    d_l = d_l_raw + eps
+    d_r = d_r_raw + eps
+    diff_r = d_r_raw - sqrt_v_bc2
     prob_left_raw = (inv_den * d_l) * (diff_r * inv_dsqrt) * inv_scale_sqrt_bc2
     valid = (scale_sqrt_bc2 > 1e-30) & (d_r > d_l)
     prob_left = tl.where(valid, tl.minimum(tl.maximum(prob_left_raw, 0.0), 1.0), 1.0)
     at_lo = (v_bar <= lo_lvl) | ((v_sc > 0.0) & (v_pos <= lo_lvl * v_sc))
     at_hi = (v_bar >= hi_lvl) | ((v_sc > 0.0) & (v_pos >= hi_lvl * v_sc))
     prob_left = tl.where(valid & at_lo, 1.0, prob_left)
-    prob_left = tl.where(valid & at_hi, 0.0, prob_left)
-    chosen = tl.where(u_rand < prob_left, lo, lo + 1)
+    prob_left = tl.where(at_hi, 0.0, prob_left)
+    chosen = tl.where(u_rand < prob_left, lo, hi)
     return chosen.to(tl.uint8) & 0x0F
 
 
@@ -533,6 +767,7 @@ def _zipsr_v3_tile_update(
     lr,
     lr_ptr,
     step_ptr,
+    lr_scale_ptr,
     step_counter,
     beta1,
     beta2,
@@ -554,211 +789,236 @@ def _zipsr_v3_tile_update(
     USE_L1_LUT: tl.constexpr,
     PHILOX_ROUNDS: tl.constexpr,
     CAPTURED_TENSORS: tl.constexpr,
+    HAS_LR_SCALE: tl.constexpr,
+    LUT_CACHE_MOD: tl.constexpr,
 ):
-    b1_f = beta1.to(tl.float32)
-    b2_f = beta2.to(tl.float32)
-    one_m_b1 = 1.0 - b1_f
-    one_m_b2 = 1.0 - b2_f
-    if CAPTURED_TENSORS:
-        lr_f = tl.load(lr_ptr).to(tl.float32)
-        step_f = tl.load(step_ptr).to(tl.float32)
-        b1_pow = tl.where(b1_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b1_f, 1e-30))), 0.0)
-        b2_pow = tl.where(b2_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b2_f, 1e-30))), 0.0)
-        bc1_f = tl.maximum(1.0 - b1_pow, 1e-30)
-        inv_bc1_f = 1.0 / bc1_f
-        inv_sbc2_f = tl.rsqrt(tl.maximum(1.0 - b2_pow, 1e-30))
-        is_first_rt = step_f <= 1.5
-        step_u64 = step_f.to(tl.uint64)
+    if HAS_LR_SCALE:
+        ls_f = tl.load(lr_scale_ptr).to(tl.float32)
+        do_step = ls_f > 0.0
     else:
-        lr_f = lr.to(tl.float32)
-        inv_bc1_f = inv_bc1.to(tl.float32)
-        bc1_f = bc1.to(tl.float32)
-        inv_sbc2_f = inv_sqrt_bc2.to(tl.float32)
-        is_first_rt = IS_FIRST_STEP
-        step_u64 = tl.full((), step_counter, dtype=tl.int64).to(tl.uint64)
+        ls_f = tl.full((), 1.0, dtype=tl.float32)
+        do_step = True
 
-    eps_f = eps.to(tl.float32)
-    decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
-    eco_gain_f = eco_ef_gain.to(tl.float32)
-    eco_cap_f = eco_ef_cap.to(tl.float32)
-    inv_lr_f = 1.0 / tl.maximum(lr_f, 1e-8)
+    if do_step:
+        b1_f = beta1.to(tl.float32)
+        b2_f = beta2.to(tl.float32)
+        one_m_b1 = 1.0 - b1_f
+        one_m_b2 = 1.0 - b2_f
+        if CAPTURED_TENSORS:
+            lr_f = tl.load(lr_ptr).to(tl.float32)
+            step_f = tl.load(step_ptr).to(tl.float32)
+            b1_pow = tl.where(b1_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b1_f, 1e-30))), 0.0)
+            b2_pow = tl.where(b2_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b2_f, 1e-30))), 0.0)
+            bc1_f = tl.maximum(1.0 - b1_pow, 1e-30)
+            inv_bc1_f = 1.0 / bc1_f
+            inv_sbc2_f = tl.rsqrt(tl.maximum(1.0 - b2_pow, 1e-30))
+            is_first_rt = step_f <= 1.5
+            step_u64 = step_f.to(tl.uint64)
+        else:
+            lr_f = lr.to(tl.float32)
+            inv_bc1_f = inv_bc1.to(tl.float32)
+            bc1_f = bc1.to(tl.float32)
+            inv_sbc2_f = inv_sqrt_bc2.to(tl.float32)
+            is_first_rt = IS_FIRST_STEP
+            step_u64 = tl.full((), step_counter, dtype=tl.int64).to(tl.uint64)
 
-    offs_128 = tl.arange(0, 128).to(tl.int64)
-    offs_64 = tl.arange(0, 64).to(tl.int64)
-    blk0_64 = blk0.to(tl.int64)
-    n_blk_64 = n_blk.to(tl.int64)
-    step_lo = (step_u64 & 0xFFFFFFFF).to(tl.uint32)
-    step_hi = ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
-    c2_vec = tl.full([64], 0, dtype=tl.uint32) + step_lo
-    c3_vec = tl.full([64], 0, dtype=tl.uint32) + step_hi
-    seed_u64 = tl.full((), base_seed, dtype=tl.int64).to(tl.uint64)
-    flt_max_f: tl.constexpr = 3.4028234663852886e38
+        eff_lr_f = lr_f * ls_f
+        nonzero_lr = eff_lr_f != 0.0
+        eps_f = eps.to(tl.float32)
+        decay_f = 1.0 - eff_lr_f * weight_decay.to(tl.float32)
+        eco_gain_f = eco_ef_gain.to(tl.float32)
+        eco_cap_f = eco_ef_cap.to(tl.float32)
+        inv_lr_f = 1.0 / tl.maximum(eff_lr_f, 1e-8)
 
-    for b_iter in range(BLOCKS_PER_PROGRAM):
-        blk_id_64 = blk0_64 + b_iter
-        if blk_id_64 < n_blk_64:
-            elem_offs = blk_id_64 * 128 + offs_128
-            byte_offs = blk_id_64 * 64 + offs_64
+        # Scalar 64-bit SGPR block bases + 32-bit VGPR offsets (zero >2^31 overflow, half address VGPRs).
+        offs_128 = tl.arange(0, 128)
+        offs_64 = tl.arange(0, 64)
+        blk0_64 = blk0.to(tl.int64)
+        n_blk_64 = n_blk.to(tl.int64)
+        c2_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32)
+        c3_scalar = ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
+        seed_u64 = tl.full((), base_seed, dtype=tl.int64).to(tl.uint64)
+        flt_max_f: tl.constexpr = 3.4028234663852886e38
 
-            w = tl.load(p_ptr + elem_offs).to(tl.float32)
-            g = tl.load(g_ptr + elem_offs).to(tl.float32)
+        for b_iter in range(BLOCKS_PER_PROGRAM):
+            blk_id_64 = blk0_64 + b_iter
+            if blk_id_64 < n_blk_64:
+                elem_base = blk_id_64 * 128
+                byte_base = blk_id_64 * 64
+                p_blk = p_ptr + elem_base
+                g_blk = g_ptr + elem_base
+                mq_blk = m_q_ptr + byte_base
+                vq_blk = v_q_ptr + byte_base
 
-            if CAPTURED_TENSORS:
-                ms_prev = tl.load(m_scale_ptr + blk_id_64).to(tl.float32)
-                vs_prev = tl.load(v_scale_ptr + blk_id_64).to(tl.float32)
-                mb_prev = tl.load(m_q_ptr + byte_offs)
-                vb_prev = tl.load(v_q_ptr + byte_offs)
-                mc_128 = tl.reshape(
-                    tl.join((mb_prev & 0x0F).to(tl.int32), ((mb_prev >> 4) & 0x0F).to(tl.int32)),
-                    (128,),
-                )
-                vc_128 = tl.reshape(
-                    tl.join((vb_prev & 0x0F).to(tl.int32), ((vb_prev >> 4) & 0x0F).to(tl.int32)),
-                    (128,),
-                )
-                if USE_L1_LUT:
-                    m_dec = tl.load(packed_tbl_ptr + mc_128, cache_modifier=".ca") * ms_prev
-                    v_dec = tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=".ca") * vs_prev
+                w = tl.load(p_blk + offs_128).to(tl.float32)
+                g = tl.load(g_blk + offs_128).to(tl.float32)
+
+                if CAPTURED_TENSORS:
+                    ms_prev = tl.load(m_scale_ptr + blk_id_64).to(tl.float32)
+                    vs_prev = tl.load(v_scale_ptr + blk_id_64).to(tl.float32)
+                    mb_prev = tl.load(mq_blk + offs_64)
+                    vb_prev = tl.load(vq_blk + offs_64)
+                    mc_128 = tl.reshape(
+                        tl.join((mb_prev & 0x0F).to(tl.int32), ((mb_prev >> 4) & 0x0F).to(tl.int32)),
+                        (128,),
+                    )
+                    vc_128 = tl.reshape(
+                        tl.join((vb_prev & 0x0F).to(tl.int32), ((vb_prev >> 4) & 0x0F).to(tl.int32)),
+                        (128,),
+                    )
+                    if USE_L1_LUT:
+                        m_dec = tl.load(packed_tbl_ptr + mc_128, cache_modifier=LUT_CACHE_MOD) * ms_prev
+                        v_dec = tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=LUT_CACHE_MOD) * vs_prev
+                    else:
+                        m_dec = _dequant_nf4_reg(mc_128) * ms_prev
+                        v_dec = _dequant_dyn4_reg(vc_128) * vs_prev
+                    z_128 = tl.zeros([128], dtype=tl.float32)
+                    m_prev = tl.where(is_first_rt, z_128, m_dec)
+                    v_prev = tl.where(is_first_rt, z_128, v_dec)
+                elif IS_FIRST_STEP:
+                    m_prev = tl.zeros([128], dtype=tl.float32)
+                    v_prev = tl.zeros([128], dtype=tl.float32)
                 else:
-                    m_dec = _dequant_nf4_reg(mc_128) * ms_prev
-                    v_dec = _dequant_dyn4_reg(vc_128) * vs_prev
-                z_128 = tl.zeros([128], dtype=tl.float32)
-                m_prev = tl.where(is_first_rt, z_128, m_dec)
-                v_prev = tl.where(is_first_rt, z_128, v_dec)
-            elif IS_FIRST_STEP:
-                m_prev = tl.zeros([128], dtype=tl.float32)
-                v_prev = tl.zeros([128], dtype=tl.float32)
-            else:
-                ms_prev = tl.load(m_scale_ptr + blk_id_64).to(tl.float32)
-                vs_prev = tl.load(v_scale_ptr + blk_id_64).to(tl.float32)
-                mb_prev = tl.load(m_q_ptr + byte_offs)
-                vb_prev = tl.load(v_q_ptr + byte_offs)
-                mc_128 = tl.reshape(
-                    tl.join((mb_prev & 0x0F).to(tl.int32), ((mb_prev >> 4) & 0x0F).to(tl.int32)),
-                    (128,),
+                    ms_prev = tl.load(m_scale_ptr + blk_id_64).to(tl.float32)
+                    vs_prev = tl.load(v_scale_ptr + blk_id_64).to(tl.float32)
+                    mb_prev = tl.load(mq_blk + offs_64)
+                    vb_prev = tl.load(vq_blk + offs_64)
+                    mc_128 = tl.reshape(
+                        tl.join((mb_prev & 0x0F).to(tl.int32), ((mb_prev >> 4) & 0x0F).to(tl.int32)),
+                        (128,),
+                    )
+                    vc_128 = tl.reshape(
+                        tl.join((vb_prev & 0x0F).to(tl.int32), ((vb_prev >> 4) & 0x0F).to(tl.int32)),
+                        (128,),
+                    )
+                    if USE_L1_LUT:
+                        m_prev = tl.load(packed_tbl_ptr + mc_128, cache_modifier=LUT_CACHE_MOD) * ms_prev
+                        v_prev = tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=LUT_CACHE_MOD) * vs_prev
+                    else:
+                        m_prev = _dequant_nf4_reg(mc_128) * ms_prev
+                        v_prev = _dequant_dyn4_reg(vc_128) * vs_prev
+
+                m_new = b1_f * m_prev + one_m_b1 * g
+                v_new = b2_f * v_prev + one_m_b2 * (g * g)
+                v_pos = tl.maximum(v_new, 0.0)
+                sqrt_v_bc2 = tl.sqrt(v_pos) * inv_sbc2_f
+                den = sqrt_v_bc2 + eps_f
+                inv_den = 1.0 / den
+                upd = (m_new * inv_bc1_f) * inv_den
+
+                if USE_CAUTIOUS:
+                    cm = tl.where((m_new * g) > 0.0, 1.0, 0.0)
+                    act_c = tl.maximum(tl.sum(cm, axis=0), 1.0)
+                    upd = upd * cm * (128.0 / act_c)
+
+                # byte_base is always a multiple of 64, so (byte_base & 0xFFFFFFFF) + offs_64 never carries past bit 31.
+                c0_vec = (byte_base & 0xFFFFFFFF).to(tl.uint32) + offs_64.to(tl.uint32)
+                c1_scalar = ((byte_base >> 32) & 0xFFFFFFFF).to(tl.uint32)
+                r0, r1, r2, r3 = _philox4x32_scalar_hi(
+                    seed_u64, c0_vec, c1_scalar, c2_scalar, c3_scalar, N_ROUNDS=PHILOX_ROUNDS
                 )
-                vc_128 = tl.reshape(
-                    tl.join((vb_prev & 0x0F).to(tl.int32), ((vb_prev >> 4) & 0x0F).to(tl.int32)),
-                    (128,),
-                )
-                if USE_L1_LUT:
-                    m_prev = tl.load(packed_tbl_ptr + mc_128, cache_modifier=".ca") * ms_prev
-                    v_prev = tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=".ca") * vs_prev
+                u0 = r0.to(tl.uint32, bitcast=True)
+                u1 = r1.to(tl.uint32, bitcast=True)
+                u2 = r2.to(tl.uint32, bitcast=True)
+
+                if WEIGHT_MODE == 0:
+                    w_dec = w * decay_f
+                    w_ideal = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
+                    tl.store(p_blk + offs_128, w_ideal.to(p_ptr.dtype.element_ty))
+                    m_store = m_new
+                elif WEIGHT_MODE == 1:
+                    w_dec = w * decay_f
+                    w_ideal = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
+                    r16_128 = tl.reshape(tl.join(u0 & 0xFFFF, (u0 >> 16) & 0xFFFF), (128,))
+                    w_new = _fp32_to_bf16_sr_u16_triton(w_ideal, r16_128)
+                    tl.store(p_blk + offs_128, w_new.to(p_ptr.dtype.element_ty))
+                    m_store = m_new
+                elif WEIGHT_MODE == 2:
+                    k_blk = kahan_ptr + elem_base
+                    k_prev = tl.load(k_blk + offs_128).to(tl.float32)
+                    w_eff = w + (k_prev * 0.007874015718698502) * _bf16_half_ulp_f32(w)
+                    w_dec = w_eff * decay_f
+                    w_ideal = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
+                    w_new = w_ideal.to(tl.bfloat16)
+                    w_new_f32 = w_new.to(tl.float32)
+                    k_new = _pack_kahan_i8_rtn_triton(w_ideal - w_new_f32, _bf16_half_ulp_f32(w_new_f32))
+                    tl.store(p_blk + offs_128, w_new.to(p_ptr.dtype.element_ty))
+                    tl.store(k_blk + offs_128, k_new)
+                    m_store = m_new
                 else:
-                    m_prev = _dequant_nf4_reg(mc_128) * ms_prev
-                    v_prev = _dequant_dyn4_reg(vc_128) * vs_prev
+                    w_dec = w * decay_f
+                    w_ideal = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
+                    w_new = w_ideal.to(tl.bfloat16)
+                    tl.store(p_blk + offs_128, w_new.to(p_ptr.dtype.element_ty))
+                    fb_raw = eco_gain_f * (w_new.to(tl.float32) - w_ideal) * den * bc1_f * inv_lr_f
+                    fb = tl.where(nonzero_lr, fb_raw, 0.0)
+                    cap = tl.maximum(tl.abs(m_new), tl.abs(g)) * eco_cap_f
+                    m_store = m_new + tl.minimum(tl.maximum(fb, -cap), cap)
 
-            m_new = b1_f * m_prev + one_m_b1 * g
-            v_new = b2_f * v_prev + one_m_b2 * (g * g)
-            v_pos = tl.maximum(v_new, 0.0)
-            sqrt_v_bc2 = tl.sqrt(v_pos) * inv_sbc2_f
-            den = sqrt_v_bc2 + eps_f
-            inv_den = 1.0 / den
-            upd = (m_new * inv_bc1_f) * inv_den
+                m_sc_new = tl.minimum(tl.maximum(tl.max(tl.abs(m_store), axis=0), 1e-12), flt_max_f)
+                v_sc_new = tl.minimum(tl.maximum(tl.max(v_pos, axis=0), 1e-12), flt_max_f)
+                inv_m_sc = 1.0 / m_sc_new
+                inv_v_sc = 1.0 / v_sc_new
+                scale_sqrt_bc2 = tl.sqrt(v_sc_new) * inv_sbc2_f
+                inv_scale_sqrt_bc2 = 1.0 / tl.maximum(scale_sqrt_bc2, 1e-30)
 
-            if USE_CAUTIOUS:
-                cm = tl.where((m_new * g) > 0.0, 1.0, 0.0)
-                act_c = tl.maximum(tl.sum(cm, axis=0), 1.0)
-                upd = upd * cm * (128.0 / act_c)
+                if M_STOCHASTIC:
+                    u3 = r3.to(tl.uint32, bitcast=True)
+                    um_128 = tl.reshape(
+                        tl.join(
+                            (u3 & 0xFFFF).to(tl.float32) * 1.52587890625e-05,
+                            ((u3 >> 16) & 0xFFFF).to(tl.float32) * 1.52587890625e-05,
+                        ),
+                        (128,),
+                    )
+                    if USE_L1_LUT:
+                        q_m = _quant_nf4_sr_l1_mul(m_store, inv_m_sc, um_128, packed_tbl_ptr, LUT_CACHE_MOD=LUT_CACHE_MOD)
+                    else:
+                        q_m = _quant_nf4_sr_reg_mul(m_store, inv_m_sc, um_128)
+                else:
+                    q_m = _quant_nf4_rtn_reg_mul(m_store, inv_m_sc)
 
-            c0_vec = (byte_offs & 0xFFFFFFFF).to(tl.uint32)
-            c1_vec = ((byte_offs >> 32) & 0xFFFFFFFF).to(tl.uint32)
-            r0, r1, r2, r3 = tl_random.philox(seed_u64, c0_vec, c1_vec, c2_vec, c3_vec, n_rounds=PHILOX_ROUNDS)
-            u0 = r0.to(tl.uint32, bitcast=True)
-            u1 = r1.to(tl.uint32, bitcast=True)
-            u2 = r2.to(tl.uint32, bitcast=True)
-
-            if WEIGHT_MODE == 0:
-                w_ideal = w * decay_f - lr_f * upd
-                tl.store(p_ptr + elem_offs, w_ideal.to(p_ptr.dtype.element_ty))
-                m_store = m_new
-            elif WEIGHT_MODE == 1:
-                w_ideal = w * decay_f - lr_f * upd
-                r16_128 = tl.reshape(tl.join(u0 & 0xFFFF, (u0 >> 16) & 0xFFFF), (128,))
-                w_new = _fp32_to_bf16_sr_u16_triton(w_ideal, r16_128)
-                tl.store(p_ptr + elem_offs, w_new.to(p_ptr.dtype.element_ty))
-                m_store = m_new
-            elif WEIGHT_MODE == 2:
-                k_prev = tl.load(kahan_ptr + elem_offs).to(tl.float32)
-                w_eff = w + (k_prev * 0.007874015718698502) * _bf16_half_ulp_f32(w)
-                w_ideal = w_eff * decay_f - lr_f * upd
-                w_new = w_ideal.to(tl.bfloat16)
-                w_new_f32 = w_new.to(tl.float32)
-                k_new = _pack_kahan_i8_rtn_triton(w_ideal - w_new_f32, _bf16_half_ulp_f32(w_new_f32))
-                tl.store(p_ptr + elem_offs, w_new.to(p_ptr.dtype.element_ty))
-                tl.store(kahan_ptr + elem_offs, k_new)
-                m_store = m_new
-            else:
-                w_ideal = w * decay_f - lr_f * upd
-                w_new = w_ideal.to(tl.bfloat16)
-                tl.store(p_ptr + elem_offs, w_new.to(p_ptr.dtype.element_ty))
-                fb = eco_gain_f * (w_new.to(tl.float32) - w_ideal) * den * bc1_f * inv_lr_f
-                cap = tl.maximum(tl.abs(m_new), tl.abs(g)) * eco_cap_f
-                m_store = m_new + tl.minimum(tl.maximum(fb, -cap), cap)
-
-            m_sc_new = tl.minimum(tl.maximum(tl.max(tl.abs(m_store), axis=0), 1e-12), flt_max_f)
-            v_sc_new = tl.minimum(tl.maximum(tl.max(v_pos, axis=0), 1e-12), flt_max_f)
-            inv_m_sc = 1.0 / m_sc_new
-            inv_v_sc = 1.0 / v_sc_new
-            scale_sqrt_bc2 = tl.sqrt(v_sc_new) * inv_sbc2_f
-            inv_scale_sqrt_bc2 = 1.0 / tl.maximum(scale_sqrt_bc2, 1e-30)
-
-            if M_STOCHASTIC:
-                u3 = r3.to(tl.uint32, bitcast=True)
-                um_128 = tl.reshape(
+                uv_128 = tl.reshape(
                     tl.join(
-                        (u3 & 0xFFFF).to(tl.float32) * 1.52587890625e-05,
-                        ((u3 >> 16) & 0xFFFF).to(tl.float32) * 1.52587890625e-05,
+                        (u1 >> 8).to(tl.float32) * 5.960464477539063e-08,
+                        (u2 >> 8).to(tl.float32) * 5.960464477539063e-08,
                     ),
                     (128,),
                 )
                 if USE_L1_LUT:
-                    q_m = _quant_nf4_sr_l1_mul(m_store, inv_m_sc, um_128, packed_tbl_ptr)
+                    q_v = _quant_zipsr_dyn4_l1_nodiv(
+                        v_pos,
+                        sqrt_v_bc2,
+                        inv_den,
+                        inv_v_sc,
+                        v_sc_new,
+                        scale_sqrt_bc2,
+                        inv_scale_sqrt_bc2,
+                        eps_f,
+                        uv_128,
+                        packed_tbl_ptr,
+                        sqrt_pair_u64_ptr,
+                        LUT_CACHE_MOD=LUT_CACHE_MOD,
+                    )
                 else:
-                    q_m = _quant_nf4_sr_reg_mul(m_store, inv_m_sc, um_128)
-            else:
-                q_m = _quant_nf4_rtn_reg_mul(m_store, inv_m_sc)
+                    q_v = _quant_zipsr_dyn4_reg_nodiv(
+                        v_pos,
+                        sqrt_v_bc2,
+                        inv_den,
+                        inv_v_sc,
+                        v_sc_new,
+                        scale_sqrt_bc2,
+                        inv_scale_sqrt_bc2,
+                        eps_f,
+                        uv_128,
+                    )
 
-            uv_128 = tl.reshape(
-                tl.join(
-                    (u1 >> 8).to(tl.float32) * 5.960464477539063e-08,
-                    (u2 >> 8).to(tl.float32) * 5.960464477539063e-08,
-                ),
-                (128,),
-            )
-            if USE_L1_LUT:
-                q_v = _quant_zipsr_dyn4_l1_nodiv(
-                    v_pos,
-                    sqrt_v_bc2,
-                    inv_den,
-                    inv_v_sc,
-                    v_sc_new,
-                    scale_sqrt_bc2,
-                    inv_scale_sqrt_bc2,
-                    eps_f,
-                    uv_128,
-                    packed_tbl_ptr,
-                    sqrt_pair_u64_ptr,
-                )
-            else:
-                q_v = _quant_zipsr_dyn4_reg_nodiv(
-                    v_pos,
-                    sqrt_v_bc2,
-                    inv_den,
-                    inv_v_sc,
-                    v_sc_new,
-                    scale_sqrt_bc2,
-                    inv_scale_sqrt_bc2,
-                    eps_f,
-                    uv_128,
-                )
-
-            qe_m, qo_m = tl.split(tl.reshape(q_m, (64, 2)))
-            qe_v, qo_v = tl.split(tl.reshape(q_v, (64, 2)))
-            tl.store(m_q_ptr + byte_offs, (qe_m | (qo_m << 4)).to(tl.uint8))
-            tl.store(v_q_ptr + byte_offs, (qe_v | (qo_v << 4)).to(tl.uint8))
-            tl.store(m_scale_ptr + blk_id_64, m_sc_new)
-            tl.store(v_scale_ptr + blk_id_64, v_sc_new)
+                qe_m, qo_m = tl.split(tl.reshape(q_m, (64, 2)))
+                qe_v, qo_v = tl.split(tl.reshape(q_v, (64, 2)))
+                tl.store(mq_blk + offs_64, (qe_m | (qo_m << 4)).to(tl.uint8))
+                tl.store(vq_blk + offs_64, (qe_v | (qo_v << 4)).to(tl.uint8))
+                tl.store(m_scale_ptr + blk_id_64, m_sc_new)
+                tl.store(v_scale_ptr + blk_id_64, v_sc_new)
 
 
 @_triton_jit
@@ -776,6 +1036,7 @@ def zipsr_adamw_4bit_single_v3_kernel(
     lr,
     lr_ptr,
     step_ptr,
+    lr_scale_ptr,
     step_counter,
     beta1,
     beta2,
@@ -795,6 +1056,8 @@ def zipsr_adamw_4bit_single_v3_kernel(
     USE_L1_LUT: tl.constexpr,
     PHILOX_ROUNDS: tl.constexpr,
     CAPTURED_TENSORS: tl.constexpr,
+    HAS_LR_SCALE: tl.constexpr,
+    LUT_CACHE_MOD: tl.constexpr,
 ):
     pid = tl.program_id(axis=0).to(tl.int64)
     n_blk = n_elements.to(tl.int64) // 128
@@ -812,6 +1075,7 @@ def zipsr_adamw_4bit_single_v3_kernel(
         lr,
         lr_ptr,
         step_ptr,
+        lr_scale_ptr,
         step_counter,
         beta1,
         beta2,
@@ -833,6 +1097,8 @@ def zipsr_adamw_4bit_single_v3_kernel(
         USE_L1_LUT=USE_L1_LUT,
         PHILOX_ROUNDS=PHILOX_ROUNDS,
         CAPTURED_TENSORS=CAPTURED_TENSORS,
+        HAS_LR_SCALE=HAS_LR_SCALE,
+        LUT_CACHE_MOD=LUT_CACHE_MOD,
     )
 
 
@@ -872,6 +1138,7 @@ def zipsr_adamw_4bit_multitensor_v3_kernel(
     M_STOCHASTIC: tl.constexpr,
     USE_L1_LUT: tl.constexpr,
     PHILOX_ROUNDS: tl.constexpr,
+    LUT_CACHE_MOD: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     t_lo = 0
@@ -915,6 +1182,7 @@ def zipsr_adamw_4bit_multitensor_v3_kernel(
         lr,
         p_ptr,
         p_ptr,
+        p_ptr,
         step_counter,
         beta1,
         beta2,
@@ -936,6 +1204,8 @@ def zipsr_adamw_4bit_multitensor_v3_kernel(
         USE_L1_LUT=USE_L1_LUT,
         PHILOX_ROUNDS=PHILOX_ROUNDS,
         CAPTURED_TENSORS=False,
+        HAS_LR_SCALE=False,
+        LUT_CACHE_MOD=LUT_CACHE_MOD,
     )
 
 
@@ -963,6 +1233,7 @@ def _step_single_impl(
     v_q: torch.Tensor,
     v_scale: torch.Tensor,
     kahan: torch.Tensor,
+    lr_scale_t: torch.Tensor,
     packed_tbl: torch.Tensor,
     sqrt_pair_u64: torch.Tensor,
     lr: float,
@@ -984,9 +1255,12 @@ def _step_single_impl(
     m_stochastic: bool,
     use_l1_lut: bool,
     philox_rounds: int,
+    has_lr_scale: bool,
     num_warps: int,
     num_stages: int,
     maxnreg: int,
+    lut_cache_mod: str = ".ca",
+    waves_per_eu: int = -1,
 ) -> None:
     n_elements = p.numel()
     n_blk = n_elements // ADAMW4BIT_BLOCK_SIZE
@@ -999,6 +1273,8 @@ def _step_single_impl(
     extra_kw: dict[str, Any] = {"num_warps": num_warps, "num_stages": num_stages}
     if maxnreg > 0:
         extra_kw["maxnreg"] = maxnreg
+    if waves_per_eu > 0:
+        extra_kw["waves_per_eu"] = waves_per_eu
     launch_fn[grid](
         p,
         g,
@@ -1013,6 +1289,7 @@ def _step_single_impl(
         lr,
         p,
         p,
+        lr_scale_t,
         step_counter,
         beta1,
         beta2,
@@ -1032,6 +1309,8 @@ def _step_single_impl(
         USE_L1_LUT=use_l1_lut,
         PHILOX_ROUNDS=philox_rounds,
         CAPTURED_TENSORS=False,
+        HAS_LR_SCALE=has_lr_scale,
+        LUT_CACHE_MOD=lut_cache_mod,
         **extra_kw,
     )
 
@@ -1044,6 +1323,7 @@ def _step_single_captured_impl(
     v_q: torch.Tensor,
     v_scale: torch.Tensor,
     kahan: torch.Tensor,
+    lr_scale_t: torch.Tensor,
     packed_tbl: torch.Tensor,
     sqrt_pair_u64: torch.Tensor,
     lr_t: torch.Tensor,
@@ -1061,11 +1341,14 @@ def _step_single_captured_impl(
     m_stochastic: bool,
     use_l1_lut: bool,
     philox_rounds: int,
+    has_lr_scale: bool,
     num_warps: int,
     num_stages: int,
     maxnreg: int,
+    lut_cache_mod: str = ".ca",
+    waves_per_eu: int = -1,
 ) -> None:
-    """Device-resident capturable op reading `lr_t` and `step_t` on-device (zero host sync)."""
+    """Device-resident capturable op reading `lr_t`, `step_t`, and optional `lr_scale_t` on-device."""
     n_elements = p.numel()
     n_blk = n_elements // ADAMW4BIT_BLOCK_SIZE
     grid = (triton.cdiv(n_blk, blocks_per_program),)
@@ -1077,6 +1360,8 @@ def _step_single_captured_impl(
     extra_kw: dict[str, Any] = {"num_warps": num_warps, "num_stages": num_stages}
     if maxnreg > 0:
         extra_kw["maxnreg"] = maxnreg
+    if waves_per_eu > 0:
+        extra_kw["waves_per_eu"] = waves_per_eu
     launch_fn[grid](
         p,
         g,
@@ -1091,6 +1376,7 @@ def _step_single_captured_impl(
         0.0,
         lr_t,
         step_t,
+        lr_scale_t,
         0,
         beta1,
         beta2,
@@ -1110,6 +1396,8 @@ def _step_single_captured_impl(
         USE_L1_LUT=use_l1_lut,
         PHILOX_ROUNDS=philox_rounds,
         CAPTURED_TENSORS=True,
+        HAS_LR_SCALE=has_lr_scale,
+        LUT_CACHE_MOD=lut_cache_mod,
         **extra_kw,
     )
 
@@ -1139,11 +1427,11 @@ def _register_single_op() -> str:
                 mutates_args=mutates,
             )
             op.register_fake(
-                lambda p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64,
+                lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64,
                 lr, step_counter, beta1, beta2, inv_bc1, bc1, inv_sqrt_bc2, eps, weight_decay,
                 eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, is_first_step,
-                weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds,
-                num_warps, num_stages, maxnreg: None
+                weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale,
+                num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1: None
             )
             op_cap = torch.library.custom_op(
                 "zipsr_adamw::step_single_captured",
@@ -1151,11 +1439,11 @@ def _register_single_op() -> str:
                 mutates_args=mutates,
             )
             op_cap.register_fake(
-                lambda p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64,
+                lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64,
                 lr_t, step_t, beta1, beta2, eps, weight_decay,
                 eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program,
-                weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds,
-                num_warps, num_stages, maxnreg: None
+                weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale,
+                num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1: None
             )
             return "custom_op"
         except Exception:
@@ -1196,7 +1484,7 @@ def launch_zipsr_single_step(
     base_seed: int,
     step_t: torch.Tensor | None = None,
     step_counter: int = 0,
-    blocks_per_program: int = DEFAULT_BLOCKS_PER_PROGRAM,
+    blocks_per_program: int | None = None,
     is_first_step: bool = False,
     weight_mode: int = WEIGHT_MODE_BF16_SR_NOECO,
     use_cautious: bool = True,
@@ -1204,35 +1492,68 @@ def launch_zipsr_single_step(
     use_l1_lut: bool = True,
     philox_rounds: int = 7,
     num_warps: int | None = None,
-    num_stages: int = 2,
+    num_stages: int | None = None,
     maxnreg: int | None = None,
+    waves_per_eu: int | None = None,
+    lr_scale: torch.Tensor | None = None,
 ) -> None:
-    """Launch the single-tensor Triton v3 kernel with subclass unwrapping and `maxnreg` guards.
-
-    Supports both scalar host hyperparams (`zipsr_adamw::step_single`) and zero-sync
-    device-resident 0-D tensors `(lr_t, step_t)` (`zipsr_adamw::step_single_captured`)
-    for `CUDAGraph` capture. `maxnreg` is forwarded inside `triton_op` via `wrap_triton`
-    instead of bypassing the registered op.
-    """
+    """Launch the single-tensor Triton v3 kernel with strict shape validation and backend guards."""
     if not TRITON_ZIPSR_AVAILABLE:
         raise RuntimeError("Triton is not installed; use the PyTorch CPU/eager fallback.")
     p_plain = _unwrap_plain_tensor(p)
     g_plain = _unwrap_plain_tensor(g)
+    m_q_plain = _unwrap_plain_tensor(m_q)
+    m_sc_plain = _unwrap_plain_tensor(m_scale)
+    v_q_plain = _unwrap_plain_tensor(v_q)
+    v_sc_plain = _unwrap_plain_tensor(v_scale)
     validate_triton_kernel_dtypes(p_plain, g_plain, strict=True)
+
+    n_el = p_plain.numel()
+    if n_el == 0 or (n_el % ADAMW4BIT_BLOCK_SIZE) != 0:
+        raise ValueError(
+            f"launch_zipsr_single_step requires non-empty numel divisible by {ADAMW4BIT_BLOCK_SIZE}, got {n_el}."
+        )
+    exp_q = n_el // 2
+    exp_sc = n_el // ADAMW4BIT_BLOCK_SIZE
+    if g_plain.numel() != n_el:
+        raise ValueError(f"Gradient numel mismatch: expected {n_el}, got {g_plain.numel()}.")
+    if m_q_plain.numel() != exp_q or v_q_plain.numel() != exp_q:
+        raise ValueError(
+            f"Quantized code buffer numel mismatch: expected {exp_q}, got m_q={m_q_plain.numel()}, v_q={v_q_plain.numel()}."
+        )
+    if m_sc_plain.numel() != exp_sc or v_sc_plain.numel() != exp_sc:
+        raise ValueError(
+            f"Scale buffer numel mismatch: expected {exp_sc}, got m_scale={m_sc_plain.numel()}, v_scale={v_sc_plain.numel()}."
+        )
     k_plain = (
         torch.empty(0, dtype=torch.int8, device=p_plain.device)
         if kahan is None
         else _unwrap_plain_tensor(kahan)
     )
+    if kahan is not None and k_plain.numel() != n_el:
+        raise ValueError(f"Kahan buffer numel mismatch: expected {n_el}, got {k_plain.numel()}.")
+
+    has_lr_scale = lr_scale is not None
+    lr_scale_t = (
+        lr_scale.to(device=p_plain.device, dtype=torch.float32).reshape(())
+        if lr_scale is not None
+        else torch.empty(0, dtype=torch.float32, device=p_plain.device)
+    )
+    profile = resolve_backend_profile(p_plain.device)
+    eff_bpp = profile.blocks_per_program if blocks_per_program is None else int(blocks_per_program)
+    eff_use_lut = bool(use_l1_lut)
+    eff_cache_mod = profile.lut_cache_mod or ".ca"
     packed_tbl, sqrt_pair_u64 = build_zipsr_v3_l1_tables(p_plain.device)
     lkwargs = triton_launch_kwargs(
         p_plain.device,
         num_warps=num_warps,
         num_stages=num_stages,
         maxnreg=maxnreg,
+        waves_per_eu=waves_per_eu,
         kernel_fn=zipsr_adamw_4bit_single_v3_kernel,
     )
     eff_maxnreg = int(lkwargs["maxnreg"]) if "maxnreg" in lkwargs else -1
+    eff_wpe = int(lkwargs["waves_per_eu"]) if "waves_per_eu" in lkwargs else -1
     is_captured = (
         isinstance(lr, torch.Tensor)
         or isinstance(step_t, torch.Tensor)
@@ -1256,11 +1577,12 @@ def launch_zipsr_single_step(
             torch.ops.zipsr_adamw.step_single_captured(
                 p_plain,
                 g_plain,
-                _unwrap_plain_tensor(m_q),
-                _unwrap_plain_tensor(m_scale),
-                _unwrap_plain_tensor(v_q),
-                _unwrap_plain_tensor(v_scale),
+                m_q_plain,
+                m_sc_plain,
+                v_q_plain,
+                v_sc_plain,
                 k_plain,
+                lr_scale_t,
                 packed_tbl,
                 sqrt_pair_u64,
                 lr_t,
@@ -1272,25 +1594,29 @@ def launch_zipsr_single_step(
                 float(eco_ef_gain),
                 float(eco_ef_cap),
                 to_signed_i64(int(base_seed)),
-                int(blocks_per_program),
+                eff_bpp,
                 int(weight_mode),
                 bool(use_cautious),
                 bool(m_stochastic),
-                bool(use_l1_lut),
+                eff_use_lut,
                 int(philox_rounds),
+                has_lr_scale,
                 int(lkwargs["num_warps"]),
                 int(lkwargs["num_stages"]),
                 eff_maxnreg,
+                eff_cache_mod,
+                eff_wpe,
             )
             return
         _step_single_captured_impl(
             p_plain,
             g_plain,
-            _unwrap_plain_tensor(m_q),
-            _unwrap_plain_tensor(m_scale),
-            _unwrap_plain_tensor(v_q),
-            _unwrap_plain_tensor(v_scale),
+            m_q_plain,
+            m_sc_plain,
+            v_q_plain,
+            v_sc_plain,
             k_plain,
+            lr_scale_t,
             packed_tbl,
             sqrt_pair_u64,
             lr_t,
@@ -1302,15 +1628,18 @@ def launch_zipsr_single_step(
             float(eco_ef_gain),
             float(eco_ef_cap),
             to_signed_i64(int(base_seed)),
-            int(blocks_per_program),
+            eff_bpp,
             int(weight_mode),
             bool(use_cautious),
             bool(m_stochastic),
-            bool(use_l1_lut),
+            eff_use_lut,
             int(philox_rounds),
+            has_lr_scale,
             int(lkwargs["num_warps"]),
             int(lkwargs["num_stages"]),
             eff_maxnreg,
+            eff_cache_mod,
+            eff_wpe,
         )
         return
 
@@ -1318,11 +1647,12 @@ def launch_zipsr_single_step(
         torch.ops.zipsr_adamw.step_single(
             p_plain,
             g_plain,
-            _unwrap_plain_tensor(m_q),
-            _unwrap_plain_tensor(m_scale),
-            _unwrap_plain_tensor(v_q),
-            _unwrap_plain_tensor(v_scale),
+            m_q_plain,
+            m_sc_plain,
+            v_q_plain,
+            v_sc_plain,
             k_plain,
+            lr_scale_t,
             packed_tbl,
             sqrt_pair_u64,
             float(lr),
@@ -1337,27 +1667,31 @@ def launch_zipsr_single_step(
             float(eco_ef_gain),
             float(eco_ef_cap),
             to_signed_i64(int(base_seed)),
-            int(blocks_per_program),
+            eff_bpp,
             bool(is_first_step),
             int(weight_mode),
             bool(use_cautious),
             bool(m_stochastic),
-            bool(use_l1_lut),
+            eff_use_lut,
             int(philox_rounds),
+            has_lr_scale,
             int(lkwargs["num_warps"]),
             int(lkwargs["num_stages"]),
             eff_maxnreg,
+            eff_cache_mod,
+            eff_wpe,
         )
         return
 
     _step_single_impl(
         p_plain,
         g_plain,
-        _unwrap_plain_tensor(m_q),
-        _unwrap_plain_tensor(m_scale),
-        _unwrap_plain_tensor(v_q),
-        _unwrap_plain_tensor(v_scale),
+        m_q_plain,
+        m_sc_plain,
+        v_q_plain,
+        v_sc_plain,
         k_plain,
+        lr_scale_t,
         packed_tbl,
         sqrt_pair_u64,
         float(lr),
@@ -1372,16 +1706,19 @@ def launch_zipsr_single_step(
         float(eco_ef_gain),
         float(eco_ef_cap),
         to_signed_i64(int(base_seed)),
-        int(blocks_per_program),
+        eff_bpp,
         bool(is_first_step),
         int(weight_mode),
         bool(use_cautious),
         bool(m_stochastic),
-        bool(use_l1_lut),
+        eff_use_lut,
         int(philox_rounds),
+        has_lr_scale,
         int(lkwargs["num_warps"]),
         int(lkwargs["num_stages"]),
         eff_maxnreg,
+        eff_cache_mod,
+        eff_wpe,
     )
 
 
@@ -1398,7 +1735,7 @@ def launch_zipsr_multitensor_step(
     eco_ef_gain: float,
     eco_ef_cap: float,
     step_counter: int = 0,
-    blocks_per_program: int = DEFAULT_BLOCKS_PER_PROGRAM,
+    blocks_per_program: int | None = None,
     is_first_step: bool = False,
     weight_mode: int = WEIGHT_MODE_BF16_SR_NOECO,
     use_cautious: bool = True,
@@ -1406,8 +1743,9 @@ def launch_zipsr_multitensor_step(
     use_l1_lut: bool = True,
     philox_rounds: int = 7,
     num_warps: int | None = None,
-    num_stages: int = 2,
+    num_stages: int | None = None,
     maxnreg: int | None = None,
+    waves_per_eu: int | None = None,
 ) -> None:
     """Launch batched multi-tensor kernel in eager mode, or single-tensor `triton_op` if compiling."""
     if _is_compiling():
@@ -1442,6 +1780,7 @@ def launch_zipsr_multitensor_step(
                 num_warps=num_warps,
                 num_stages=num_stages,
                 maxnreg=maxnreg,
+                waves_per_eu=waves_per_eu,
             )
         return
 
@@ -1453,12 +1792,17 @@ def launch_zipsr_multitensor_step(
         )
 
     device = bucket["device"]
+    profile = resolve_backend_profile(device)
+    eff_bpp = profile.blocks_per_program_mt if blocks_per_program is None else int(blocks_per_program)
+    eff_use_lut = bool(use_l1_lut)
+    eff_cache_mod = profile.lut_cache_mod or ".ca"
     packed_tbl, sqrt_pair_u64 = build_zipsr_v3_l1_tables(device)
     lkwargs = triton_launch_kwargs(
         device,
         num_warps=num_warps,
         num_stages=num_stages,
         maxnreg=maxnreg,
+        waves_per_eu=waves_per_eu,
         kernel_fn=zipsr_adamw_4bit_multitensor_v3_kernel,
     )
     total_ctas = int(bucket["total_ctas"])
@@ -1489,7 +1833,7 @@ def launch_zipsr_multitensor_step(
         float(eps),
         float(eco_ef_gain),
         float(eco_ef_cap),
-        BLOCKS_PER_PROGRAM=int(blocks_per_program),
+        BLOCKS_PER_PROGRAM=eff_bpp,
         LOG2_T=log2_t,
         P_IS_BF16=bool(bucket["p_is_bf16"]),
         G_IS_BF16=bool(bucket["g_is_bf16"]),
@@ -1497,7 +1841,8 @@ def launch_zipsr_multitensor_step(
         WEIGHT_MODE=int(weight_mode),
         USE_CAUTIOUS=bool(use_cautious),
         M_STOCHASTIC=bool(m_stochastic),
-        USE_L1_LUT=bool(use_l1_lut),
+        USE_L1_LUT=eff_use_lut,
         PHILOX_ROUNDS=int(philox_rounds),
+        LUT_CACHE_MOD=eff_cache_mod,
         **lkwargs,
     )

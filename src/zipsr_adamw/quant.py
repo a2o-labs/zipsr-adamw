@@ -298,6 +298,8 @@ def dyn4_sr_prob_and_quant_nodiv(
     inv_scale_sqrt_bc2: torch.Tensor,
     eps: float,
     u_rand: torch.Tensor,
+    *,
+    v_sc: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Canonical zero-elementwise-division Dyn4 preconditioner-space SR probability and code.
 
@@ -305,6 +307,7 @@ def dyn4_sr_prob_and_quant_nodiv(
       - `d_r > d_l` guard for `eps`-dominated brackets (returns `prob_left = 1.0`).
       - Exact endpoint guard `v_bar >= hi_lvl` (or exact `v_pos == hi_lvl * v_scale` tie)
         returning `prob_left = 0.0`, eliminating spurious ~1e-6 downward flips (`P2-02`).
+      - Optional exact `v_sc` avoids FP32 `1.0 / (1.0 / v_sc)` 1-ULP roundoff (e.g., at `v_sc=1e3`).
     """
     v_f32 = v_pos.to(dtype=torch.float32)
     inv_v_f32 = inv_v_sc.to(dtype=torch.float32)
@@ -335,11 +338,15 @@ def dyn4_sr_prob_and_quant_nodiv(
     valid = (s_f32 > 1e-30) & (d_r > d_l)
     prob_left = torch.where(valid, torch.clamp(prob_raw, 0.0, 1.0), torch.ones_like(prob_raw))
     # Eliminate 1-ULP downward and upward flips on exact Dyn4 codebook levels.
-    safe_v_sc = torch.where(inv_v_f32 > 0.0, 1.0 / inv_v_f32, torch.zeros_like(inv_v_f32))
+    safe_v_sc = (
+        v_sc.to(dtype=torch.float32)
+        if v_sc is not None
+        else torch.where(inv_v_f32 > 0.0, 1.0 / inv_v_f32, torch.zeros_like(inv_v_f32))
+    )
     at_lo = (v_bar <= lo_lvl) | ((safe_v_sc > 0.0) & (v_f32 <= lo_lvl * safe_v_sc))
     at_hi = (v_bar >= hi_lvl) | ((safe_v_sc > 0.0) & (v_f32 >= hi_lvl * safe_v_sc))
     prob_left = torch.where(valid & at_lo, torch.ones_like(prob_left), prob_left)
-    prob_left = torch.where(valid & at_hi, torch.zeros_like(prob_left), prob_left)
+    prob_left = torch.where(at_hi, torch.zeros_like(prob_left), prob_left)
     chosen = torch.where(u_rand.to(dtype=torch.float32) < prob_left, lo, hi)
     return (chosen.to(torch.uint8)) & 0x0F, prob_left
 
@@ -394,6 +401,7 @@ def dyn4_sr_prob_and_quant_lut_ref(
         inv_scale_sqrt_bc2,
         eps,
         u_rand,
+        v_sc=safe_s,
     )
 
 
@@ -436,7 +444,7 @@ def dyn4_sr_prob_and_quant_l1_nodiv_cpu(
     at_lo = (v_bar <= lo_lvl) | (v_f32 <= lo_lvl * safe_s)
     at_hi = (v_bar >= hi_lvl) | (v_f32 >= hi_lvl * safe_s)
     prob_left = torch.where(valid & at_lo, torch.ones_like(prob_left), prob_left)
-    prob_left = torch.where(valid & at_hi, torch.zeros_like(prob_left), prob_left)
+    prob_left = torch.where(at_hi, torch.zeros_like(prob_left), prob_left)
     chosen = torch.where(u_rand.to(dtype=torch.float32) < prob_left, lo, hi)
     return (chosen.to(torch.uint8)) & 0x0F, prob_left
 
