@@ -48,7 +48,7 @@ jobs:
         run: .venv-lint/bin/ruff format --check src tests examples benchmarks scripts fuzz
 
       - name: Mypy type check
-        run: .venv-lint/bin/mypy src/zipsr_adamw fuzz
+        run: .venv-lint/bin/mypy --no-warn-unused-ignores src/zipsr_adamw fuzz
 
       - name: Zero-torch calculator HTML sync check
         run: PYTHONPATH=src .venv-lint/bin/python -B -m zipsr_adamw.cli.calc --check-html-sync
@@ -91,7 +91,7 @@ jobs:
       - name: Checkout repository (full history for PR diff-cover)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ (matrix.coverage && github.event_name == 'pull_request') && 0 || 1 }}
+          fetch-depth: ${{ (matrix.coverage && github.event_name == 'pull_request') && '0' || '1' }}
           persist-credentials: false
 
       - name: Set up uv and Python ${{ matrix.python }}

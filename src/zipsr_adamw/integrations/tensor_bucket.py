@@ -272,7 +272,9 @@ def pack_flattened_bucket_payloads(
         sg_bucket_cls, sg_serializer_cls = None, None
 
     used_sglang_native = sg_bucket_cls is not None
-    bucket_cls = sg_bucket_cls if used_sglang_native else ZipSRFlattenedTensorBucket
+    bucket_cls: type[Any] = (
+        sg_bucket_cls if sg_bucket_cls is not None else ZipSRFlattenedTensorBucket
+    )
 
     if getattr(bucket_cls, "supports_multi_dtypes", False):
         groups: list[list[tuple[str, torch.Tensor]]] = [items]

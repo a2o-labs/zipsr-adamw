@@ -12,6 +12,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: "scorecard-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   scorecard:
     name: scorecard
@@ -19,8 +23,8 @@ jobs:
     timeout-minutes: 15
     if: github.event_name != 'pull_request' && (github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule')
     permissions:
-      security-events: write
-      id-token: write
+      security-events: write # upload Scorecard SARIF
+      id-token: write # publish results to OpenSSF API
       contents: read
     steps:
       - name: Checkout repository

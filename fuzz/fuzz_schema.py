@@ -124,7 +124,7 @@ def _fuzz_one_load(data: bytes) -> None:
     if isinstance(decoded, dict) and _json_depth_within_limit(decoded):
         _fuzz_one_meta(decoded)
         if len(decoded) <= 32:
-            sd_v1 = {"state": {}, "param_groups": [], "zipsr_meta": decoded}
+            sd_v1: dict[str, Any] = {"state": {}, "param_groups": [], "zipsr_meta": decoded}
             try:
                 migrate_v1_state_dict(sd_v1)
             except (ValueError, TypeError, KeyError, OverflowError, RecursionError):

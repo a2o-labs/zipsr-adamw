@@ -78,7 +78,7 @@ def _wrap_row_state_dtensor(
         return local_t
     if is_scale:
         g_shape = torch.Size((int(p.shape[0]), int(local_t.shape[1])))
-        g_stride = (int(local_t.shape[1]), 1)
+        g_stride: tuple[int, ...] = (int(local_t.shape[1]), 1)
     elif tuple(local_t.shape) == tuple(_unwrap_local(p).shape):
         g_shape = torch.Size(tuple(int(d) for d in p.shape))
         strides: list[int] = [1] * len(g_shape)
@@ -560,12 +560,12 @@ class MuonWithZipSRAux(Optimizer):
         }
         aux_pgs = self.aux_optimizer.param_groups if self.aux_optimizer is not None else []
         self.param_groups = self._muon_groups + aux_pgs
-        self._optimizer_step_pre_hooks = OrderedDict()
-        self._optimizer_step_post_hooks = OrderedDict()
-        self._optimizer_state_dict_pre_hooks = OrderedDict()
-        self._optimizer_state_dict_post_hooks = OrderedDict()
-        self._optimizer_load_state_dict_pre_hooks = OrderedDict()
-        self._optimizer_load_state_dict_post_hooks = OrderedDict()
+        self._optimizer_step_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_step_post_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_load_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_load_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
         self._hook_for_profile = None  # type: ignore[assignment]
         self._patch_step_function()
 

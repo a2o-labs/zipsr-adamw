@@ -1167,19 +1167,23 @@ def launch_zipsr_fp8_epilogue_step(
         return "triton_fp8_epilogue"
 
     has_amax = amax_buf is not None and mode in ("fp8_rowwise", "fp8_tensorwise")
-    amax_i32_view = amax_buf.view(torch.int32) if has_amax else p_local
-    if has_amax:
-        amax_buf.zero_()  # type: ignore[union-attr]
+    amax_i32_view = (
+        amax_buf.view(torch.int32)
+        if (amax_buf is not None and mode in ("fp8_rowwise", "fp8_tensorwise"))
+        else p_local
+    )
+    if amax_buf is not None and has_amax:
+        amax_buf.zero_()
 
     n_blk = p_local.numel() // 128
-    grid = (triton.cdiv(n_blk, bpp),)
+    grid_1d = (triton.cdiv(n_blk, bpp),)
     lk = triton_launch_kwargs(
         dev,
         num_warps=num_warps,
         num_stages=num_stages,
         kernel_fn=zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
     )
-    zipsr_adamw_4bit_fp8_epilogue_v3_kernel[grid](
+    zipsr_adamw_4bit_fp8_epilogue_v3_kernel[grid_1d](
         p_local,
         g_local,
         m_q,

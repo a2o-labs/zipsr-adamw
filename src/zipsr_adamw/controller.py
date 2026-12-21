@@ -719,7 +719,7 @@ class ZipsrEmb32StepController:
         mon_on = mon is not None and getattr(mon, "enabled", True)
         try:
             grad_norm = self.clip_grads()
-            if mon_on:
+            if mon is not None and mon_on:
                 begin_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
                 if grad_norm is not None:
                     clip_t = (

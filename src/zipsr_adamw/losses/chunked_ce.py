@@ -1173,7 +1173,7 @@ def chunked_per_token_logps_and_entropy(
             _fsdp2_reshard_submodules(unsharded)
         raise
     logps_2d = logps_1d.reshape(bsz, keep_len)
-    ent_2d = ent_1d.reshape(bsz, keep_len) if compute_entropy else None
+    ent_2d = ent_1d.reshape(bsz, keep_len) if (compute_entropy and ent_1d is not None) else None
     if unsharded and isinstance(lm_head_weight, nn.Module):
         out_t = (logps_2d, ent_2d) if ent_2d is not None else (logps_2d,)
         if torch.is_grad_enabled() and any(t.requires_grad for t in out_t):

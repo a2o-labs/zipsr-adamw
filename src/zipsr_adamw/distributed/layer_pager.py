@@ -29,6 +29,7 @@ masterless `2.0 B/p` BF16 weights + `1.0625 B/p` 4-bit NF4/Dyn4 host states (`3.
 from __future__ import annotations
 
 import sys
+import types
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
@@ -171,7 +172,7 @@ def _discover_transformer_layers(model: nn.Module, *, dedup: bool = True) -> lis
 def _is_inside_checkpoint_recompute(max_depth: int = 32) -> bool:
     """Return True strictly inside `torch.utils.checkpoint` backward recomputation."""
     try:
-        frame = sys._getframe(1)
+        frame: types.FrameType | None = sys._getframe(1)
     except Exception:
         return False
     depth = 0
@@ -400,12 +401,12 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self.base_optimizer = ZipSRAdamW(all_groups, mode=mode, **optimizer_kwargs)
 
         # Initialize PyTorch Optimizer registries without re-running add_param_group().
-        self._optimizer_step_pre_hooks = OrderedDict()
-        self._optimizer_step_post_hooks = OrderedDict()
-        self._optimizer_state_dict_pre_hooks = OrderedDict()
-        self._optimizer_state_dict_post_hooks = OrderedDict()
-        self._optimizer_load_state_dict_pre_hooks = OrderedDict()
-        self._optimizer_load_state_dict_post_hooks = OrderedDict()
+        self._optimizer_step_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_step_post_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_load_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_load_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
         self._zero_grad_profile_name = f"Optimizer.zero_grad#{self.__class__.__name__}.zero_grad"
         self._step_supports_amp_scaling = False
         if hasattr(self, "_patch_step_function"):
@@ -1039,7 +1040,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         h_g = h_slot.view(torch.float32, g_host.shape)
         d_g = d_slot.view(torch.float32, g_host.shape)
         h_g.copy_(g_host)
-        dev_st: dict[str, Any] = {}
+        dev_st = {}
         transfers: list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         for k, t_host in state_items:
             h_v = h_slot.view(t_host.dtype, t_host.shape)

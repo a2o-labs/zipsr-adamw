@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import math
 import sys
+import types
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -174,7 +175,7 @@ def _get_param_by_path(module: nn.Module, path: str) -> nn.Parameter:
 def _is_inside_checkpoint_forward(max_depth: int = 24) -> bool:
     """Return True only when invoked under `torch.utils.checkpoint` (avoids `no_grad` eval poisoning)."""
     try:
-        frame = sys._getframe(1)
+        frame: types.FrameType | None = sys._getframe(1)
     except Exception:
         return False
     depth = 0

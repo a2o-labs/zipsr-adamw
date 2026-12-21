@@ -138,7 +138,9 @@ def writeback_bf16_policy(
         k_new = pack_kahan_i8_rtn(w_ideal - w_bf16_f32, bf16_half_ulp_f32(w_bf16_f32))
         if is_lr_t:
             zero_noop = (lr_f == 0.0) & (decay == 1.0)  # type: ignore[operator]
-            eff_keep = (~zero_noop) if keep_mask is None else (keep_mask & (~zero_noop))
+            eff_keep: torch.Tensor = (
+                (~zero_noop) if keep_mask is None else (keep_mask & (~zero_noop))
+            )
             k_flat.copy_(torch.where(eff_keep, k_new, k_flat))
             w_out = w_bf16.to(dtype=p_local.dtype).view_as(p_local)
             p_local.copy_(torch.where(eff_keep.view_as(p_local), w_out, p_local))

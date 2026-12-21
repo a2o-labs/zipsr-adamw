@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import types
-from typing import Any
+from typing import Any, Literal
 
 from ..distributed.cpu_offload import CPUOffloadZipSR
 from ..distributed.expert_pager import ExpertPagedZipSR
@@ -111,10 +111,19 @@ class ZipSRAxolotlPlugin:
             ep_cfg = _cfg_get(cfg, "zipsr_expert_paged", None)
             use_paged = bool(ep_cfg) if ep_cfg is not None else bool(opt.expert_chunked_3d)
             if use_paged:
+                page_mode_raw = str(_cfg_get(cfg, "zipsr_page_mode", "states_only"))
+                if page_mode_raw == "weights_and_states":
+                    page_mode_val: Literal["states_only", "weights_and_states"] = (
+                        "weights_and_states"
+                    )
+                elif page_mode_raw == "states_only":
+                    page_mode_val = "states_only"
+                else:
+                    raise ValueError(f"Unsupported zipsr_page_mode: {page_mode_raw!r}")
                 opt = ExpertPagedZipSR(
                     opt,
                     model=trainer.model,
-                    page_mode=str(_cfg_get(cfg, "zipsr_page_mode", "states_only")),
+                    page_mode=page_mode_val,
                     hot_cache_experts=int(_cfg_get(cfg, "zipsr_hot_cache_experts", 0)),
                 )
             else:

@@ -399,8 +399,8 @@ def make_precomputed_fp8_weight_cls(base_cls: type[Any]) -> type[Any]:
                 meta = _build_ao_hit_metadata(pre_scale)
                 if meta is not None:
                     return (pre_data,), meta
-            return super(sub_cls, self).fsdp_pre_all_gather(
-                mesh, orig_size, contiguous_orig_stride, module, mp_policy
+            return base_cls.fsdp_pre_all_gather(
+                self, mesh, orig_size, contiguous_orig_stride, module, mp_policy
             )
     else:
 
@@ -417,7 +417,7 @@ def make_precomputed_fp8_weight_cls(base_cls: type[Any]) -> type[Any]:
                 and tag == cur_step
             ):
                 return (pre_data,), (pre_scale,)
-            return super(sub_cls, self).fsdp_pre_all_gather(mesh)
+            return base_cls.fsdp_pre_all_gather(self, mesh)
 
     def _reduce_ex(self: Any, _proto: int) -> Any:
         raw = torch.Tensor._make_subclass(
@@ -642,7 +642,11 @@ def attach_torchao_fp8_epilogue(
 
         hook_handles.append(mod.register_forward_pre_hook(_pre_hook))
         hook_handles.append(mod.register_load_state_dict_post_hook(_load_post))
-        on_detach.append(lambda m=mod: setattr(m, "_zipsr_cached_fp8", None))
+
+        def _clear_cached_fp8(m: nn.Module = mod) -> None:
+            m._zipsr_cached_fp8 = None
+
+        on_detach.append(_clear_cached_fp8)
 
     return FP8EpilogueHandle(optimizer, targets, hook_handles, on_detach=on_detach)
 

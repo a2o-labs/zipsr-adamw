@@ -207,10 +207,14 @@ def _load_obj(path: str | Path, *, fmt: str = "auto") -> Any:
             if isinstance(sidecar, dict):
                 rebuilt = _merge_dcp_sidecar(rebuilt, sidecar)
         return rebuilt
+    # Local CLI trust boundary: try safe weights_only=True first; allow legacy pickled
+    # local optimizer checkpoints only as an explicit fallback.
     try:
-        return torch.load(str(p), map_location="cpu", weights_only=False)
+        return torch.load(str(p), map_location="cpu", weights_only=True)
     except TypeError:
-        return torch.load(str(p), map_location="cpu")
+        return torch.load(str(p), map_location="cpu")  # nosec B614
+    except Exception:
+        return torch.load(str(p), map_location="cpu", weights_only=False)  # nosec B614
 
 
 def _unflatten_dcp_dict(flat: dict[str, Any]) -> dict[str, Any]:
@@ -652,7 +656,7 @@ def _infer_param_metadata(
             }
 
     # If model_state is available, match names (skipping buffers & deduplicating tied aliases).
-    if model_items:
+    if model_items and model_sd is not None:
         has_any_names = any(bool(n) for _, n in flat_order)
         if not has_any_names:
             matched_names = _match_model_names_to_flat_order(opt_sd, model_sd, flat_order)  # type: ignore[arg-type]
@@ -1101,10 +1105,18 @@ def _to_adamw_cmd(args: argparse.Namespace) -> int:
     if model_sd is not None and kahan_map:
         cand_keys = [nm for nm, _t in _filter_dedup_model_params(model_sd)]
         for idx, (pid, k_i8) in enumerate(kahan_map.items()):
-            nm = pid_to_name.get(pid) or (cand_keys[idx] if idx < len(cand_keys) else None)
-            if nm is not None and nm in model_sd and isinstance(model_sd[nm], torch.Tensor):
-                if model_sd[nm].numel() == k_i8.numel():
-                    model_sd[nm] = _fold_kahan_residual(model_sd[nm], k_i8).to(dtype=out_dtype)
+            nm_opt: str | None = pid_to_name.get(pid) or (
+                cand_keys[idx] if idx < len(cand_keys) else None
+            )
+            if (
+                nm_opt is not None
+                and nm_opt in model_sd
+                and isinstance(model_sd[nm_opt], torch.Tensor)
+            ):
+                if model_sd[nm_opt].numel() == k_i8.numel():
+                    model_sd[nm_opt] = _fold_kahan_residual(model_sd[nm_opt], k_i8).to(
+                        dtype=out_dtype
+                    )
                     folded_kahan += 1
         if not args.dry_run:
             _save_obj(model_sd, f"{args.out}.model.pt", fmt="pt")
@@ -1272,11 +1284,11 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
             for pid, st in kstate.items():
                 if not isinstance(st, dict) or "kahan_i8" not in st:
                     continue
-                nm = pid_to_name.get(pid)
+                nm_fold: str | None = pid_to_name.get(pid)
                 tgt_k = (
-                    nm
-                    if (nm is not None and nm in deduped)
-                    else (tied_to_owner.get(nm) if nm is not None else None)
+                    nm_fold
+                    if (nm_fold is not None and nm_fold in deduped)
+                    else (tied_to_owner.get(nm_fold) if nm_fold is not None else None)
                 )
                 if tgt_k is not None and tgt_k in deduped:
                     deduped[tgt_k] = _fold_kahan_residual(

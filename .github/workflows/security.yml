@@ -22,9 +22,9 @@ jobs:
     timeout-minutes: 25
     if: github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule'
     permissions:
-      actions: read
+      actions: read # CodeQL workflow analysis
       contents: read
-      security-events: write
+      security-events: write # upload CodeQL SARIF
     strategy:
       fail-fast: false
       matrix:
@@ -51,7 +51,7 @@ jobs:
     if: github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule'
     permissions:
       contents: read
-      security-events: write
+      security-events: write # upload Bandit SARIF
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,10 +68,10 @@ jobs:
         run: |
           uv venv .venv-bandit
           uv pip install --python .venv-bandit/bin/python "bandit[sarif]==1.9.4"
-          .venv-bandit/bin/bandit -r src/zipsr_adamw scripts fuzz -ll -ii --severity-level medium --confidence-level medium -f sarif -o bandit.sarif
+          .venv-bandit/bin/bandit -r src/zipsr_adamw scripts fuzz --severity-level medium --confidence-level medium -f sarif -o bandit.sarif
 
       - name: Upload Bandit SARIF
-        if: always()
+        if: always() && hashFiles('bandit.sarif') != ''
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: bandit.sarif
@@ -83,9 +83,9 @@ jobs:
     timeout-minutes: 10
     if: github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule'
     permissions:
-      actions: read
+      actions: read # zizmor workflow audit
       contents: read
-      security-events: write
+      security-events: write # upload zizmor SARIF
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

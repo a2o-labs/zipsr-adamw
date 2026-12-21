@@ -445,11 +445,13 @@ class ZipSRMonitor:
         """Compute and accumulate device-only health metrics with zero `.item()` sync."""
         if not self.enabled:
             return
-        kwargs: dict[str, torch.Tensor | float | None] = {
-            "sub_ulp_update_ratio": sub_ulp_update_ratio,
-            "cautious_active_rate": cautious_active_rate,
-            "hsdp_hash_drift_flag": hsdp_hash_drift_flag,
-        }
+        kwargs: dict[str, torch.Tensor | float] = {}
+        if sub_ulp_update_ratio is not None:
+            kwargs["sub_ulp_update_ratio"] = sub_ulp_update_ratio
+        if cautious_active_rate is not None:
+            kwargs["cautious_active_rate"] = cautious_active_rate
+        if hsdp_hash_drift_flag is not None:
+            kwargs["hsdp_hash_drift_flag"] = hsdp_hash_drift_flag
         if m_scale is not None and m_scale.numel() > 0:
             ms_f = m_scale.detach().to(device=self.device, dtype=torch.float32)
             kwargs["m_scale_log_mean"] = torch.log10(torch.clamp(ms_f, min=1e-30)).mean()
@@ -463,7 +465,7 @@ class ZipSRMonitor:
             ls_f = lr_scale.detach().to(device=self.device, dtype=torch.float32).reshape(())
             kwargs["lagged_clip_triggered"] = (ls_f < 1.0).to(dtype=torch.float32)
             kwargs["nonfinite_step_flag"] = (~torch.isfinite(ls_f)).to(dtype=torch.float32)
-        self.record_metrics(step=step, **kwargs)
+        self.record_metrics(step=step, metrics=kwargs)
 
     def _emit_from_host_mirror(self) -> list[dict[str, float]]:
         step_ids_list = self._host_step_ids.tolist()

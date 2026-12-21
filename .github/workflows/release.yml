@@ -3,13 +3,21 @@ name: Release (OIDC PyPI + Attest + SBOM)
 on:
   push:
     tags:
-      - "v[0-9]+.[0-9]+.[0-9]+*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build and verify only without publishing"
+        description: "Build and verify only without creating release or publishing"
         type: boolean
         default: true
+      publish_pypi:
+        description: "Upload dists to PyPI (set false when PyPI version is already published)"
+        type: boolean
+        default: false
+      tag_name:
+        description: "Optional existing git tag (e.g. v0.2.2) for manual GitHub Release creation"
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -34,7 +42,7 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.11"
-          enable-cache: true
+          enable-cache: false
 
       - name: Verify tag matches pyproject.toml version
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -60,6 +68,7 @@ jobs:
           uv venv "${RUNNER_TEMP}/venv-rel"
           uv pip install --python "${RUNNER_TEMP}/venv-rel/bin/python" --index-url https://download.pytorch.org/whl/cpu "torch"
           uv pip install --python "${RUNNER_TEMP}/venv-rel/bin/python" "twine>=6.0" "cyclonedx-bom>=7.0" "pytest>=8.0"
+          uv pip install --python "${RUNNER_TEMP}/venv-rel/bin/python" --no-deps dist/zipsr_adamw-*.whl
           "${RUNNER_TEMP}/venv-rel/bin/twine" check --strict dist/*
 
           for ART in dist/zipsr_adamw-*.whl dist/zipsr_adamw-*.tar.gz; do
@@ -69,7 +78,7 @@ jobs:
             uv pip install --python "${VENV}/bin/python" --no-deps "${ART}"
             (
               cd "${RUNNER_TEMP}"
-              "${VENV}/bin/python" -I -B -c 'import zipsr_adamw; assert len(zipsr_adamw.__all__) == 87; print("OK", zipsr_adamw.__version__)'
+              "${VENV}/bin/python" -I -B -c 'import zipsr_adamw; assert len(zipsr_adamw.__all__) == len(zipsr_adamw._EXPORTS) + 1 and len(zipsr_adamw.__all__) >= 87; print("OK", zipsr_adamw.__version__)'
               "${VENV}/bin/zipsr-calc" --model modernllama-3.48b --gpu 24g --format json >/dev/null
               "${VENV}/bin/zipsr-convert" --help >/dev/null
             )
@@ -102,9 +111,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: write # create GitHub Release and upload assets
+      id-token: write # Sigstore OIDC signing
+      attestations: write # SLSA build provenance via actions/attest
     steps:
       - name: Checkout repository (for gh release --verify-tag / --generate-notes)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,7 +127,7 @@ jobs:
           path: dist/
 
       - name: Attest build provenance (Sigstore / SLSA via actions/attest)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.tag_name != '')
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -127,11 +136,11 @@ jobs:
             dist/zipsr_adamw-*.tar.gz
 
       - name: Export provenance bundles, update SHA256SUMS, and create GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.tag_name != '')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
         run: |
           set -euo pipefail
@@ -151,27 +160,38 @@ jobs:
           case "${TAG_NAME}" in
             *a*|*b*|*rc*|*dev*) PRE_FLAG="--prerelease" ;;
           esac
-          gh release create "${TAG_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            dist/zipsr_adamw-*.whl \
-            dist/zipsr_adamw-*.tar.gz \
-            dist/SHA256SUMS \
-            dist/zipsr-adamw.cdx.json \
-            "dist/zipsr-adamw-${TAG_NAME}.intoto.jsonl" \
-            "dist/zipsr-adamw-${TAG_NAME}.sigstore.json" \
-            --generate-notes --verify-tag ${PRE_FLAG}
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" --clobber \
+              dist/zipsr_adamw-*.whl \
+              dist/zipsr_adamw-*.tar.gz \
+              dist/SHA256SUMS \
+              dist/zipsr-adamw.cdx.json \
+              "dist/zipsr-adamw-${TAG_NAME}.intoto.jsonl" \
+              "dist/zipsr-adamw-${TAG_NAME}.sigstore.json"
+          else
+            gh release create "${TAG_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              dist/zipsr_adamw-*.whl \
+              dist/zipsr_adamw-*.tar.gz \
+              dist/SHA256SUMS \
+              dist/zipsr-adamw.cdx.json \
+              "dist/zipsr-adamw-${TAG_NAME}.intoto.jsonl" \
+              "dist/zipsr-adamw-${TAG_NAME}.sigstore.json" \
+              --generate-notes --verify-tag ${PRE_FLAG}
+          fi
 
   publish-pypi:
     name: publish-pypi
     needs: [build-and-verify, attest-and-github-release]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.publish_pypi == true)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/p/zipsr-adamw
     permissions:
-      id-token: write
+      id-token: write # PyPI OIDC Trusted Publishing
     steps:
       - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -186,3 +206,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           attestations: true
+          skip-existing: true

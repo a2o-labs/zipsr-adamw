@@ -143,12 +143,16 @@ class ZipSRTitanOptimizer(ZipSRAdamW):
         *,
         load_hparams: bool = False,
         strict_meta: bool = False,
+        allow_dcp_stripped: bool = True,
+        _map_device: torch.device | None = None,
     ) -> None:
         """Default to TorchTitan `#6663` semantics (`load_hparams=False`, `strict_meta=False`)."""
         super().load_state_dict(
             state_dict,
             load_hparams=load_hparams,
             strict_meta=strict_meta,
+            allow_dcp_stripped=allow_dcp_stripped,
+            _map_device=_map_device,
         )
 
     def init_optim_state(self) -> None:

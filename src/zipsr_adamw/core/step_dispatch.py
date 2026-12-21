@@ -18,7 +18,7 @@ from __future__ import annotations
 import warnings
 from collections import OrderedDict
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -79,7 +79,7 @@ def resolve_init_param_groups(
     )
     if is_named_pairs:
         quant_groups, fp32_groups, _emb_ids, _norm_ids = split_zipsr_named_params(
-            params_list,
+            cast(list[tuple[str, torch.Tensor]], params_list),
             lr=lr,
             weight_decay=weight_decay,
             betas=betas,
@@ -97,11 +97,13 @@ def resolve_init_param_groups(
     )
     if is_raw_tensors and warn_untagged_params:
         has_multi = len(params_list) >= 2
+        p0 = params_list[0] if params_list else None
         has_vocab_2d = (
             len(params_list) == 1
-            and params_list[0].ndim == 2
-            and params_list[0].shape[0] >= 16384
-            and params_list[0].shape[0] >= 4 * params_list[0].shape[1]
+            and isinstance(p0, torch.Tensor)
+            and p0.ndim == 2
+            and p0.shape[0] >= 16384
+            and p0.shape[0] >= 4 * p0.shape[1]
         )
         if has_multi or has_vocab_2d:
             warned = True
@@ -331,7 +333,7 @@ def run_moe3d_step(
     )
     mon_row: torch.Tensor | None = None
     mon_cnt: torch.Tensor | None = None
-    if mon_on and not use_cap and mon.device == p_local.device:
+    if mon is not None and mon_on and not use_cap and mon.device == p_local.device:
         slot_i = getattr(mon, "_active_slot_int", None)
         if slot_i is not None:
             mon_row = mon.ring[slot_i]

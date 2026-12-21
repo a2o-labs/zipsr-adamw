@@ -513,12 +513,9 @@ def compute_state_probe_stats(state: dict[Any, dict[str, Any]]) -> tuple[int, in
                 n_quant += 1
                 es_raw = st.get("exp_avg_sq")
                 es_local = unwrap_local(es_raw) if isinstance(es_raw, torch.Tensor) else es_raw
-                state_bytes += (
-                    ea_local.codes.numel()
-                    + ea_local.scale.numel() * 4
-                    + es_local.codes.numel()
-                    + es_local.scale.numel() * 4
-                )
+                state_bytes += ea_local.codes.numel() + ea_local.scale.numel() * 4
+                if isinstance(es_local, ZipSRState4Bit):
+                    state_bytes += es_local.codes.numel() + es_local.scale.numel() * 4
                 if "kahan_i8" in st and isinstance(st["kahan_i8"], torch.Tensor):
                     k_loc = unwrap_local(st["kahan_i8"])
                     state_bytes += k_loc.numel() * k_loc.element_size()
