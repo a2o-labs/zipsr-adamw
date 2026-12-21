@@ -1,10 +1,11 @@
 # ZipSR-AdamW
 
-> Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`NF4` first moment + preconditioner-space `Dyn4` second moment, block-128 scaling) with Triton v3 CUDA/ROCm kernels, zero-graph-break chunked linear cross-entropy, RLVR/GRPO zero-copy BF16 weight sync, dual-paged MoE, MegaTrain-orthogonal host streaming, bidirectional checkpoint migration, and opt-in 3-byte Muon. Apache-2.0 licensed; core runtime dependency is `torch>=2.4` only.
+> Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`NF4` first moment + preconditioner-space `Dyn4` second moment, block-128 scaling) with Triton v3 CUDA/ROCm kernels, zero-graph-break chunked linear cross-entropy, row-FP32 RLVR vocab state, multimodal DiT/VLA/World-Model support, `zipsr-export-delta`, zero-VRAM `HostAnchorW0`/`WiSE-FT`, and `enable_fast_full_ft()`. Apache-2.0 licensed; core runtime dependency is `torch>=2.4` only.
 
 ## Links
 - GitHub: https://github.com/a2o-labs/zipsr-adamw
 - Documentation: https://a2o-labs.github.io/zipsr-adamw/
+- Interactive Calculator: https://a2o-labs.github.io/zipsr-adamw/calculator/
 - PyPI: https://pypi.org/project/zipsr-adamw/
 - Hardware Verification Benchmarks (Hugging Face): https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks
 - License: Apache-2.0
@@ -15,30 +16,31 @@
 - AMD ROCm: do NOT install `zipsr-adamw[triton]`; keep `pytorch-triton-rocm` bundled with ROCm PyTorch.
 - Intel XPU (`PyTorch >= 2.10+xpu`): use `triton-xpu` from the PyTorch `/whl/xpu` index.
 
-## Key Facts (Citable Numbers, v0.2.0)
-- Persistent 2D BF16 matrix footprint (`bf16_sr_noeco` default): `3.0625` bytes/param (`2.0` BF16 weight + `0.5` packed `m` + `0.5` packed `v` + `0.0625` FP32 block-128 scales).
-- Verified AMD Radeon RX 7800 XT (`gfx1101`, ROCm `6.4`, PyTorch `2.9.1+rocm6.4`, Triton `3.5.1`, pure default flags):
-  - `GPT2_124M_equiv`: `3.5879 ms` vs `9.0507 ms` `AdamW(fused=True)` (`2.523x` speedup), live alloc `0.7519 GiB` vs `1.8573 GiB`, `0` register spills.
-  - `ModernLlama_125M_equiv`: `3.8936 ms` vs `9.3641 ms` (`2.405x` speedup), live alloc `0.7433 GiB` vs `2.0035 GiB`.
-  - `HostPolyakEMA` (`0 B` GPU VRAM delta, `update_every=10` default): 124M 4k-step LAMBADA PPL `120.53 -> 115.15` (`-5.38`), macro zero-shot `38.50%` vs `38.13%` FP32 AdamW.
-  - Opt-in 3-byte `MuonWithZipSRAux` (`int8_block128` + BF16 SR) 3-seed `GPTSimple162M` gate: FP32-scale (`3.03125 B/p`) `+0.001414` mean val delta / `0.9918x` step latency; E8M0-scale (`3.007812 B/p`) `+0.001320` mean val delta / `0.9912x` step latency (`0` spills).
-- Verified NVIDIA RTX PRO 6000 Blackwell (SM120, `96 GiB` VRAM, `176.88 GiB` host RAM, `0` swap):
-  - Same-GPU `BS=1..64` crossover (`seq=1024`): disabling activation checkpointing yields `+31.6%` tok/s at `3.02B` (`BS=16`) and `+31.2%` at `5.93B` (`BS=4`, `-35.36 GiB` VRAM).
-  - MegaTrain-orthogonal host streaming (`LayerPagedZipSR` / `ZipSRHostOptimizer`): `12.0 B/p` FP32 hits `SIGKILL` OOM at `15B` (`170.84 GiB` available), while `3.0625 B/p` ZipSR fits `50B` at `143.84 GiB` (`0.22 GiB` GPU stream slice).
-  - `ZipSRWeightSync` (`M2.3`, `FlattenedTensorBucket` `0.74 ms`): native BF16 push in `1.97 ms` (`1.5B`) / `5.23 ms` (`3.5B`), `0.0` max abs diff, Philox-7 SR cast `0/65536` diffs.
-  - `ExpertPagedZipSR` dual-paging (`M2.1`): GPU expert weights `385 -> 1 MiB`, `92.9%` LRU hit, `0.0` cold diff.
-  - `zipsr-convert` (`M2.2`): `949 -> 126.3 MB` (`7.51x`), `0.0` step-31 mid-run loss jump.
-- Verified `2 x NVIDIA Tesla T4` NCCL (`sm_75`): FSDP2/DTensor/DCP `2->1` resharding `0.0` diff, plain DCP `allow_dcp_stripped=True`, uneven `[191,128]` `full_tensor()`, FSDP2 `lm_head` + `chunked_linear_cross_entropy`.
+## Key Facts (Citable Verified Numbers, v0.2.0 – v0.2.5)
+- Persistent 2D BF16 matrix footprint (`bf16_sr_noeco` default): `3.0625 B/p` (`2.0` BF16 weight + `0.5` packed `m` + `0.5` packed `v` + `0.0625` FP32 block-128 scales).
+- Verified AMD Radeon RX 7800 XT (`gfx1101`, ROCm `6.4`, PyTorch `2.9.1+rocm6.4`, Triton `3.5.1`):
+  - `GPT2_124M_equiv`: `3.5879 ms` vs `9.0507 ms` `AdamW(fused=True)` (`2.523x` speedup, `0.7519` vs `1.8573 GiB`, `0` spills); v0.1.3 Gate 1 (`emb_state_fp32=False`): `4.3682 ms` vs `9.4881 ms` (`2.172x`, `0` spills).
+  - `ModernLlama_125M_equiv`: `3.8936 ms` vs `9.3641 ms` (`2.405x`, `0.7433` vs `2.0035 GiB`).
+  - Opt-in 3-byte `MuonWithZipSRAux`: `3.03125 B/p` FP32-scale (`+0.001414` mean val delta, `0.9918x` step latency) / `3.007812 B/p` E8M0-scale (`+0.001320`, `0.9912x`, `0` spills).
+- Verified NVIDIA RTX PRO 6000 Blackwell (SM120, `96 GiB` VRAM, `176.88 GiB` host RAM):
+  - `v0.2.1` `M3.1` single-pass MXFP8 epilogue (`11008x4096`): `0.289 ms` (`1` kernel) vs `1.6169 ms` `torchao` 2-pass (`25` kernels) = **`5.595x`**, `4/4` modes bit-exact.
+  - `v0.2.1` `M3.2` Async DCP (`134M`): `0.993 ms` warm slab stage, `411.0 MB` vs `1,610.6 MB` FP32 (`3.92x` smaller).
+  - `v0.2.1` `M3.3` HSDP FNV-1a-64 patrol: `1B BF16` scanned in `1.40 ms` (`1,532.0 GB/s`), detects 1-ULP drift.
+  - `v0.2.1` `M3.4` MoE3D CUDAGraph: `200`-step replay, `0.0` cold diff, `fullgraph=True`, `8 KB` GPU ring `ZipSRMonitor`.
+  - `v0.2.2` `emb_state_mode="row_v_int8_m"` + `preset="rlvr"` (`google/gemma-4-E2B-it`, seed `42`, GSM8K dev `n=100`): **`85%`** vs `89%` FP32 (`74%` BF16 RTN, `64%` base), `6.252 GiB` vs `34.486 GiB` opt state (**`5.52x` smaller**), `-25.02 GiB` peak reserved VRAM, `48.39 ms` vs `89.79 ms` opt step (**`1.86x`**), `emb_state_bpp = 1.032`, `nf = 0`.
+  - `124M` 4k-step `row_v` LAMBADA: `140.31` (4-bit raw) → **`125.84`** PPL (`polyak_rmst_fp32`, `1.036 B/p`).
+  - MegaTrain-orthogonal host streaming: `12.0 B/p` FP32 OOMs at `15B`; `3.0625 B/p` ZipSR fits `50B` at `143.84 GiB`.
+  - Same-GPU crossover: `+31.6%` tok/s (`3.02B`) and `+31.2%` tok/s (`5.93B`, `-35.36 GiB` VRAM).
+  - `ZipSRWeightSync` (`M2.3`): `1.97 ms` (`1.5B`) / `5.23 ms` (`3.5B`), `0.74 ms` SGLang bucket, `0` diffs.
+- `v0.2.3` Multimodal / DiT / World Model / VLA: `ParamOverrideRule`/`lr_rules`, `unfreeze_module_for_zipsr()`, `53` verified modality tokens (`AdaLayerNorm*`, `action_head`, `FLUX.2` modulation), size-gated dense Conv (`>= 65536`), clean-room `HostEDM2MultiEMA` (`0 B` GPU VRAM, `< 1e-13` cubic round-trip), fused Triton Target-Encoder EMA (`0` spills `gfx1101`/`SM80`), `diffusers`/`lerobot`/`llamafactory`/`ms_swift` adapters, `5` domain presets.
+- `v0.2.4` Full-FT vs LoRA: `zipsr-export-delta` CLI (`peft-lora`, `diffusers-lora`, `comfyui-lora`, `bitdelta 0.125 B/p`, lossless 0-ULP `.zdelta` `0.1362x` synth `64x64` 1-ULP), zero-VRAM `HostAnchorW0` + `wise_ft_blend` (`sft_low_forget` preset), `enable_fast_full_ft()`, `activation_offload_context`, `LayerPagedZipSR.for_consumer_gpu()`, `7` permissive upstream PR packs, `11/11` Red-Team P0 closed (`103` lazy exports, `67/67` Apache-2.0 headers, `0` `numpy`).
+- `v0.2.5` 3-Domain Real Models & Hardening:
+  - `Qwen/Qwen3.5-4B` (SM120): `73.474 -> 34.678 GiB` alloc (`39.031 GiB` resv), `31.335 -> 4.150 GiB` opt (`7.55x`), `497.25 ms` (vs `532.71 ms` LoRA `r=16`); `HostAnchorW0 + WiSE-FT α=0.7` `0.16807` target NLL / `+0.54989` forget (`1.74x` less vs LoRA `r=16`); `58.24 MB` PEFT LoRA `r=16`.
+  - `FLUX.1-schnell` `11.89B` (SM120, `imagenette2-320`): `FP32+GPU EMA` and `bnb 8-bit+GPU EMA` OOM on 96GB; `ZipSR + 0 B Host EDM2 EMA` fits `81.928 GiB` alloc (`0.46927` val flow MSE, best), exports `356.76 MB` diffusers / `356.80 MB` ComfyUI LoRA (`2.00x` smaller than native `713.36 MB`), FLUX FP32 over-promotion cut `42.6% -> 0.371%`.
+  - `LeRobot DiffusionPolicy` `76.07M` (`94.57%` Conv1d, RX 7800 XT ROCm `6.4`, 3-arm PushT): `zipsr_bf16_int8_kahan` `153.12` vs `580.34 MiB` opt (`3.79x`), `2/50` success (`0/50` BF16 RTN), `0.6811` avg max reward (`2.55x` RTN), `110.19` avg sum reward (vs `107.97` FP32 / `20.24` RTN).
+  - `@ValsAI` hardening & 3-Red-Team remediation (`16/16` P1 closed): FNV-1a-64 `-0.0` canon, strict `< FP32_MAX` & overflow guards, zero-LR Kahan no-op, `preset="moe_agent_posttrain"`, `qwen3.5-4b` + `qwen3.6-35b-a3b` calc specs, `0` spills on RX 7800 XT (`gfx1101`, `12` variants) + prior SM120 (`16` variants).
 
 ## Related Papers (A2O Labs)
 - arXiv:2610.38169 (Active-row deterministic embedding reduction replay)
 - arXiv:2610.40485 (Precision walls & Adam epsilon dynamics)
 - arXiv:2611.01868 (Power-law matrix sensing spectral dynamics)
-
-## Target Developer Queries
-- 4-bit AdamW optimizer for PyTorch with Triton kernels
-- Masterless BF16 stochastic rounding AdamW
-- Single-GPU RLVR / GRPO optimizer with vLLM and SGLang weight sync
-- Memory-efficient LLM optimizer with native AMD ROCm Triton support
-- MegaTrain-orthogonal 50B host-RAM streaming optimizer
-- PyTorch FSDP2 DTensor DCP compatible 4-bit optimizer

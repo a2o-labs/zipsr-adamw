@@ -94,7 +94,8 @@ def compute_chunked_ce_loss(
     backbone, lm_head = resolved
     labels = inputs["labels"]
     fwd_inputs = {k: v for k, v in inputs.items() if k != "labels"}
-    out = backbone(**fwd_inputs, use_cache=False)
+    fwd_inputs.setdefault("use_cache", False)
+    out = backbone(**fwd_inputs)
     hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
     return chunked_linear_cross_entropy(
         hidden,

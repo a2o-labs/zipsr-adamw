@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -28,8 +28,13 @@ from ..controller import DEFAULT_TRANSIENT_FP32_MIN_GA, ZipsrEmb32StepController
 from ..distributed.ddp_controller import DDPTransientFP32GradController
 from ..grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
+    ParamOverrideRule,
+    _collect_module_maps,
+    _is_inside_repeating_block,
     _name_matches_patterns,
+    is_modality_fp32_param_name,
     match_exempt_cautious_param_ids,
+    split_zipsr_named_params,
     split_zipsr_param_groups,
 )
 
@@ -39,13 +44,16 @@ if TYPE_CHECKING:
 
 @dataclass
 class ZipSRBundle:
-    """Turnkey bundle returned by `build_zipsr_adamw`."""
+    """Turnkey bundle returned by `build_zipsr_adamw` / `build_zipsr_preset`."""
 
     optimizer: ZipSRAdamW
     controller: ZipsrEmb32StepController | None
     ddp_controller: DDPTransientFP32GradController | None
     emb_param_ids: set[int]
     norm_param_ids: set[int]
+    ema: Any | None = None
+    target_ema_handle: Any | None = None
+    anchor: Any | None = None
 
 
 def build_zipsr_adamw(
@@ -98,6 +106,15 @@ def build_zipsr_adamw(
     expert_chunked_3d: bool = False,
     lazy_expert_step: bool = False,
     monitor: Any | None = None,
+    conv_fp32_max_numel: int | None = 65536,
+    adaln_fp32_max_numel: int | None = 1_048_576,
+    lr_rules: (
+        Sequence[ParamOverrideRule | Mapping[str, Any]]
+        | Mapping[str, float | ParamOverrideRule | Mapping[str, Any]]
+        | None
+    ) = None,
+    param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    warn_non_multiple: str = "summary",
 ) -> ZipSRBundle:
     """Build a configured `ZipSRAdamW` optimizer plus optional step/DDP controllers."""
     if use_ddp_transient_hook and step_in_backward:
@@ -136,6 +153,10 @@ def build_zipsr_adamw(
         emb_state_fp32=eff_emb_fp32,
         emb_state_mode=canon_emb_mode,
         exempt_cautious_patterns=pats,
+        conv_fp32_max_numel=conv_fp32_max_numel,
+        adaln_fp32_max_numel=adaln_fp32_max_numel,
+        lr_rules=lr_rules,
+        param_overrides=param_overrides,
     )
     if mode != "fp32_master" and cast_2d_to_bf16:
         cast_count = 0
@@ -143,9 +164,15 @@ def build_zipsr_adamw(
         for grp in quant_groups:
             if bool(grp.get("fp32_state", False)):
                 continue
+            grp_mode = str(grp.get("mode", mode))
+            if grp_mode == "fp32_master":
+                continue
             p_names = grp.get("param_names") or [""] * len(grp["params"])
             for name, p in zip(p_names, grp["params"], strict=True):
-                if name and _name_matches_patterns(name, ("lora_a", "lora_b")):
+                if name and (
+                    _name_matches_patterns(name, ("lora_a", "lora_b"))
+                    or is_modality_fp32_param_name(name)
+                ):
                     continue
                 p_loc = unwrap_local(p)
                 if (
@@ -206,6 +233,7 @@ def build_zipsr_adamw(
         expert_chunked_3d=expert_chunked_3d,
         lazy_expert_step=lazy_expert_step,
         monitor=monitor,
+        warn_non_multiple=warn_non_multiple,
     )
 
     ddp_ctl: DDPTransientFP32GradController | None = None
@@ -257,3 +285,195 @@ def build_zipsr_adamw(
         emb_param_ids=emb_ids,
         norm_param_ids=norm_ids,
     )
+
+
+def unfreeze_module_for_zipsr(
+    model: nn.Module,
+    module_or_prefix: nn.Module | str,
+    optimizer: ZipSRAdamW,
+    *,
+    lr: float | None = None,
+    weight_decay: float | None = None,
+    betas: tuple[float, float] | None = None,
+    eps: float | None = None,
+    lr_rules: (
+        Sequence[ParamOverrideRule | Mapping[str, Any]]
+        | Mapping[str, float | ParamOverrideRule | Mapping[str, Any]]
+        | None
+    ) = None,
+    param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    cast_2d_to_bf16: bool = True,
+    conv_fp32_max_numel: int | None = 65536,
+    adaln_fp32_max_numel: int | None = 1_048_576,
+    ema: Any | None = None,
+    controller: Any | None = None,
+    scheduler: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Hot-unfreeze a frozen submodule or prefix and append tagged ZipSR param groups."""
+    existing_ids = set(optimizer._param_index_cache.keys())
+    matched: list[tuple[str, nn.Parameter]] = []
+    seen: set[int] = set()
+    if isinstance(module_or_prefix, nn.Module):
+        target_ids = {id(p) for p in module_or_prefix.parameters()}
+        for name, p in model.named_parameters(remove_duplicate=False):
+            pid = id(p)
+            if pid in target_ids and pid not in seen:
+                seen.add(pid)
+                if not p.requires_grad:
+                    p.requires_grad_(True)
+                if pid not in existing_ids:
+                    matched.append((str(name), p))
+    else:
+        prefix = str(module_or_prefix)
+        for name, p in model.named_parameters(remove_duplicate=False):
+            pid = id(p)
+            if (name == prefix or name.startswith(prefix)) and pid not in seen:
+                seen.add(pid)
+                if not p.requires_grad:
+                    p.requires_grad_(True)
+                if pid not in existing_ids:
+                    matched.append((str(name), p))
+
+    if not matched:
+        return []
+
+    base_lr = float(optimizer.defaults["lr"]) if lr is None else float(lr)
+    base_wd = (
+        float(optimizer.defaults["weight_decay"]) if weight_decay is None else float(weight_decay)
+    )
+    base_betas = (
+        tuple(optimizer.defaults["betas"]) if betas is None else (float(betas[0]), float(betas[1]))
+    )
+    base_eps = float(optimizer.defaults["eps"]) if eps is None else float(eps)
+
+    param_module_map, conv_ids, adaln_ids = _collect_module_maps(model)
+    promo_adaln_ids = {
+        id(p)
+        for nm, p in matched
+        if id(p) in adaln_ids
+        and not (
+            adaln_fp32_max_numel is not None
+            and _is_inside_repeating_block(nm)
+            and p.ndim >= 2
+            and int(p.numel()) >= int(adaln_fp32_max_numel)
+        )
+    }
+    q_grps, f_grps, emb_ids, norm_ids = split_zipsr_named_params(
+        matched,
+        lr=base_lr,
+        weight_decay=base_wd,
+        betas=base_betas,
+        eps=base_eps,
+        promote_embeddings=True,
+        promote_norms=True,
+        emb_state_fp32=optimizer.emb_state_fp32,
+        emb_state_mode=optimizer.emb_state_mode,
+        conv_fp32_max_numel=conv_fp32_max_numel,
+        adaln_fp32_max_numel=adaln_fp32_max_numel,
+        lr_rules=lr_rules,
+        param_overrides=param_overrides,
+        param_module_map=param_module_map,
+        conv_ids=conv_ids,
+        adaln_ids=adaln_ids,
+    )
+    # RT1-11/RT2-27: promote only non-giant AdaLayerNorm* descendants without tainting shared buckets.
+    split_q: list[dict[str, Any]] = []
+    for grp in q_grps:
+        if any(id(p) in promo_adaln_ids for p in grp["params"]) and not all(
+            id(p) in promo_adaln_ids for p in grp["params"]
+        ):
+            p_names = grp.get("param_names") or [""] * len(grp["params"])
+            ada_p: list[torch.nn.Parameter] = []
+            ada_n: list[str] = []
+            reg_p: list[torch.nn.Parameter] = []
+            reg_n: list[str] = []
+            for p_obj, nm in zip(grp["params"], p_names, strict=False):
+                if id(p_obj) in promo_adaln_ids:
+                    ada_p.append(p_obj)
+                    ada_n.append(nm)
+                else:
+                    reg_p.append(p_obj)
+                    reg_n.append(nm)
+            if reg_p:
+                reg_grp = dict(grp)
+                reg_grp["params"] = reg_p
+                reg_grp["param_names"] = reg_n
+                split_q.append(reg_grp)
+            ada_grp = dict(grp)
+            ada_grp["params"] = ada_p
+            ada_grp["param_names"] = ada_n
+            ada_grp["zipsr_norm"] = True
+            ada_grp["fp32_state"] = True
+            ada_grp["cautious_exempt"] = True
+            ada_grp["weight_decay"] = 0.0
+            f_grps.append(ada_grp)
+        else:
+            if any(id(p) in promo_adaln_ids for p in grp["params"]):
+                grp["zipsr_norm"] = True
+                grp["fp32_state"] = True
+                grp["cautious_exempt"] = True
+                grp["weight_decay"] = 0.0
+            split_q.append(grp)
+    q_grps = split_q
+    for grp in f_grps:
+        if any(id(p) in promo_adaln_ids for p in grp["params"]):
+            grp["zipsr_norm"] = True
+            grp["fp32_state"] = True
+            grp["cautious_exempt"] = True
+            grp["weight_decay"] = 0.0
+
+    if optimizer.mode != "fp32_master" and cast_2d_to_bf16:
+        for grp in q_grps:
+            if (
+                bool(grp.get("fp32_state", False))
+                or str(grp.get("mode", optimizer.mode)) == "fp32_master"
+            ):
+                continue
+            p_names = grp.get("param_names") or [""] * len(grp["params"])
+            for name, p in zip(p_names, grp["params"], strict=True):
+                if name and (
+                    _name_matches_patterns(name, ("lora_a", "lora_b"))
+                    or is_modality_fp32_param_name(name)
+                ):
+                    continue
+                p_loc = unwrap_local(p)
+                if (
+                    p_loc.is_floating_point()
+                    and p_loc.dtype == torch.float32
+                    and p_loc.ndim >= 2
+                    and id(p) not in emb_ids
+                    and id(p) not in norm_ids
+                    and id(p) not in promo_adaln_ids
+                ):
+                    p.data = p.data.to(dtype=torch.bfloat16)
+
+    appended: list[dict[str, Any]] = []
+    for grp in q_grps + f_grps:
+        optimizer.add_param_group(grp)
+        appended.append(optimizer.param_groups[-1])
+
+    if ema is not None and hasattr(ema, "register_module"):
+        ema.register_module(matched)
+
+    new_params = [p for _n, p in matched]
+    if controller is not None:
+        if hasattr(controller, "register_params"):
+            controller.register_params(new_params)
+        if getattr(controller, "_hook_handles", None):
+            warnings.warn(
+                "unfreeze_module_for_zipsr updated controller backward hooks for newly unfrozen "
+                "parameters; verify grad_accum microstep boundaries before next backward().",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    if scheduler is not None and hasattr(scheduler, "base_lrs"):
+        if len(scheduler.base_lrs) < len(optimizer.param_groups):
+            warnings.warn(
+                f"unfreeze_module_for_zipsr appended {len(appended)} param group(s), "
+                f"so optimizer has {len(optimizer.param_groups)} groups while LRScheduler tracks "
+                f"{len(scheduler.base_lrs)} base_lrs; rebuild the LRScheduler for Phase 2.",
+                UserWarning,
+                stacklevel=2,
+            )
+    return appended

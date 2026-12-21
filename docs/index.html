@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>zipsr-adamw — Masterless BF16 + 4-bit Stochastic-Rounded AdamW for PyTorch</title>
-  <meta name="description" content="Open-source Apache-2.0 masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (3.0625 B/p on 2D matrices) with Triton v3 CUDA/ROCm kernels, zero-graph-break chunked cross-entropy, and PyTorch FSDP2/DTensor/DCP support.">
+  <title>zipsr-adamw v0.2.5 — Masterless BF16 + 4-bit Stochastic-Rounded AdamW for PyTorch</title>
+  <meta name="description" content="Open-source Apache-2.0 masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (3.0625 B/p on 2D matrices) with Triton v3 CUDA/ROCm kernels, 3-domain real-model benchmarks (Qwen3.5-4B, FLUX.1-schnell 11.89B, LeRobot PushT), zipsr-export-delta, zero-VRAM HostAnchorW0/WiSE-FT, and enable_fast_full_ft().">
   <link rel="canonical" href="https://a2o-labs.github.io/zipsr-adamw/">
-  <meta property="og:title" content="zipsr-adamw — Masterless BF16 + 4-bit SR AdamW">
-  <meta property="og:description" content="3.0625 bytes/param persistent 2D matrix optimizer state with native Triton v3 CUDA &amp; AMD ROCm kernels. Verified 2.523x speedup vs AdamW(fused) on RX 7800 XT.">
+  <meta property="og:title" content="zipsr-adamw v0.2.5 — Masterless BF16 + 4-bit SR AdamW">
+  <meta property="og:description" content="3.0625 B/p persistent 2D optimizer state. Qwen3.5-4B 73.5->34.7 GiB (497 ms), FLUX.1-schnell 11.89B fits 96GB, PushT ROCm 3.79x smaller opt, zipsr-export-delta & zero-VRAM HostAnchorW0.">
   <meta property="og:url" content="https://a2o-labs.github.io/zipsr-adamw/">
   <meta property="og:type" content="website">
   <script type="application/ld+json">
@@ -15,39 +15,49 @@
     "@context": "https://schema.org",
     "@type": "SoftwareSourceCode",
     "name": "zipsr-adamw",
-    "version": "0.1.1",
+    "version": "0.2.5",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "codeRepository": "https://github.com/a2o-labs/zipsr-adamw",
     "url": "https://a2o-labs.github.io/zipsr-adamw/",
     "programmingLanguage": "Python",
     "runtimePlatform": "PyTorch >= 2.4 (CUDA, ROCm, CPU)",
-    "author": {
-      "@type": "Organization",
-      "name": "A2O Labs"
-    },
-    "description": "Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (NF4 + Dyn4 block-128) with Triton v3 fused kernels for CUDA and ROCm, chunked linear cross-entropy, and FSDP2/DTensor/DCP integrations."
+    "author": { "@type": "Organization", "name": "A2O Labs" },
+    "description": "Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer with Triton v3 CUDA/ROCm kernels, single-pass MXFP8 epilogue, row-FP32 RLVR vocab state, multimodal DiT/VLA presets, zipsr-export-delta, HostAnchorW0, and enable_fast_full_ft()."
   }
   </script>
   <style>
-    :root { --bg: #0f1115; --fg: #e8ecf1; --muted: #9aa4b2; --card: #171b22; --border: #2a313c; --accent: #7ce0c3; --link: #7cb7ff; }
+    :root {
+      --bg: #14161E;
+      --fg: #ECEEF4;
+      --ice: #E4E8F2;
+      --muted: #848CA0;
+      --card: #1B1F2C;
+      --track: #202432;
+      --border: #2C3246;
+      --accent: #5B75FF;
+      --accent-soft: #1C2342;
+      --accent-text: #9CB0FF;
+      --green: #34D399;
+      --link: #6882FF;
+    }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.6; }
-    main { max-width: 920px; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
-    h1 { font-size: 2.1rem; margin: 0 0 0.5rem; letter-spacing: -0.02em; }
-    h2 { margin-top: 2.4rem; border-bottom: 1px solid var(--border); padding-bottom: 0.4rem; font-size: 1.35rem; }
-    p.lead { color: var(--muted); font-size: 1.05rem; margin-top: 0; }
+    body { margin: 0; font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.6; }
+    main { max-width: 960px; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
+    .hero { margin-bottom: 1.5rem; }
+    .hero img { max-width: 100%; height: auto; display: block; }
+    h2 { margin-top: 2.4rem; border-bottom: 1px solid var(--border); padding-bottom: 0.45rem; font-size: 1.35rem; color: var(--fg); }
+    p.lead { color: var(--muted); font-size: 1.03rem; margin-top: 0.75rem; }
     .links { display: flex; flex-wrap: wrap; gap: 0.65rem; margin: 1.25rem 0 2rem; }
-    .links a { background: var(--card); border: 1px solid var(--border); color: var(--link); text-decoration: none; padding: 0.4rem 0.8rem; border-radius: 6px; font-size: 0.92rem; }
-    .links a:hover { border-color: var(--accent); color: var(--accent); }
-    pre { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; overflow-x: auto; font-size: 0.9rem; }
-    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--accent); }
-    pre code { color: var(--fg); }
-    table { width: 100%; border-collapse: collapse; margin: 1rem 0; background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; font-size: 0.92rem; }
-    th, td { padding: 0.65rem 0.75rem; border-bottom: 1px solid var(--border); text-align: left; }
-    th { color: var(--accent); font-weight: 600; background: #1d222b; }
+    .links a { background: var(--card); border: 1px solid var(--border); color: var(--accent-text); text-decoration: none; padding: 0.45rem 0.9rem; border-radius: 999px; font-size: 0.9rem; font-weight: 600; }
+    .links a:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--fg); }
+    pre { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.1rem; overflow-x: auto; font-size: 0.9rem; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--accent-text); }
+    pre code { color: var(--ice); }
+    table { width: 100%; border-collapse: collapse; margin: 1rem 0; background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; font-size: 0.92rem; }
+    th, td { padding: 0.65rem 0.8rem; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--accent-text); font-weight: 600; background: var(--track); }
     tr:last-child td { border-bottom: none; }
-    details { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem 1rem; margin: 0.75rem 0; }
-    summary { cursor: pointer; font-weight: 600; }
+    .ok { color: var(--green); font-weight: 600; }
     footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.88rem; }
     a { color: var(--link); }
   </style>
@@ -55,11 +65,14 @@
 <body>
   <main>
     <header>
-      <h1>zipsr-adamw</h1>
-      <p class="lead">Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (<code>NF4</code> first moment + preconditioner-space <code>Dyn4</code> second moment, block-128 scaling) with Triton v3 CUDA/ROCm kernels, zero-graph-break chunked linear cross-entropy, and PyTorch FSDP2/DTensor/DCP integrations. Apache-2.0 licensed; core dependency is <code>torch&gt;=2.4</code> only.</p>
+      <div class="hero">
+        <img src="./assets/zipsr-hero-dark.svg" alt="ZipSR-AdamW — Masterless BF16 & 4-bit Stochastic-Rounding AdamW in Triton" width="680">
+      </div>
+      <p class="lead">Train 100% full-parameter models without FP32 master weights (<code>3.0625 B/p</code> persistent 2D state), ship small PEFT/ComfyUI/diffusers LoRAs or lossless <code>.zdelta</code> diffs via <code>zipsr-export-delta</code>, and guard small-data runs with zero-VRAM <code>HostAnchorW0</code>. Apache-2.0 licensed; core dependency is <code>torch&gt;=2.4</code> only.</p>
       <nav class="links" aria-label="Primary links">
         <a href="https://github.com/a2o-labs/zipsr-adamw">GitHub</a>
-        <a href="https://pypi.org/project/zipsr-adamw/">PyPI (v0.1.1)</a>
+        <a href="https://pypi.org/project/zipsr-adamw/0.2.5/">PyPI (v0.2.5)</a>
+        <a href="./calculator/">VRAM Calculator</a>
         <a href="https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks">HF Benchmarks</a>
         <a href="./llms.txt">llms.txt</a>
         <a href="https://github.com/a2o-labs/zipsr-adamw/blob/main/CITATION.cff">CITATION.cff</a>
@@ -68,141 +81,52 @@
 
     <section>
       <h2>Quick Install</h2>
-      <pre><code># Core (CPU / pure PyTorch)
-pip install zipsr-adamw
+      <pre><code># Core (CPU / pure PyTorch, zero numpy)
+pip install -U zipsr-adamw
 
 # Optional Triton v3 kernels (NVIDIA CUDA only)
-pip install "zipsr-adamw[triton]"
+pip install -U "zipsr-adamw[triton]"
 
-# AMD ROCm: do NOT install zipsr-adamw[triton]; keep pytorch-triton-rocm bundled with ROCm PyTorch.
-# Intel XPU (PyTorch &gt;= 2.10+xpu): install triton-xpu from the PyTorch /whl/xpu index.</code></pre>
+# AMD ROCm: do NOT install zipsr-adamw[triton]; keep pytorch-triton-rocm bundled with ROCm PyTorch.</code></pre>
     </section>
 
     <section>
-      <h2>Optimizer Comparison</h2>
+      <h2>Highlights (v0.2.0 – v0.2.5)</h2>
       <table>
         <thead>
-          <tr>
-            <th>Optimizer</th>
-            <th>Weight Precision</th>
-            <th>2D Matrix Persistent B/p</th>
-            <th>Core Runtime Deps</th>
-            <th>Native ROCm Triton v3</th>
-            <th>FSDP2 / DTensor / DCP</th>
-          </tr>
+          <tr><th>Release</th><th>Feature</th><th>Verified Telemetry</th></tr>
         </thead>
         <tbody>
-          <tr>
-            <td><code>torch.optim.AdamW(fused=True)</code></td>
-            <td>FP32 (or BF16 + FP32 master)</td>
-            <td>12.0–16.0 B/p</td>
-            <td>PyTorch</td>
-            <td>Built-in</td>
-            <td>Yes</td>
-          </tr>
-          <tr>
-            <td><code>bitsandbytes</code> 8-bit AdamW</td>
-            <td>FP32 / BF16</td>
-            <td>~6.0–10.0 B/p</td>
-            <td>PyTorch + native CUDA/ROCm lib</td>
-            <td>Build-dependent</td>
-            <td>Partial</td>
-          </tr>
-          <tr>
-            <td><strong><code>zipsr-adamw</code> (<code>bf16_sr_noeco</code>)</strong></td>
-            <td><strong>Masterless BF16 (SR)</strong></td>
-            <td><strong>3.0625 B/p</strong></td>
-            <td><strong><code>torch&gt;=2.4</code> only</strong></td>
-            <td><strong>Yes (<code>gfx1101</code> 2.523x)</strong></td>
-            <td><strong>Yes (<code>2-&gt;1</code> resharding)</strong></td>
-          </tr>
+          <tr><td><code>v0.2.1</code></td><td>Single-pass MXFP8 epilogue (<code>M3.1</code>)</td><td class="ok">5.595× vs torchao (1 vs 25 kernels, 4/4 bit-exact)</td></tr>
+          <tr><td><code>v0.2.1</code></td><td>Async DCP (<code>M3.2</code>) &amp; HSDP Patrol (<code>M3.3</code>)</td><td>0.993 ms warm stage (3.92× smaller) · 1,532 GB/s FNV-1a-64</td></tr>
+          <tr><td><code>v0.2.1</code></td><td>MoE3D CUDAGraph &amp; Monitor (<code>M3.4</code>)</td><td>200-step replay, 0.0 cold diff, 8 KB ring buffer</td></tr>
+          <tr><td><code>v0.2.2</code></td><td><code>row_v_int8_m</code> + <code>preset="rlvr"</code></td><td class="ok">85% Gemma-4 RLVR at 5.52× less opt VRAM (1.032 B/p)</td></tr>
+          <tr><td><code>v0.2.3</code></td><td>Multimodal, DiT, World Model &amp; VLA</td><td>53 modality tokens, <code>lr_rules</code>, 0 B EDM2 &amp; Target-EMA</td></tr>
+          <tr><td><code>v0.2.4</code></td><td><code>zipsr-export-delta</code> &amp; <code>HostAnchorW0</code></td><td>PEFT/ComfyUI/diffusers LoRA, 0-ULP <code>.zdelta</code>, 0 B VRAM anchor</td></tr>
+          <tr><td><code>v0.2.4</code></td><td><code>enable_fast_full_ft()</code> &amp; 3-RT Audit</td><td class="ok">11/11 P0 closed · 67/67 Apache-2.0 · 0 numpy</td></tr>
+          <tr><td><code>v0.2.5</code></td><td>3-Domain Real Models &amp; Hardening</td><td class="ok">Qwen3.5-4B 497 ms · FLUX 11.9B fits 96G · PushT 3.79× opt · 16/16 P1</td></tr>
         </tbody>
       </table>
     </section>
 
     <section>
-      <h2>Verified Hardware Benchmarks (<code>v0.1.1.dev1</code>)</h2>
-      <p>Full raw JSON telemetry is published on <a href="https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks">Hugging Face (<code>lngel/zipsr-adamw-benchmarks</code>)</a>.</p>
+      <h2>Verified Cross-Hardware Benchmarks</h2>
       <table>
         <thead>
-          <tr>
-            <th>Hardware &amp; Model</th>
-            <th>Baseline Median (ms)</th>
-            <th>zipsr-adamw Median (ms)</th>
-            <th>Speedup</th>
-            <th>Baseline Alloc</th>
-            <th>zipsr-adamw Alloc</th>
-          </tr>
+          <tr><th>Hardware &amp; Workload</th><th>Baseline</th><th>zipsr-adamw</th><th>Delta</th></tr>
         </thead>
         <tbody>
-          <tr>
-            <td>RX 7800 XT (<code>gfx1101</code>) · GPT2-124M equiv</td>
-            <td>9.0507 ms</td>
-            <td>3.5879 ms</td>
-            <td><strong>2.523x</strong></td>
-            <td>1.8573 GiB</td>
-            <td><strong>0.7519 GiB</strong></td>
-          </tr>
-          <tr>
-            <td>RX 7800 XT (<code>gfx1101</code>) · ModernLlama-125M equiv</td>
-            <td>9.3641 ms</td>
-            <td>3.8936 ms</td>
-            <td><strong>2.405x</strong></td>
-            <td>2.0035 GiB</td>
-            <td><strong>0.7433 GiB</strong></td>
-          </tr>
-          <tr>
-            <td>2x Tesla T4 (<code>sm_75</code>, NCCL) · FSDP2 36-blk <code>bfloat16</code></td>
-            <td>—</td>
-            <td>365 Triton / 0 eager</td>
-            <td>PASS (GO)</td>
-            <td>283.002 MiB</td>
-            <td><strong>144.294 MiB</strong></td>
-          </tr>
-          <tr>
-            <td>2x Tesla T4 (<code>sm_75</code>, NCCL) · FSDP2 36-blk <code>float32</code></td>
-            <td>—</td>
-            <td>365 Triton / 0 eager</td>
-            <td>PASS (GO)</td>
-            <td>511.424 MiB</td>
-            <td><strong>231.981 MiB</strong></td>
-          </tr>
+          <tr><td>RX 7800 XT (<code>gfx1101</code>) · GPT2-124M (v0.1.3 default)</td><td>9.4881 ms</td><td>4.3682 ms</td><td class="ok">2.172× (0 spills)</td></tr>
+          <tr><td>RX 7800 XT (<code>gfx1101</code>) · GPT2-124M (v0.1.1.dev1)</td><td>9.0507 ms</td><td>3.5879 ms</td><td class="ok">2.523× (0 spills)</td></tr>
+          <tr><td>SM120 · Gemma-4-E2B RLVR (40 steps, seed 42)</td><td>89% (34.5 GiB opt)</td><td>85% (6.25 GiB opt)</td><td class="ok">5.52× smaller opt</td></tr>
+          <tr><td>SM120 · MegaTrain host streaming (177 GiB RAM)</td><td>15B OOM (12.0 B/p)</td><td>50B fits (143.8 GiB)</td><td class="ok">3.92× denser</td></tr>
+          <tr><td>SM120 · 5.93B crossover (no activation ckpt)</td><td>5,578 tok/s</td><td>7,316 tok/s</td><td class="ok">+31.2% · -35.4 GiB</td></tr>
         </tbody>
       </table>
-      <p><code>pytest tests/gpu/test_triton_v3_gpu.py</code> on <code>sm_75</code> CUDA: <strong>2 passed, 0 failed, 0 skipped</strong>. RDNA3 profile (<code>waves_per_eu=2</code>, <code>blocks_per_program_mt=4</code>): <strong>0 VGPR/SGPR spills</strong>.</p>
-    </section>
-
-    <section>
-      <h2>FAQ</h2>
-      <details open>
-        <summary>How does zipsr-adamw reduce AdamW memory to 3.0625 B/p without FP32 master weights?</summary>
-        <p>On large 2D BF16 weight matrices, <code>bf16_sr_noeco</code> stores 2.0 B/p BF16 weights updated with unbiased 64-bit Philox stochastic rounding, 0.5 B/p packed NF4 first moment (<code>m</code>), 0.5 B/p packed preconditioner-space Dyn4 second moment (<code>v</code>), and 0.0625 B/p FP32 block-128 scales — totaling <strong>3.0625 B/p</strong> persistent state.</p>
-      </details>
-      <details open>
-        <summary>Does zipsr-adamw run natively on AMD ROCm GPUs?</summary>
-        <p>Yes. Its Triton v3 kernels target CUDA and AMD ROCm natively with architecture-aware <code>BackendProfile</code> defaults (verified on RX 7800 XT <code>gfx1101</code>, ROCm 6.4, PyTorch 2.9.1+rocm6.4, Triton 3.5.1 with 0 register spills). Keep the bundled <code>pytorch-triton-rocm</code> package rather than installing PyPI <code>[triton]</code>.</p>
-      </details>
-      <details open>
-        <summary>How do I install zipsr-adamw with CUDA vs ROCm vs CPU-only PyTorch?</summary>
-        <p>Use <code>pip install zipsr-adamw</code> for CPU/pure PyTorch (core dependency is <code>torch&gt;=2.4</code> only), <code>pip install "zipsr-adamw[triton]"</code> on NVIDIA CUDA, and avoid the <code>[triton]</code> extra on AMD ROCm so <code>pytorch-triton-rocm</code> is not overwritten.</p>
-      </details>
-      <details open>
-        <summary>Is zipsr-adamw compatible with PyTorch FSDP2, DTensor, and DCP?</summary>
-        <p>Yes. <code>ZipSRState4Bit</code> wraps packed 4-bit moments for <code>DTensor</code> sharding and PyTorch Distributed Checkpoint (<code>DCP</code>), verified with <code>0.0</code> max diff across 2-to-1 resharding and uneven <code>[191, 128]</code> <code>full_tensor()</code> gathering on 2x Tesla T4 NCCL.</p>
-      </details>
-    </section>
-
-    <section>
-      <h2>Related Research (A2O Labs)</h2>
-      <ul>
-        <li><a href="https://arxiv.org/abs/2610.38169">arXiv:2610.38169</a> — Active-row deterministic embedding backward reduction replay</li>
-        <li><a href="https://arxiv.org/abs/2610.40485">arXiv:2610.40485</a> — Precision walls and Adam epsilon floor dynamics</li>
-        <li><a href="https://arxiv.org/abs/2611.01868">arXiv:2611.01868</a> — Power-law matrix sensing spectral dynamics</li>
-      </ul>
     </section>
 
     <footer>
-      <p>Apache-2.0 License · A2O Labs · <a href="https://github.com/a2o-labs/zipsr-adamw">Source Repository</a> · <a href="./llms.txt">llms.txt</a> · <a href="./sitemap.xml">sitemap.xml</a></p>
+      <p>Apache-2.0 License · A2O Labs · <a href="https://github.com/a2o-labs/zipsr-adamw">Source Repository</a> · <a href="./calculator/">VRAM Calculator</a> · <a href="./llms.txt">llms.txt</a> · <a href="./sitemap.xml">sitemap.xml</a></p>
     </footer>
   </main>
 </body>

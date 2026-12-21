@@ -426,12 +426,13 @@ def _build_snippets(
             f")  # host_ram={ram_gb}G budget, seq_len={seq_len}, bs={bs}"
         )
     elif is_offload:
+        est_host_gb = max(spec.states_only_host_gb, round((spec.params_b * 1.1) + 0.5, 1))
         py_opt = (
             "from zipsr_adamw import CPUOffloadZipSR, ZipsrEmb32StepController\n"
             "\n"
             "opt = CPUOffloadZipSR(\n"
             "    model, lr=1e-4, use_cautious=True,\n"
-            f")  # ~7.5 GB host RAM paged state, seq_len={seq_len}, bs={bs}\n"
+            f")  # ~{est_host_gb:.1f} GB host RAM paged state, seq_len={seq_len}, bs={bs}\n"
             "ctl = ZipsrEmb32StepController(model, opt, step_in_backward=True)"
         )
     elif mode == "Step-in-Backward":
@@ -578,34 +579,36 @@ def evaluate_config(
     chosen: dict[str, Any] | None = None
     best_fallback: dict[str, Any] | None = None
 
-    for ckpt in ckpt_order:
-        for mode in candidate_modes:
-            alloc, res, host_gb, prov, source_note = _estimate_zipsr_mode_vram(
-                spec, mode, bs, seq_len, ckpt
-            )
-            # Small headroom threshold for --grad-ckpt auto: require ~10% headroom for grad_ckpt=False
-            # (or explicit grad_ckpt=False matches full 100% capacity) to avoid brittle OOM near cap.
-            vram_limit = float(gpu_gib) * (0.90 if (requested_ckpt is None and not ckpt) else 1.0)
-            vram_fits = res <= vram_limit and prov != "measured_oom"
-            ram_fits = host_gb <= float(ram_gb)
-            cand = {
-                "mode": mode,
-                "grad_ckpt": ckpt,
-                "alloc_gib": alloc,
-                "reserved_gib": res,
-                "host_ram_gb": host_gb,
-                "vram_fits": vram_fits,
-                "ram_fits": ram_fits,
-                "fits": vram_fits and ram_fits,
-                "provenance": prov,
-                "source_note": source_note,
-            }
-            if best_fallback is None or res < best_fallback["reserved_gib"]:
-                best_fallback = cand
-            if cand["fits"]:
-                chosen = cand
-                break
-        if chosen is not None:
+    if spec.is_moe:
+        search_order = [(ckpt, mode) for mode in candidate_modes for ckpt in ckpt_order]
+    else:
+        search_order = [(ckpt, mode) for ckpt in ckpt_order for mode in candidate_modes]
+
+    for ckpt, mode in search_order:
+        alloc, res, host_gb, prov, source_note = _estimate_zipsr_mode_vram(
+            spec, mode, bs, seq_len, ckpt
+        )
+        # Small headroom threshold for --grad-ckpt auto: require ~10% headroom for grad_ckpt=False
+        # (or explicit grad_ckpt=False matches full 100% capacity) to avoid brittle OOM near cap.
+        vram_limit = float(gpu_gib) * (0.90 if (requested_ckpt is None and not ckpt) else 1.0)
+        vram_fits = res <= vram_limit and prov != "measured_oom"
+        ram_fits = host_gb <= float(ram_gb)
+        cand = {
+            "mode": mode,
+            "grad_ckpt": ckpt,
+            "alloc_gib": alloc,
+            "reserved_gib": res,
+            "host_ram_gb": host_gb,
+            "vram_fits": vram_fits,
+            "ram_fits": ram_fits,
+            "fits": vram_fits and ram_fits,
+            "provenance": prov,
+            "source_note": source_note,
+        }
+        if best_fallback is None or res < best_fallback["reserved_gib"]:
+            best_fallback = cand
+        if cand["fits"]:
+            chosen = cand
             break
 
     if chosen is None:
@@ -637,8 +640,13 @@ def evaluate_config(
     if spec.is_moe and eff_mode == 'ExpertPaged("weights_and_states")':
         if gpu_gib == 16 and not chosen["vram_fits"]:
             warnings.append(
-                "16G GPU headroom is tight* for 30B-A3B BF16 dual paging: lower --seq-len to 512 and enable chunked_ce=True."
+                f"16G GPU headroom is tight* for {spec.display_name} BF16 dual paging: lower --seq-len to 512 and enable chunked_ce=True."
             )
+    if spec.model_id == "qwen3.5-4b" and chosen["provenance"] == "analytical":
+        warnings.append(
+            "Analytical extrapolation omits 248K-vocab unchunked CE logits spikes "
+            "(measured bs=2, seq_len=256 anchor is 39.031 GiB reserved); enable chunked_ce=True for long sequences."
+        )
     if spec.model_id == "modernllama-6.74b" and gpu_gib == 16 and not chosen["vram_fits"]:
         warnings.append(
             "16G GPU headroom is tight* for 6.74B even with CPUOffload+SIB (17.79 GiB measured at seq_len=1024; requires <=512 seq_len or 24G GPU)."

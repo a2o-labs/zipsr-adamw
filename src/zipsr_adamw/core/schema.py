@@ -100,6 +100,10 @@ def validate_group_hparams(group: dict[str, Any]) -> None:
         raise ValueError(f"Invalid epsilon value: {group['eps']}")
     if float(group["weight_decay"]) < 0.0:
         raise ValueError(f"Invalid weight_decay value: {group['weight_decay']}")
+    if "mode" in group and group["mode"] is not None and str(group["mode"]) not in SUPPORTED_MODES:
+        raise ValueError(
+            f"Unsupported per-group mode={group['mode']!r}; expected one of {SUPPORTED_MODES}"
+        )
 
 
 def resolve_logical_param_shape(p: torch.Tensor) -> tuple[int, ...]:
@@ -301,7 +305,8 @@ def deserialize_load_state_dict(
     if len(saved_groups) != len(optimizer.param_groups):
         raise ValueError(
             f"loaded state dict has {len(saved_groups)} param groups, "
-            f"expected {len(optimizer.param_groups)}"
+            f"expected {len(optimizer.param_groups)}. For staged unfreezing resume, "
+            "invoke unfreeze_module_for_zipsr(...) to match Phase 2 groups before load_state_dict()."
         )
     param_lens = [len(g["params"]) for g in optimizer.param_groups]
     saved_lens = [len(g["params"]) for g in saved_groups]
@@ -493,8 +498,33 @@ def _validate_loaded_plain_state_shape(
             )
 
 
-def compute_state_probe_stats(state: dict[Any, dict[str, Any]]) -> tuple[int, int, int]:
-    """Count `(num_quantized_params, num_fp32_params, state_bytes)` unwrapping DTensors."""
+class _StateProbeStats(tuple):
+    """3-tuple `(n_quant, n_fp32, state_bytes)` carrying odd-dim fallback telemetry attrs."""
+
+    num_odd_dim_fp32_fallback: int
+    odd_dim_fp32_fallback_bytes: int
+
+    def __new__(
+        cls,
+        n_quant: int,
+        n_fp32: int,
+        state_bytes: int,
+        *,
+        num_odd_dim_fp32_fallback: int = 0,
+        odd_dim_fp32_fallback_bytes: int = 0,
+    ) -> _StateProbeStats:
+        self = super().__new__(cls, (n_quant, n_fp32, state_bytes))
+        self.num_odd_dim_fp32_fallback = int(num_odd_dim_fp32_fallback)
+        self.odd_dim_fp32_fallback_bytes = int(odd_dim_fp32_fallback_bytes)
+        return self
+
+
+def compute_state_probe_stats(
+    state: dict[Any, dict[str, Any]],
+    *,
+    odd_dim_fallback_map: dict[int, tuple[str, int]] | None = None,
+) -> _StateProbeStats:
+    """Count `(num_quantized_params, num_fp32_params, state_bytes)` plus odd-dim telemetry."""
     n_quant = 0
     n_fp32 = 0
     state_bytes = 0
@@ -531,7 +561,17 @@ def compute_state_probe_stats(state: dict[Any, dict[str, Any]]) -> tuple[int, in
                     for k, t in st.items()
                     if k != "step" and isinstance(t, torch.Tensor)
                 )
-    return n_quant, n_fp32, state_bytes
+    n_odd = len(odd_dim_fallback_map) if odd_dim_fallback_map else 0
+    odd_bytes = (
+        sum(int(b) for _n, b in odd_dim_fallback_map.values()) if odd_dim_fallback_map else 0
+    )
+    return _StateProbeStats(
+        n_quant,
+        n_fp32,
+        state_bytes,
+        num_odd_dim_fp32_fallback=n_odd,
+        odd_dim_fp32_fallback_bytes=odd_bytes,
+    )
 
 
 def migrate_v1_state_dict(

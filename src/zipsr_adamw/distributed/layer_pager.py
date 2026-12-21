@@ -28,12 +28,14 @@ masterless `2.0 B/p` BF16 weights + `1.0625 B/p` 4-bit NF4/Dyn4 host states (`3.
 
 from __future__ import annotations
 
+import math
 import sys
 import types
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -57,6 +59,25 @@ from .state_subclass import ZipSRState4Bit
 
 _MEGATRAIN_FP32_BPP: float = 12.0  # 4.0 FP32 master + 4.0 m + 4.0 v
 _ZIPSR_TRUNK_BPP: float = 3.0625  # 2.0 BF16 SR weight + 1.0625 NF4/Dyn4 state
+_HOST_RAM_GUARD_FRACTION: float = 0.85
+
+
+def _read_proc_mem_available_bytes(meminfo_path: str = "/proc/meminfo") -> int | None:
+    """Parse `MemAvailable:` (in kB) from Linux `/proc/meminfo`, returning bytes or `None`."""
+    path = Path(meminfo_path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 3 and parts[2] == "kB":
+                try:
+                    return int(parts[1]) * 1024
+                except ValueError:
+                    return None
+    return None
 
 
 def estimate_megatrain_vs_zipsr_host_ram(
@@ -361,6 +382,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         demote_to_bf16: bool = True,
         auto_checkpoint: bool = False,
         emb_state_fp32: bool = True,
+        emb_state_mode: str | None = None,
         promote_dtypes: bool = True,
         **optimizer_kwargs: Any,
     ) -> None:
@@ -394,8 +416,11 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             promote_norms=True,
             promote_dtypes=promote_dtypes,
             emb_state_fp32=emb_state_fp32,
+            emb_state_mode=emb_state_mode,
         )
         all_groups = [*quant_groups, *fp32_groups]
+        if emb_state_mode is not None:
+            optimizer_kwargs["emb_state_mode"] = emb_state_mode
         optimizer_kwargs.setdefault("min_numel", self.min_numel)
         optimizer_kwargs.setdefault("use_triton", True)
         self.base_optimizer = ZipSRAdamW(all_groups, mode=mode, **optimizer_kwargs)
@@ -469,6 +494,106 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             model._zipsr_layer_pager = self  # type: ignore[attr-defined]
         except (AttributeError, TypeError):
             pass
+
+    @classmethod
+    def for_consumer_gpu(
+        cls,
+        model: nn.Module,
+        *,
+        vram_gb: float = 24.0,
+        lr: float = 1e-5,
+        weight_decay: float = 0.0,
+        mode: str = "bf16_int8_kahan",
+        emb_state_mode: str = "row_v_int8_m",
+        pin_memory: bool = True,
+        check_host_ram: bool = True,
+        meminfo_path: str = "/proc/meminfo",
+        **optimizer_kwargs: Any,
+    ) -> LayerPagedZipSR:
+        """Configure `LayerPagedZipSR` for a single consumer GPU VRAM budget (`16` / `24` GB).
+
+        Enables non-reentrant gradient checkpointing when supported, sizes `prefetch_depth`
+        (`1` for `<= 12 GB`, `2` otherwise), sets `emb_state_mode="row_v_int8_m"` by default,
+        and fails closed with `MemoryError` when estimated host pool bytes exceed `85%` of
+        `MemAvailable` parsed from `meminfo_path`.
+        """
+        budget = float(vram_gb)
+        if not math.isfinite(budget) or budget <= 0.0:
+            raise ValueError(f"vram_gb must be finite and > 0, got {vram_gb}")
+
+        if check_host_ram:
+            avail_bytes = _read_proc_mem_available_bytes(meminfo_path)
+            if avail_bytes is None:
+                raise MemoryError(
+                    f"Unable to parse MemAvailable (kB) from {meminfo_path!r} while "
+                    "check_host_ram=True. Pass check_host_ram=False to bypass explicitly."
+                )
+            seen_ids: set[int] = set()
+            demote_flag = bool(optimizer_kwargs.get("demote_to_bf16", True))
+            emb_is_fp32 = bool(
+                optimizer_kwargs.get(
+                    "emb_state_fp32", str(emb_state_mode).strip().lower() == "fp32"
+                )
+            )
+            state_bpp = 2.0625 if mode == "bf16_int8_kahan" else 1.0625
+            required_bytes = 0
+            for p in model.parameters():
+                pid = id(p)
+                if pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                numel = int(p.numel())
+                if mode == "fp32_master":
+                    w_bpp = 4.0
+                elif not demote_flag:
+                    w_bpp = float(p.element_size())
+                else:
+                    w_bpp = 2.0
+                p_s_bpp = 8.0 if (emb_is_fp32 and p.ndim == 2 and p.shape[0] > 0) else state_bpp
+                required_bytes += int(
+                    math.ceil(numel * (w_bpp + (p_s_bpp if p.ndim >= 2 else 8.0)))
+                )
+            limit_bytes = int(avail_bytes * _HOST_RAM_GUARD_FRACTION)
+            if required_bytes > limit_bytes:
+                req_gb = required_bytes / float(1024**3)
+                avail_gb = avail_bytes / float(1024**3)
+                raise MemoryError(
+                    f"Estimated host pool ({req_gb:.2f} GiB) exceeds 85% of available "
+                    f"host RAM ({avail_gb:.2f} GiB from {meminfo_path}). Reduce model size, "
+                    f"set mode='bf16_sr_noeco', pass pin_memory=False, or free host RAM."
+                )
+
+        prefetch_depth = int(optimizer_kwargs.pop("prefetch_depth", 1 if budget <= 12.0 else 2))
+        auto_checkpoint = bool(optimizer_kwargs.pop("auto_checkpoint", True))
+        demote_to_bf16 = bool(optimizer_kwargs.pop("demote_to_bf16", True))
+        enable_hf_ckpt = bool(optimizer_kwargs.pop("enable_hf_checkpointing", auto_checkpoint))
+        emb_state_fp32 = bool(
+            optimizer_kwargs.pop("emb_state_fp32", str(emb_state_mode).strip().lower() == "fp32")
+        )
+        layers = optimizer_kwargs.pop("layers", None)
+
+        if auto_checkpoint and enable_hf_ckpt:
+            ckpt_fn = getattr(model, "gradient_checkpointing_enable", None)
+            if callable(ckpt_fn):
+                try:
+                    ckpt_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
+                except TypeError:
+                    ckpt_fn()
+
+        return cls(
+            model,
+            layers=layers,
+            lr=lr,
+            weight_decay=weight_decay,
+            mode=mode,
+            pin_memory=pin_memory,
+            prefetch_depth=prefetch_depth,
+            demote_to_bf16=demote_to_bf16,
+            auto_checkpoint=auto_checkpoint,
+            emb_state_fp32=emb_state_fp32,
+            emb_state_mode=emb_state_mode,
+            **optimizer_kwargs,
+        )
 
     @property
     def param_groups(self) -> list[dict[str, Any]]:
@@ -584,11 +709,16 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
                 ev = mod.Event()
                 ev.record(st_stream)
+            # Track H2D event on host slab slot so acquire_slot waits before reuse (P0-8/RT2-05).
+            h_slot.event = ev
             cur_stream.wait_event(ev)
             # Clone out of the ring slot so subsequent layer prefetches never corrupt saved weights.
             w_out = (
                 d_v.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else d_v.clone()
             )
+            ev_use = mod.Event()
+            ev_use.record(cur_stream)
+            d_slot.event = ev_use
         if grad_enabled_outer and is_recompute:
             pin_map = self._bwd_weight_pin.setdefault(layer_id, {})
             pin_map[param] = w_out
@@ -1240,7 +1370,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         """Load optimizer state dict back into host memory (clearing transient caches)."""
         self.flush_async()
         self._clear_transient_state(clear_pending=True)
-        self.base_optimizer.load_state_dict(state_dict)
+        self.base_optimizer.load_state_dict(state_dict, _map_device=torch.device("cpu"))
         self.host_state.clear()
         for p, st in list(self.base_optimizer.state.items()):
             dev = p.device

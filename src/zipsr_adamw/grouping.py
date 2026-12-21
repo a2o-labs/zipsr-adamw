@@ -15,14 +15,140 @@
 
 from __future__ import annotations
 
+import fnmatch
 import math
-from collections.abc import Iterable, Sequence
-from typing import Any
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
 
 from ._dtensor import unwrap_local as _unwrap_local
+
+_VALID_OVERRIDE_MODES: frozenset[str] = frozenset(
+    {"fp32_master", "bf16_sr_noeco", "bf16_int8_kahan", "bf16_rtn_eco050"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ParamOverrideRule:
+    """First-match-wins per-parameter hyperparameter override preserving ZipSR safety tags."""
+
+    pattern: str
+    lr: float | None = None
+    lr_scale: float | None = None
+    weight_decay: float | None = None
+    betas: tuple[float, float] | None = None
+    eps: float | None = None
+    mode: str | None = None
+    fp32_state: bool | None = None
+    cautious_exempt: bool | None = None
+    allow_1d_decay: bool = False
+    match_kind: Literal["auto", "prefix", "glob", "regex"] = "auto"
+
+    def __post_init__(self) -> None:
+        if not str(self.pattern).strip():
+            raise ValueError("ParamOverrideRule.pattern must be non-empty.")
+        if self.lr is not None and self.lr_scale is not None:
+            raise ValueError(
+                f"ParamOverrideRule({self.pattern!r}): 'lr' and 'lr_scale' are mutually exclusive."
+            )
+        if self.lr is not None and float(self.lr) < 0.0:
+            raise ValueError(f"ParamOverrideRule({self.pattern!r}): lr must be >= 0, got {self.lr}")
+        if self.lr_scale is not None and float(self.lr_scale) < 0.0:
+            raise ValueError(
+                f"ParamOverrideRule({self.pattern!r}): lr_scale must be >= 0, got {self.lr_scale}"
+            )
+        if self.weight_decay is not None and float(self.weight_decay) < 0.0:
+            raise ValueError(
+                f"ParamOverrideRule({self.pattern!r}): weight_decay must be >= 0, got {self.weight_decay}"
+            )
+        if self.eps is not None and float(self.eps) < 0.0:
+            raise ValueError(
+                f"ParamOverrideRule({self.pattern!r}): eps must be >= 0, got {self.eps}"
+            )
+        if self.betas is not None:
+            b1, b2 = self.betas
+            if not (0.0 <= float(b1) < 1.0 and 0.0 <= float(b2) < 1.0):
+                raise ValueError(
+                    f"ParamOverrideRule({self.pattern!r}): betas must be in [0, 1), got {self.betas}"
+                )
+        if self.mode is not None and str(self.mode) not in _VALID_OVERRIDE_MODES:
+            raise ValueError(
+                f"ParamOverrideRule({self.pattern!r}): unsupported mode={self.mode!r}; "
+                f"expected one of {sorted(_VALID_OVERRIDE_MODES)}"
+            )
+        if self.match_kind not in ("auto", "prefix", "glob", "regex"):
+            raise ValueError(
+                f"ParamOverrideRule({self.pattern!r}): invalid match_kind={self.match_kind!r}"
+            )
+
+
+def _rule_matches_name(name: str, rule: ParamOverrideRule) -> bool:
+    pat = str(rule.pattern)
+    kind = rule.match_kind
+    if kind == "regex" or (kind == "auto" and pat.startswith("re:")):
+        rx = pat[3:] if pat.startswith("re:") else pat
+        return re.search(rx, name) is not None
+    if kind == "glob" or (kind == "auto" and any(ch in pat for ch in ("*", "?", "["))):
+        return fnmatch.fnmatchcase(name, pat)
+    if kind == "prefix" or (kind == "auto" and pat.endswith(".")):
+        return name.startswith(pat)
+    return name == pat or name.startswith(pat + ".") or _name_matches_patterns(name, (pat,))
+
+
+def _coerce_override_rules(
+    lr_rules: (
+        Sequence[ParamOverrideRule | Mapping[str, Any]]
+        | Mapping[str, float | ParamOverrideRule | Mapping[str, Any]]
+        | None
+    ),
+    param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[ParamOverrideRule]:
+    rules: list[ParamOverrideRule] = []
+    if param_overrides is not None:
+        for pat, spec in param_overrides.items():
+            if not isinstance(spec, Mapping):
+                raise TypeError(
+                    f"param_overrides[{pat!r}] must be a mapping, got {type(spec).__name__}"
+                )
+            rules.append(ParamOverrideRule(pattern=str(pat), **dict(spec)))
+    if lr_rules is None:
+        return rules
+    if isinstance(lr_rules, Mapping):
+        for pat, val in lr_rules.items():
+            if isinstance(val, ParamOverrideRule):
+                rules.append(val)
+            elif isinstance(val, Mapping):
+                rules.append(ParamOverrideRule(pattern=str(pat), **dict(val)))
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                rules.append(ParamOverrideRule(pattern=str(pat), lr=float(val)))
+            else:
+                raise TypeError(
+                    f"lr_rules[{pat!r}] must be float, mapping, or ParamOverrideRule, "
+                    f"got {type(val).__name__}"
+                )
+    else:
+        for item in lr_rules:
+            if isinstance(item, ParamOverrideRule):
+                rules.append(item)
+            elif isinstance(item, Mapping):
+                rules.append(ParamOverrideRule(**dict(item)))
+            else:
+                raise TypeError(
+                    f"lr_rules entry must be ParamOverrideRule or mapping, got {type(item).__name__}"
+                )
+    return rules
+
+
+def _match_first_rule(name: str, rules: Sequence[ParamOverrideRule]) -> ParamOverrideRule | None:
+    for rule in rules:
+        if _rule_matches_name(name, rule):
+            return rule
+    return None
+
 
 DEFAULT_EXEMPT_CAUTIOUS_PATTERNS: tuple[str, ...] = (
     "lm_head",
@@ -50,6 +176,10 @@ DEFAULT_EXEMPT_CAUTIOUS_PATTERNS: tuple[str, ...] = (
     "in_proj_a",
     "in_proj_b",
     "per_layer_input_gate",
+    "block_inject_weight",
+    "input_mix_weight_down",
+    "input_mix_weight_up",
+    "index_qk_proj",
 )
 
 _CONV_MODULES = (nn.Conv1d, nn.Conv2d, nn.Conv3d)
@@ -72,13 +202,121 @@ _SSM_FP32_TOKENS: tuple[str, ...] = ("a_log", "dt_bias")
 _SSM_FP32_1D_TOKENS = _SSM_FP32_TOKENS
 
 
+_ALWAYS_FP32_CONV_TOKENS: tuple[str, ...] = (
+    "patch_embed",
+    "patch_embedder",
+    "patch_embedding",
+    "patch_embed_img",
+    "short_conv",
+    "causal_conv",
+    "dconv",
+    "final_conv",
+)
+
+_VLA_FP32_HEAD_TOKENS: tuple[str, ...] = (
+    "action_in_proj",
+    "action_out_proj",
+    "action_head",
+    "action_encoder",
+    "action_decoder",
+    "action_time_mlp_in",
+    "action_time_mlp_out",
+    "state_proj",
+    "state_encoder",
+    "proprio_proj",
+    "final_layer",
+    "encoder_robot_state_input_proj",
+    "encoder_env_state_input_proj",
+    "encoder_latent_input_proj",
+    "vae_encoder_robot_state_input_proj",
+    "vae_encoder_action_input_proj",
+    "vae_encoder_latent_output_proj",
+    "deepstack_merger_list",
+)
+
+_DIT_COND_FP32_TOKENS: tuple[str, ...] = (
+    "t_embedder",
+    "time_embed",
+    "timestep_embedder",
+    "timestep_encoder",
+    "diffusion_step_encoder",
+    "time_text_embed",
+    "condition_embedder",
+    "time_mlp_in",
+    "time_mlp_out",
+    "adaln_modulation",
+    "sigma_embed",
+    "guidance_in",
+    "guidance_embedder",
+    "scale_shift_table",
+    "norm_out",
+    "proj_out",
+    "proj_out_1",
+    "proj_out_2",
+    "time_guidance_embed",
+    "double_stream_modulation_img",
+    "double_stream_modulation_txt",
+    "single_stream_modulation",
+)
+
+_REPEATING_BLOCK_TOKENS: frozenset[str] = frozenset(
+    {
+        "blocks",
+        "double_blocks",
+        "single_blocks",
+        "joint_blocks",
+        "down_blocks",
+        "up_blocks",
+        "mid_block",
+        "transformer_blocks",
+        "single_transformer_blocks",
+        "layers",
+        "decoder_layers",
+        "encoder_layers",
+    }
+)
+_HEAD_ONLY_MODALITY_FP32_TOKENS: tuple[str, ...] = (
+    "proj_out",
+    "proj_out_1",
+    "proj_out_2",
+    "norm_out",
+)
+_NON_HEAD_MODALITY_FP32_TOKENS: tuple[str, ...] = _VLA_FP32_HEAD_TOKENS + tuple(
+    t for t in _DIT_COND_FP32_TOKENS if t not in _HEAD_ONLY_MODALITY_FP32_TOKENS
+)
+
+_MODALITY_FP32_TOKENS: tuple[str, ...] = _VLA_FP32_HEAD_TOKENS + _DIT_COND_FP32_TOKENS
+_ADALN_CLASS_PREFIXES: tuple[str, ...] = ("AdaLayerNorm", "AdaRMSNorm")
+
+
+def _is_inside_repeating_block(name: str) -> bool:
+    """Return True if `name` lies inside a repeating transformer/diffusion block container."""
+    return any(seg in _REPEATING_BLOCK_TOKENS for seg in str(name).lower().split("."))
+
+
+def is_adaln_module(module: nn.Module) -> bool:
+    """Return True if `module` is an AdaLayerNorm / AdaRMSNorm conditioning module."""
+    return type(module).__name__.startswith(_ADALN_CLASS_PREFIXES)
+
+
+def is_modality_fp32_param_name(name: str) -> bool:
+    """Return True for VLA action/proprio, Qwen3-VL deepstack, or DiT/FLUX conditioning/head params."""
+    if _name_matches_patterns(name, _NON_HEAD_MODALITY_FP32_TOKENS):
+        return True
+    if not _is_inside_repeating_block(name) and _name_matches_patterns(
+        name, _HEAD_ONLY_MODALITY_FP32_TOKENS
+    ):
+        return True
+    return False
+
+
 def _is_conv_segment(seg: str) -> bool:
     s = seg.lower()
     return s in _CONV_TOKEN_SET or s.endswith(_CONV_SUFFIX_TOKENS)
 
 
 def _is_conv_param_name(name: str, param: torch.Tensor) -> bool:
-    """Match conv kernel params (incl. `*_conv1d`, squeezed 2D `[D, K]`, `patch_embed.proj`) without hijacking 2D `conv.in_proj`/`out_proj`."""
+    """Match conv kernel params (incl. `*_conv1d`, squeezed 2D `[D, K]`, `patch_embed*.proj`, `patch_embedding`) without hijacking 2D `conv.in_proj`/`out_proj`."""
     segs = name.lower().split(".")
     if len(segs) >= 2 and segs[-1] in ("weight", "bias"):
         parent = segs[-2]
@@ -86,11 +324,16 @@ def _is_conv_param_name(name: str, param: torch.Tensor) -> bool:
             if parent in ("conv", "short_conv") and param.ndim == 2 and min(param.shape) > 8:
                 return False
             return True
-        # Match Conv2d patch embeddings (`patch_embed.proj.weight`) identically across model and named_parameters().
+        if parent in ("patch_embed", "patch_embedder", "patch_embedding", "patch_embed_img"):
+            return True
+        # Match Conv2d/Conv3d patch embeddings (`patch_embed.proj.weight`) identically across model and named_parameters().
         if (
             param.ndim >= 3
             and parent == "proj"
-            and ("patch_embed" in segs or "patch_embedder" in segs)
+            and any(
+                tok in segs
+                for tok in ("patch_embed", "patch_embedder", "patch_embedding", "patch_embed_img")
+            )
         ):
             return True
     if param.ndim >= 3 and _name_matches_patterns(name, _CONV_NAME_TOKENS):
@@ -115,6 +358,8 @@ _NON_MOE_3D_REJECT_PATTERNS: tuple[str, ...] = (
     "causal_conv",
     "patch_embed",
     "patch_embedder",
+    "patch_embedding",
+    "patch_embed_img",
     "position_embedding_table",
     "ngram_embedding",
     "attn",
@@ -210,6 +455,19 @@ _DIRECT_EMBED_PARAM_TOKENS: tuple[str, ...] = (
     "token_embedding",
     "pos_embedding",
     "pos_emb",
+    "register_tokens",
+    "mask_token",
+    "mask_tokens",
+    "action_queries",
+    "spatial_pos_embed",
+    "temporal_pos_embed",
+    "predictor_pos_embed",
+    "encoder_1d_feature_pos_embed",
+    "decoder_pos_embed",
+    "img_mod_embed",
+    "video_mod_embed",
+    "position_embedding",
+    "storage_tokens",
 )
 
 _NORM_NAME_TOKENS: tuple[str, ...] = (
@@ -255,6 +513,10 @@ _NORM_NAME_TOKENS: tuple[str, ...] = (
     "qk_norm",
     "attn_norm",
     "ffn_norm",
+    "vlln",
+    "per_layer_projection_norm",
+    "pre_fc_norm_embedding",
+    "pre_fc_norm_hidden",
 )
 
 
@@ -394,6 +656,7 @@ def promote_embeddings_and_norms_to_fp32(
     promote_embeddings: bool = True,
     promote_norms: bool = True,
     promote_dtypes: bool = True,
+    adaln_fp32_max_numel: int | None = 1_048_576,
 ) -> tuple[set[int], set[int]]:
     """Identify (and optionally cast in-place to FP32) embedding, positional/cls, and norm params.
 
@@ -415,6 +678,25 @@ def promote_embeddings_and_norms_to_fp32(
                     if promote_dtypes and p.is_floating_point() and p.dtype != torch.float32:
                         p.data = p.data.to(dtype=torch.float32)
                     emb_ids.add(pid)
+        elif promote_norms and is_adaln_module(module):
+            in_block = _is_inside_repeating_block(mod_name)
+            for p in module.parameters(recurse=True):
+                if not p.requires_grad:
+                    continue
+                pid = id(p)
+                if pid not in seen:
+                    seen.add(pid)
+                    is_large_block_2d = (
+                        adaln_fp32_max_numel is not None
+                        and in_block
+                        and p.ndim >= 2
+                        and int(p.numel()) >= int(adaln_fp32_max_numel)
+                    )
+                    if is_large_block_2d:
+                        continue
+                    if promote_dtypes and p.is_floating_point() and p.dtype != torch.float32:
+                        p.data = p.data.to(dtype=torch.float32)
+                    norm_ids.add(pid)
         elif promote_norms and is_1d_norm_module(module):
             for p in module.parameters(recurse=False):
                 if not p.requires_grad:
@@ -461,6 +743,10 @@ def promote_embeddings_and_norms_to_fp32(
                 if promote_dtypes and p.is_floating_point() and p.dtype != torch.float32:
                     p.data = p.data.to(dtype=torch.float32)
                 norm_ids.add(pid)
+            elif promote_norms and is_modality_fp32_param_name(param_name):
+                seen.add(pid)
+                if promote_dtypes and p.is_floating_point() and p.dtype != torch.float32:
+                    p.data = p.data.to(dtype=torch.float32)
     return emb_ids, norm_ids
 
 
@@ -482,17 +768,25 @@ def _build_groups_from_named_params(
     moe_grouped_ids: dict[int, bool] | None = None,
     block_size: int = 128,
     emb_state_mode: str | None = None,
+    conv_fp32_max_numel: int | None = 65536,
+    override_rules: Sequence[ParamOverrideRule] | None = None,
+    adaln_ids: set[int] | None = None,
+    adaln_fp32_max_numel: int | None = 1_048_576,
+    extra_group_meta: Mapping[str, Any] | None = None,
+    preserve_user_decay_1d: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     from .kernels.triton_emb_rowv import normalize_emb_state_mode
 
     canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(
         emb_state_mode, emb_state_fp32=emb_state_fp32
     )
-    buckets: dict[
-        tuple[bool, bool, bool, bool, bool, bool, bool, bool],
-        tuple[list[torch.Tensor], list[str]],
-    ] = {}
+    rules = tuple(override_rules) if override_rules else ()
+    buckets: dict[tuple[Any, ...], tuple[list[torch.Tensor], list[str], float | torch.Tensor]] = {}
     seen_ids: set[int] = set()
+    base_betas = (float(betas[0]), float(betas[1]))
+    base_eps = float(eps)
+    base_wd = float(weight_decay)
+
     for name, p in named_params:
         if not p.requires_grad:
             continue
@@ -504,16 +798,43 @@ def _build_groups_from_named_params(
         mod = param_module_map.get(pid) if param_module_map is not None else None
         is_emb = pid in emb_ids
         is_ssm = _name_matches_patterns(name, _SSM_FP32_TOKENS)
-        is_norm = (pid in norm_ids) or is_ssm
+        is_adaln = adaln_ids is not None and pid in adaln_ids
+        is_large_block_adaln_2d = bool(
+            is_adaln
+            and adaln_fp32_max_numel is not None
+            and _is_inside_repeating_block(name)
+            and p.ndim >= 2
+            and int(p.numel()) >= int(adaln_fp32_max_numel)
+        )
+        is_norm = (pid in norm_ids) or is_ssm or (is_adaln and not is_large_block_adaln_2d)
+        is_modality_fp32 = is_modality_fp32_param_name(name)
         is_conv = (
             (conv_ids is not None and pid in conv_ids)
             or (mod is not None and isinstance(mod, _CONV_MODULES))
             or _is_conv_param_name(name, p)
         )
+        p_loc = _unwrap_local(p)
+        is_conv_always_fp32 = bool(
+            is_conv
+            and (
+                conv_fp32_max_numel is None
+                or (
+                    mod is not None
+                    and isinstance(mod, _CONV_MODULES)
+                    and int(getattr(mod, "groups", 1)) > 1
+                )
+                or _name_matches_patterns(name, _ALWAYS_FP32_CONV_TOKENS)
+                or p_loc.ndim < 2
+                or int(p_loc.numel()) < int(conv_fp32_max_numel)
+                or (int(p_loc.numel()) % int(block_size)) != 0
+            )
+        )
         is_exempt = (
             is_emb
             or is_conv
             or is_ssm
+            or is_adaln
+            or is_modality_fp32
             or (pid in exempt_ids)
             or _name_matches_exempt_cautious(name, pats)
         )
@@ -526,20 +847,87 @@ def _build_groups_from_named_params(
                 (not is_emb)
                 and (not is_norm)
                 and (not is_conv)
+                and (not is_modality_fp32)
                 and is_moe_grouped_tensor(str(name), p, mod, block_size=block_size)
             )
         is_emb_rowv = bool(is_emb and canon_emb_mode == "row_v_int8_m" and p.ndim >= 2)
         is_fp32_state = bool(
             is_norm
-            or is_conv
+            or is_conv_always_fp32
             or is_ssm
+            or is_modality_fp32
             or (p.ndim < 2)
             or (is_emb and eff_emb_fp32)
             or (is_emb and canon_emb_mode == "row_v_int8_m" and p.ndim < 2)
         )
         is_1d_or_bias = p.ndim < 2 or name.endswith(".bias")
-        use_decay = (not is_norm) and (not is_ssm) and (not (no_decay_1d and is_1d_or_bias))
-        is_fp32_grp = is_emb or is_norm or is_ssm
+        use_decay = (
+            (not is_norm)
+            and (not is_ssm)
+            and (preserve_user_decay_1d or not (no_decay_1d and is_1d_or_bias))
+        )
+        eff_wd = base_wd if use_decay else 0.0
+        eff_lr: float | torch.Tensor = lr if isinstance(lr, torch.Tensor) else float(lr)
+        eff_lr_key: Any = ("tensor", id(lr)) if isinstance(lr, torch.Tensor) else float(eff_lr)
+        eff_betas = base_betas
+        eff_eps = base_eps
+        eff_mode: str | None = None
+
+        rule = _match_first_rule(name, rules) if rules else None
+        if rule is not None:
+            if rule.lr is not None:
+                eff_lr = float(rule.lr)
+                eff_lr_key = float(eff_lr)
+            elif rule.lr_scale is not None:
+                sc = float(rule.lr_scale)
+                if isinstance(lr, torch.Tensor):
+                    eff_lr = lr * sc
+                    eff_lr_key = ("tensor_scaled", id(lr), sc)
+                else:
+                    eff_lr = float(lr) * sc
+                    eff_lr_key = float(eff_lr)
+            if rule.weight_decay is not None:
+                if (is_norm or is_ssm or is_1d_or_bias) and not rule.allow_1d_decay:
+                    eff_wd = 0.0
+                else:
+                    eff_wd = float(rule.weight_decay)
+            if rule.betas is not None:
+                eff_betas = (float(rule.betas[0]), float(rule.betas[1]))
+            if rule.eps is not None:
+                eff_eps = float(rule.eps)
+            if rule.mode is not None:
+                eff_mode = str(rule.mode)
+            if rule.fp32_state is True:
+                is_fp32_state = True
+            elif rule.fp32_state is False:
+                if (
+                    p.ndim < 2
+                    or is_emb
+                    or is_norm
+                    or is_ssm
+                    or is_conv_always_fp32
+                    or is_modality_fp32
+                ):
+                    raise ValueError(
+                        f"ParamOverrideRule({rule.pattern!r}) cannot force fp32_state=False "
+                        f"on safety-protected parameter {name!r}"
+                    )
+                is_fp32_state = False
+            if rule.cautious_exempt is True:
+                is_exempt = True
+            elif rule.cautious_exempt is False and is_exempt:
+                raise ValueError(
+                    f"ParamOverrideRule({rule.pattern!r}) cannot strip cautious_exempt=True "
+                    f"on safety-protected parameter {name!r}"
+                )
+
+        is_fp32_grp = bool(
+            is_emb
+            or is_norm
+            or is_ssm
+            or is_modality_fp32
+            or (is_conv_always_fp32 and is_fp32_state)
+        )
         # Attach canonical FQN attribute for downstream inspection/debugging (`RT13-13`, G4 Clue #2).
         try:
             p._zipsr_name = str(name)  # type: ignore[attr-defined]
@@ -547,51 +935,62 @@ def _build_groups_from_named_params(
             pass
         key = (
             is_fp32_grp,
-            use_decay,
+            eff_wd,
             is_emb,
             is_norm,
             is_exempt,
             is_fp32_state,
             is_moe_grouped,
             is_emb_rowv,
+            eff_lr_key,
+            eff_betas,
+            eff_eps,
+            eff_mode,
         )
         if key not in buckets:
-            buckets[key] = ([], [])
+            buckets[key] = ([], [], eff_lr)
         buckets[key][0].append(p)
         buckets[key][1].append(str(name))
 
     quant_groups: list[dict[str, Any]] = []
     fp32_groups: list[dict[str, Any]] = []
-    betas_t = (float(betas[0]), float(betas[1]))
-    lr_val: float | torch.Tensor = lr if isinstance(lr, torch.Tensor) else float(lr)
 
     for (
         is_fp32_grp,
-        use_decay,
+        eff_wd,
         is_emb,
         is_norm,
         is_exempt,
         is_fp32_state,
         is_moe_grouped,
         is_emb_rowv,
-    ), (params, names) in buckets.items():
+        _eff_lr_key,
+        eff_betas,
+        eff_eps,
+        eff_mode,
+    ), (params, names, grp_lr) in buckets.items():
         if not params:
             continue
-        grp: dict[str, Any] = {
-            "params": params,
-            "param_names": names,
-            "lr": lr_val,
-            "betas": betas_t,
-            "eps": float(eps),
-            "weight_decay": float(weight_decay) if use_decay else 0.0,
-            "zipsr_emb": bool(is_emb),
-            "zipsr_norm": bool(is_norm),
-            "fp32_state": bool(is_fp32_state),
-            "cautious_exempt": bool(is_exempt),
-            "is_moe_grouped": bool(is_moe_grouped),
-        }
+        grp: dict[str, Any] = dict(extra_group_meta) if extra_group_meta is not None else {}
+        grp.update(
+            {
+                "params": params,
+                "param_names": names,
+                "lr": grp_lr,
+                "betas": eff_betas,
+                "eps": eff_eps,
+                "weight_decay": eff_wd,
+                "zipsr_emb": bool(is_emb),
+                "zipsr_norm": bool(is_norm),
+                "fp32_state": bool(is_fp32_state),
+                "cautious_exempt": bool(is_exempt),
+                "is_moe_grouped": bool(is_moe_grouped),
+            }
+        )
         if is_emb_rowv:
             grp["emb_row_v_int8_m"] = True
+        if eff_mode is not None:
+            grp["mode"] = eff_mode
         if is_fp32_grp:
             fp32_groups.append(grp)
         else:
@@ -614,12 +1013,24 @@ def split_zipsr_named_params(
     exempt_cautious_patterns: Sequence[str] | None = None,
     no_decay_1d: bool = True,
     block_size: int = 128,
+    conv_fp32_max_numel: int | None = 65536,
+    adaln_fp32_max_numel: int | None = 1_048_576,
+    lr_rules: (
+        Sequence[ParamOverrideRule | Mapping[str, Any]]
+        | Mapping[str, float | ParamOverrideRule | Mapping[str, Any]]
+        | None
+    ) = None,
+    param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    param_module_map: dict[int, nn.Module] | None = None,
+    conv_ids: set[int] | None = None,
+    adaln_ids: set[int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
     """Split a `(name, param)` iterable into ZipSR param groups without mutating dtypes.
 
     Uses dot-segment pattern matching for embeddings (`_DIRECT_EMBED_PARAM_TOKENS`, excluding
     untied `lm_head`), 1D norms (`_NORM_NAME_TOKENS` or norm-suffix leaf parents with
-    `p.ndim <= 1`), Cautious exemptions, and strict `is_moe_grouped` classification.
+    `p.ndim <= 1`), multimodal FP32 heads/conditioning tokens, Cautious exemptions, size-gated
+    dense Conv compression, declarative `lr_rules`/`param_overrides`, and strict `is_moe_grouped`.
     """
     pats = (
         DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
@@ -632,7 +1043,7 @@ def split_zipsr_named_params(
     exempt_ids: set[int] = set()
     for name, p in items:
         pid = id(p)
-        if _name_matches_exempt_cautious(name, pats):
+        if _name_matches_exempt_cautious(name, pats) or is_modality_fp32_param_name(name):
             exempt_ids.add(pid)
         if promote_embeddings and _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS):
             emb_ids.add(pid)
@@ -642,6 +1053,7 @@ def split_zipsr_named_params(
         elif promote_norms and _name_matches_patterns(name, _SSM_FP32_TOKENS):
             norm_ids.add(pid)
             exempt_ids.add(pid)
+    rules = _coerce_override_rules(lr_rules, param_overrides)
     quant_groups, fp32_groups = _build_groups_from_named_params(
         items,
         emb_ids,
@@ -656,8 +1068,31 @@ def split_zipsr_named_params(
         pats=pats,
         no_decay_1d=no_decay_1d,
         block_size=block_size,
+        conv_fp32_max_numel=conv_fp32_max_numel,
+        adaln_ids=adaln_ids,
+        adaln_fp32_max_numel=adaln_fp32_max_numel,
+        param_module_map=param_module_map,
+        conv_ids=conv_ids,
+        override_rules=rules,
     )
     return quant_groups, fp32_groups, emb_ids, norm_ids
+
+
+def _collect_module_maps(model: nn.Module) -> tuple[dict[int, nn.Module], set[int], set[int]]:
+    param_module_map: dict[int, nn.Module] = {}
+    conv_ids: set[int] = set()
+    adaln_ids: set[int] = set()
+    for _mod_name, module in model.named_modules():
+        is_conv_mod = isinstance(module, _CONV_MODULES)
+        if is_adaln_module(module):
+            for p in module.parameters(recurse=True):
+                adaln_ids.add(id(p))
+        for p in module.parameters(recurse=False):
+            pid = id(p)
+            param_module_map.setdefault(pid, module)
+            if is_conv_mod:
+                conv_ids.add(pid)
+    return param_module_map, conv_ids, adaln_ids
 
 
 def split_zipsr_param_groups(
@@ -675,17 +1110,26 @@ def split_zipsr_param_groups(
     exempt_cautious_patterns: Sequence[str] | None = None,
     no_decay_1d: bool = True,
     block_size: int = 128,
+    conv_fp32_max_numel: int | None = 65536,
+    adaln_fp32_max_numel: int | None = 1_048_576,
+    lr_rules: (
+        Sequence[ParamOverrideRule | Mapping[str, Any]]
+        | Mapping[str, float | ParamOverrideRule | Mapping[str, Any]]
+        | None
+    ) = None,
+    param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
     """Split model parameters into serializable ZipSR parameter groups.
 
-    Attaches plain JSON-safe boolean metadata keys to each group dictionary so optimizer
-    semantics survive `state_dict` / `load_state_dict` and do not rely solely on `id(p)`:
-      - `zipsr_emb` (`bool`): embedding parameters (excludes untied `lm_head`)
-      - `zipsr_norm` (`bool`): 1D normalization parameters
+    Attaches plain JSON-safe metadata keys to each group dictionary so optimizer semantics
+    survive `state_dict` / `load_state_dict` and do not rely solely on `id(p)`:
+      - `zipsr_emb` (`bool`): embedding and learnable multimodal token parameters
+      - `zipsr_norm` (`bool`): 1D normalization / AdaLayerNorm / SSM parameters
       - `fp32_state` (`bool`): keep optimizer state in FP32
       - `cautious_exempt` (`bool`): skip Cautious masking
       - `is_moe_grouped` (`bool`): strictly verified 3D/4D grouped MoE expert tensor
       - `param_names` (`list[str]`): canonical FQNs aligned 1:1 with `params`
+      - optional `mode` (`str`) / `emb_row_v_int8_m` (`bool`)
 
     Pass `promote_dtypes=False` to apply auto-grouping without mutating parameter dtypes in-place.
     """
@@ -699,17 +1143,11 @@ def split_zipsr_param_groups(
         promote_embeddings=promote_embeddings,
         promote_norms=promote_norms,
         promote_dtypes=promote_dtypes,
+        adaln_fp32_max_numel=adaln_fp32_max_numel,
     )
-    param_module_map: dict[int, nn.Module] = {}
-    conv_ids: set[int] = set()
-    for _mod_name, module in model.named_modules():
-        is_conv_mod = isinstance(module, _CONV_MODULES)
-        for p in module.parameters(recurse=False):
-            pid = id(p)
-            param_module_map.setdefault(pid, module)
-            if is_conv_mod:
-                conv_ids.add(pid)
-    exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats)
+    param_module_map, conv_ids, adaln_ids = _collect_module_maps(model)
+    exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats) | adaln_ids
+    rules = _coerce_override_rules(lr_rules, param_overrides)
     quant_groups, fp32_groups = _build_groups_from_named_params(
         model.named_parameters(),
         emb_ids,
@@ -726,5 +1164,93 @@ def split_zipsr_param_groups(
         param_module_map=param_module_map,
         conv_ids=conv_ids,
         block_size=block_size,
+        conv_fp32_max_numel=conv_fp32_max_numel,
+        override_rules=rules,
+        adaln_ids=adaln_ids,
+        adaln_fp32_max_numel=adaln_fp32_max_numel,
     )
     return quant_groups, fp32_groups, emb_ids, norm_ids
+
+
+def tag_zipsr_param_groups(
+    model: nn.Module,
+    raw_groups: Sequence[dict[str, Any]],
+    *,
+    promote_dtypes: bool = False,
+    emb_state_fp32: bool = False,
+    emb_state_mode: str | None = None,
+    conv_fp32_max_numel: int | None = 65536,
+    adaln_fp32_max_numel: int | None = 1_048_576,
+    exempt_cautious_patterns: Sequence[str] | None = None,
+    block_size: int = 128,
+) -> list[dict[str, Any]]:
+    """Tag user-supplied raw param groups with ZipSR safety metadata while preserving user keys."""
+    pats = (
+        DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
+        if exempt_cautious_patterns is None
+        else tuple(exempt_cautious_patterns)
+    )
+    emb_ids, norm_ids = promote_embeddings_and_norms_to_fp32(
+        model,
+        promote_embeddings=True,
+        promote_norms=True,
+        promote_dtypes=promote_dtypes,
+        adaln_fp32_max_numel=adaln_fp32_max_numel,
+    )
+    param_module_map, conv_ids, adaln_ids = _collect_module_maps(model)
+    exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats) | adaln_ids
+    id_to_name = {id(p): str(n) for n, p in model.named_parameters(remove_duplicate=False)}
+
+    tagged: list[dict[str, Any]] = []
+    reserved = {
+        "params",
+        "param_names",
+        "lr",
+        "betas",
+        "eps",
+        "weight_decay",
+        "zipsr_emb",
+        "zipsr_norm",
+        "fp32_state",
+        "cautious_exempt",
+        "is_moe_grouped",
+        "emb_row_v_int8_m",
+    }
+    for raw_grp in raw_groups:
+        if not isinstance(raw_grp, dict) or "params" not in raw_grp:
+            raise ValueError("Each raw param group must be a dict containing 'params'.")
+        raw_ps = raw_grp["params"]
+        ps_list = [raw_ps] if isinstance(raw_ps, torch.Tensor) else list(raw_ps)
+        named_sub = [
+            (id_to_name.get(id(p), str(getattr(p, "_zipsr_name", ""))), p) for p in ps_list
+        ]
+        extra_meta = {k: v for k, v in raw_grp.items() if k not in reserved}
+        g_lr = raw_grp.get("lr", 1e-3)
+        g_wd = float(raw_grp.get("weight_decay", 0.0))
+        g_betas = tuple(raw_grp.get("betas", (0.9, 0.999)))
+        g_eps = float(raw_grp.get("eps", 1e-8))
+        q_grps, f_grps = _build_groups_from_named_params(
+            named_sub,
+            emb_ids,
+            norm_ids,
+            exempt_ids,
+            lr=g_lr,
+            weight_decay=g_wd,
+            betas=(float(g_betas[0]), float(g_betas[1])),
+            eps=g_eps,
+            emb_state_fp32=emb_state_fp32,
+            emb_state_mode=emb_state_mode,
+            pats=pats,
+            no_decay_1d=False,
+            param_module_map=param_module_map,
+            conv_ids=conv_ids,
+            block_size=block_size,
+            conv_fp32_max_numel=conv_fp32_max_numel,
+            adaln_ids=adaln_ids,
+            adaln_fp32_max_numel=adaln_fp32_max_numel,
+            extra_group_meta=extra_meta,
+            preserve_user_decay_1d=True,
+        )
+        tagged.extend(q_grps)
+        tagged.extend(f_grps)
+    return tagged

@@ -125,17 +125,26 @@ def triton_bf16_fnv64_hash_kernel(
     param_salt_i64,
     IS_32BIT: tl.constexpr,
     BLOCK: tl.constexpr = 1024,
+    CANONICALIZE_SIGNED_ZERO: tl.constexpr = True,
 ):
-    """Single-pass position-mixed FNV-1a-64 + SplitMix64 XOR hash kernel (`atomic_xor`)."""
+    """Single-pass position-mixed FNV-1a-64 + SplitMix64 XOR hash kernel (`atomic_xor`).
+
+    Precondition: callers MUST pass unsigned `uint16`/`uint32` pointers so `to(tl.uint64)`
+    zero-extends instead of sign-extending `0x8000` / `0x80000000`.
+    """
     pid = tl.program_id(0).to(tl.int64)
     tile_base = pid * BLOCK
     offs = tile_base + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < numel_i64.to(tl.int64)
 
-    if IS_32BIT:
-        word = tl.load(data_ptr + offs, mask=mask, other=0).to(tl.uint64)
-    else:
-        word = tl.load(data_ptr + offs, mask=mask, other=0).to(tl.uint64)
+    word = tl.load(data_ptr + offs, mask=mask, other=0).to(tl.uint64)
+
+    if CANONICALIZE_SIGNED_ZERO:
+        if IS_32BIT:
+            neg_zero_u64 = tl.full((), 0x80000000, dtype=tl.uint64)
+        else:
+            neg_zero_u64 = tl.full((), 0x8000, dtype=tl.uint64)
+        word = tl.where(word == neg_zero_u64, tl.zeros([BLOCK], dtype=tl.uint64), word)
 
     salt_u64 = param_salt_i64.to(tl.uint64)
     fnv_off = tl.full((), 0xCBF29CE484222325, dtype=tl.uint64)
@@ -159,11 +168,14 @@ def compute_tensor_fnv64_xor_ref(
     *,
     param_salt: int = 0,
     chunk_elems: int = 1_048_576,
+    canonicalize_signed_zero: bool = True,
 ) -> torch.Tensor:
     """Bit-exact vectorized PyTorch fallback matching `triton_bf16_fnv64_hash_kernel`.
 
     Detects single 1-ULP bit flips AND element swaps (position-mixed by `idx + param_salt`)
-    while remaining 100% CTA-order invariant via XOR reduction.
+    while remaining 100% CTA-order invariant via XOR reduction. When
+    `canonicalize_signed_zero=True`, floating-point `-0.0` is canonicalized to `+0.0`
+    before hashing (integer tensors are never altered).
     """
     t = unwrap_local(tensor)
     dev = t.device
@@ -171,7 +183,13 @@ def compute_tensor_fnv64_xor_ref(
         return torch.zeros((1,), dtype=torch.int64, device=dev)
 
     t_flat = (t if t.is_contiguous() else t.contiguous()).reshape(-1)
+    is_float = bool(t_flat.is_floating_point())
     es = int(t_flat.element_size())
+    fp8_canon_dtypes = tuple(
+        dt
+        for dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None))
+        if dt is not None
+    )
     if es == 2:
         raw = t_flat.view(torch.int16)
         mask_val = 0xFFFF
@@ -196,6 +214,15 @@ def compute_tensor_fnv64_xor_ref(
         end = min(start + int(chunk_elems), n)
         chunk = raw[start:end]
         word = chunk.to(torch.int64) if mask_val is None else (chunk.to(torch.int64) & mask_val)
+        if canonicalize_signed_zero and is_float:
+            if es == 2:
+                word = torch.where(word == 0x8000, 0, word)
+            elif es == 4:
+                word = torch.where(word == 0x80000000, 0, word)
+            elif es == 8:
+                word = torch.where(word == -(1 << 63), 0, word)
+            elif es == 1 and t_flat.dtype in fp8_canon_dtypes:
+                word = torch.where(word == 0x80, 0, word)
         idx = torch.arange(start, end, dtype=torch.int64, device=dev)
 
         mixed = torch.bitwise_xor(torch.bitwise_xor(word, idx * _IDX_MIX_I64), salt_i64)
@@ -212,6 +239,7 @@ def _compute_tensor_hash(
     *,
     param_salt: int,
     use_triton: bool,
+    canonicalize_signed_zero: bool = True,
 ) -> torch.Tensor:
     t = unwrap_local(tensor)
     dev = t.device
@@ -226,7 +254,11 @@ def _compute_tensor_hash(
         and es in (2, 4)
     )
     if not can_triton:
-        return compute_tensor_fnv64_xor_ref(t, param_salt=param_salt)
+        return compute_tensor_fnv64_xor_ref(
+            t,
+            param_salt=param_salt,
+            canonicalize_signed_zero=canonicalize_signed_zero,
+        )
     out = torch.zeros((1,), dtype=torch.int64, device=dev)
     n = int(t.numel())
     raw = t.view(-1).view(torch.uint16 if es == 2 else torch.uint32)
@@ -238,6 +270,7 @@ def _compute_tensor_hash(
         to_signed_i64(int(param_salt)),
         IS_32BIT=(es == 4),
         BLOCK=1024,
+        CANONICALIZE_SIGNED_ZERO=(bool(canonicalize_signed_zero) and bool(t.is_floating_point())),
         num_warps=4,
     )
     return out
@@ -284,6 +317,7 @@ class HSDPReplicaHashPatrol:
         dp_rep_src0: int | None = None,
         on_drift: Literal["broadcast_src0", "warn", "raise"] = "broadcast_src0",
         include_opt_states: bool = False,
+        canonicalize_signed_zero: bool = True,
         sync_check: bool = False,
         monitor: Any | None = None,
         use_triton: bool = True,
@@ -299,6 +333,7 @@ class HSDPReplicaHashPatrol:
         self.dp_rep_src0 = dp_rep_src0
         self.on_drift: Literal["broadcast_src0", "warn", "raise"] = on_drift
         self.include_opt_states = bool(include_opt_states)
+        self.canonicalize_signed_zero = bool(canonicalize_signed_zero)
         self.sync_check = bool(sync_check)
         self.monitor = monitor
         self.use_triton = bool(use_triton)
@@ -354,6 +389,7 @@ class HSDPReplicaHashPatrol:
                 pl,
                 param_salt=p_salt,
                 use_triton=self.use_triton,
+                canonicalize_signed_zero=self.canonicalize_signed_zero,
             )
             total_hash = torch.bitwise_xor(total_hash, h.to(device=target_dev))
 
@@ -364,6 +400,7 @@ class HSDPReplicaHashPatrol:
                     st_t,
                     param_salt=s_salt,
                     use_triton=self.use_triton,
+                    canonicalize_signed_zero=self.canonicalize_signed_zero,
                 )
                 total_hash = torch.bitwise_xor(total_hash, h.to(device=target_dev))
         return total_hash.reshape(1)

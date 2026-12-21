@@ -1,0 +1,190 @@
+# Copyright 2026 ZipSR-AdamW Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Pure-PyTorch randomized SVD for post-hoc low-rank delta extraction (zero `numpy`)."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from typing import Any
+
+import torch
+
+
+def choose_rank_for_energy(
+    singular_values: torch.Tensor,
+    energy_threshold: float,
+    *,
+    max_rank: int | None = None,
+    snap_ranks: Sequence[int] | None = None,
+    total_energy: float | None = None,
+) -> int:
+    """Return smallest rank whose cumulative squared singular-value energy meets `energy_threshold`."""
+    if not (0.0 < energy_threshold <= 1.0):
+        raise ValueError(f"energy_threshold must be in (0, 1], got {energy_threshold}")
+    if max_rank is not None and int(max_rank) <= 0:
+        raise ValueError(f"max_rank must be >= 1, got {max_rank}")
+    s = singular_values.to(dtype=torch.float64).reshape(-1)
+    if s.numel() == 0:
+        return 1
+    if not bool(torch.isfinite(s).all().item()):
+        raise ValueError("choose_rank_for_energy received non-finite singular values.")
+    s_max = float(s.abs().max().item())
+    if s_max == 0.0:
+        r = 1
+    else:
+        s_norm = s / s_max
+        e = s_norm * s_norm
+        if total_energy is not None and total_energy > 0.0:
+            denom = float(total_energy) / (s_max * s_max)
+            if denom <= 0.0 or not math.isfinite(denom):
+                denom = float(e.sum().item())
+        else:
+            denom = float(e.sum().item())
+        if denom <= 0.0:
+            r = 1
+        else:
+            cum = torch.cumsum(e, dim=0) / denom
+            hits = torch.nonzero(cum >= float(energy_threshold), as_tuple=False)
+            r = int(hits[0].item()) + 1 if hits.numel() > 0 else int(s.numel())
+    limit = int(s.numel()) if max_rank is None else min(int(max_rank), int(s.numel()))
+    r = max(1, min(r, limit))
+    if snap_ranks:
+        valid_snaps = sorted({int(v) for v in snap_ranks if int(v) >= r})
+        if valid_snaps:
+            snapped = valid_snaps[0]
+            if snapped <= limit:
+                r = snapped
+            else:
+                r = limit
+    return max(1, r)
+
+
+def randomized_svd_lowrank(
+    delta_w: torch.Tensor,
+    rank: int,
+    *,
+    oversampling: int = 8,
+    n_iter: int = 2,
+    seed: int = 0,
+    energy_threshold: float | None = None,
+    snap_ranks: Sequence[int] | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Compute low-rank factors `(A, B)` such that `B @ A ~= delta_w` (`lora_alpha == r`).
+
+    Shapes:
+      - `delta_w`: `(out_features, in_features)`
+      - `A`: `(r_eff, in_features)`
+      - `B`: `(out_features, r_eff)`
+    Always executes linear algebra in FP32 for BF16/FP16 stability.
+    """
+    if delta_w.ndim != 2:
+        raise ValueError(
+            f"randomized_svd_lowrank expects a 2D tensor, got shape {tuple(delta_w.shape)}"
+        )
+    if rank <= 0:
+        raise ValueError(f"rank must be > 0, got {rank}")
+    if oversampling < 0:
+        raise ValueError(f"oversampling must be >= 0, got {oversampling}")
+    if n_iter < 0:
+        raise ValueError(f"n_iter must be >= 0, got {n_iter}")
+
+    m, n = int(delta_w.shape[0]), int(delta_w.shape[1])
+    max_r = min(m, n)
+    r_req = min(int(rank), max_r)
+    target_dtype = delta_w.dtype if out_dtype is None else out_dtype
+    x_f64 = delta_w.detach().to(dtype=torch.float64)
+    if not bool(torch.isfinite(x_f64).all().item()):
+        raise ValueError("randomized_svd_lowrank received non-finite input tensor.")
+
+    scale = float(x_f64.abs().max().item()) if x_f64.numel() > 0 else 0.0
+    if scale == 0.0:
+        r_zero = r_req
+        a_zero = torch.zeros((r_zero, n), dtype=target_dtype, device=delta_w.device)
+        b_zero = torch.zeros((m, r_zero), dtype=target_dtype, device=delta_w.device)
+        return (
+            a_zero,
+            b_zero,
+            {
+                "rank": r_zero,
+                "energy_captured": 1.0,
+                "fro_norm": 0.0,
+                "fro_error": 0.0,
+                "rel_fro_error": 0.0,
+            },
+        )
+
+    # Max-abs scaling in float64 prevents FP32 underflow at 1e-23 and overflow at 1e20 (RT1-08).
+    x_scaled_f64 = x_f64 / scale
+    fro_norm_scaled = float(torch.linalg.norm(x_scaled_f64, ord="fro").item())
+    fro_norm = fro_norm_scaled * scale
+    total_energy_scaled = fro_norm_scaled * fro_norm_scaled
+    x = x_scaled_f64.to(dtype=torch.float32)
+
+    q_dim = min(max_r, r_req + int(oversampling))
+    if q_dim >= max_r or (energy_threshold is not None and max_r <= 256):
+        u_full, s_full, vh_full = torch.linalg.svd(x, full_matrices=False)
+        u_sub, s_sub, vh_sub = u_full, s_full, vh_full
+    else:
+        gen = torch.Generator(device=x.device)
+        gen.manual_seed(int(seed))
+        omega = torch.randn((n, q_dim), dtype=torch.float32, device=x.device, generator=gen)
+        y = x @ omega
+        q_mat, _ = torch.linalg.qr(y, mode="reduced")
+        for _ in range(int(n_iter)):
+            z = x.T @ q_mat
+            q_z, _ = torch.linalg.qr(z, mode="reduced")
+            y = x @ q_z
+            q_mat, _ = torch.linalg.qr(y, mode="reduced")
+        b_proj = q_mat.T @ x
+        u_hat, s_sub, vh_sub = torch.linalg.svd(b_proj, full_matrices=False)
+        u_sub = q_mat @ u_hat
+
+    if energy_threshold is not None:
+        r_eff = choose_rank_for_energy(
+            s_sub,
+            float(energy_threshold),
+            max_rank=r_req,
+            snap_ranks=snap_ranks,
+            total_energy=total_energy_scaled,
+        )
+    else:
+        r_eff = r_req
+
+    u_r = u_sub[:, :r_eff].to(dtype=torch.float64)
+    s_r = s_sub[:r_eff].to(dtype=torch.float64)
+    vh_r = vh_sub[:r_eff, :].to(dtype=torch.float64)
+    sqrt_s = torch.sqrt(torch.clamp(s_r, min=0.0)) * math.sqrt(scale)
+    b_f64 = u_r * sqrt_s.unsqueeze(0)
+    a_f64 = sqrt_s.unsqueeze(1) * vh_r
+
+    b_out = b_f64.to(dtype=target_dtype).contiguous()
+    a_out = a_f64.to(dtype=target_dtype).contiguous()
+
+    recon_scaled_f64 = (b_out.to(dtype=torch.float64) @ a_out.to(dtype=torch.float64)) / scale
+    fro_err_scaled = float(torch.linalg.norm(x_scaled_f64 - recon_scaled_f64, ord="fro").item())
+    fro_err = fro_err_scaled * scale
+    rel_err = fro_err_scaled / fro_norm_scaled if fro_norm_scaled > 0.0 else 0.0
+    kept_e_scaled = float((s_r * s_r).sum().item())
+    energy_cap = kept_e_scaled / total_energy_scaled if total_energy_scaled > 0.0 else 1.0
+
+    stats: dict[str, Any] = {
+        "rank": int(r_eff),
+        "energy_captured": energy_cap,
+        "fro_norm": fro_norm,
+        "fro_error": fro_err,
+        "rel_fro_error": rel_err,
+    }
+    return a_out, b_out, stats

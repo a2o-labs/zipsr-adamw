@@ -18,7 +18,7 @@ from __future__ import annotations
 import contextlib
 import math
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 import torch
@@ -476,6 +476,21 @@ class ZipsrEmb32StepController:
         for h in self._hook_handles:
             h.remove()
         self._hook_handles.clear()
+
+    def register_params(self, params: Iterable[nn.Parameter]) -> list[nn.Parameter]:
+        """Track newly unfrozen parameters and attach backward hooks if already active."""
+        existing = {id(p) for p in self._params}
+        added: list[nn.Parameter] = []
+        for p in params:
+            if id(p) in existing or not p.requires_grad:
+                continue
+            existing.add(id(p))
+            self._params.append(p)
+            self._params_by_id[id(p)] = p
+            added.append(p)
+        if added and self._hook_handles:
+            self.install_backward_hooks()
+        return added
 
     @contextlib.contextmanager
     def microstep_context(self, microstep_idx: int) -> Iterator[None]:

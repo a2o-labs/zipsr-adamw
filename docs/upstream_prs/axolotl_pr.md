@@ -1,8 +1,8 @@
 # PR Draft: Add Optional `ZipSRAxolotlPlugin` & `zipsr_adamw_4bit` Enum Wiring for Axolotl
 
-- **Status**: Draft PR package (for human review BEFORE opening on `axolotl-ai-cloud/axolotl`; mirrors merged `axolotl #4370`, `2026-12-17`)
-- **Upstream Target**: `axolotl-ai-cloud/axolotl` (`src/axolotl/utils/schemas/enums.py`, `src/axolotl/integrations/zipsr_adamw/`, `docs/optimizers.qmd`, `tests/e2e/test_zipsr_plugin.py`)
-- **Reference Package**: `a2o-labs/zipsr-adamw` (Apache-2.0, `zipsr-adamw==0.2.0`, built on `v0.1.3` GA)
+- **Status**: Draft PR package (for human review BEFORE opening on `axolotl-ai-cloud/axolotl`; audited ref `223ddf4e5d86bb68`, `Apache-2.0`; mirrors merged `axolotl #4370`, `2026-12-17`)
+- **Upstream Target**: `axolotl-ai-cloud/axolotl` (`src/axolotl/utils/schemas/enums.py:129-151` `CustomSupportedOptimizers`, `src/axolotl/core/builders/base.py:471-545` right next to `ao_adamw_4bit` at `L471`, `src/axolotl/integrations/zipsr_adamw/`, `docs/optimizers.qmd`, `tests/e2e/test_zipsr_plugin.py`)
+- **Reference Package**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.5`)
 
 ## Human-Review Gate (`.github/PULL_REQUEST_TEMPLATE.md`)
 

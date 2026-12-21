@@ -21,13 +21,14 @@ weight reads and zero cumulative FP8 drift.
 
 from __future__ import annotations
 
+import math
 import warnings
 from typing import Any
 
 import torch
 
 from ..core.step_cpu import step_quant_cpu_or_eager
-from ..quant import ADAMW4BIT_BLOCK_SIZE
+from ..quant import ADAMW4BIT_BLOCK_SIZE, FP32_MAX
 from ..seed import to_signed_i64
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,
@@ -297,6 +298,12 @@ def step_fp8_epilogue_cpu_ref(
 ) -> None:
     """Reference CPU/eager ZipSR step + post-SR FP8/MXFP8 epilogue buffer update."""
     validate_fp8_epilogue_shape(mode, tuple(int(d) for d in p_local.shape))
+    prev_step_raw = st.get("step", 0)
+    prev_step_val = (
+        float(prev_step_raw.item())
+        if isinstance(prev_step_raw, torch.Tensor)
+        else float(prev_step_raw)
+    )
     step_quant_cpu_or_eager(
         p_local,
         g_local,
@@ -318,6 +325,14 @@ def step_fp8_epilogue_cpu_ref(
         eco_ef_cap=float(eco_ef_cap),
         lr_scale=lr_scale,
     )
+    new_step_raw = st.get("step", 0)
+    new_step_val = (
+        float(new_step_raw.item())
+        if isinstance(new_step_raw, torch.Tensor)
+        else float(new_step_raw)
+    )
+    if new_step_val == prev_step_val:
+        return
     _emit_fp8_epilogue_from_bf16(
         p_local,
         mode=mode,
@@ -405,10 +420,15 @@ def zipsr_adamw_4bit_fp8_epilogue_v3_kernel(
         lr_sc_f = tl.load(lr_scale_ptr).to(tl.float32)
     else:
         lr_sc_f = tl.full((), 1.0, dtype=tl.float32)
-    lr_f = lr.to(tl.float32) * lr_sc_f
+    lr_base_f = lr.to(tl.float32)
+    lr_f = lr_base_f * lr_sc_f
     if not (
         (lr_sc_f == lr_sc_f)
         & (lr_sc_f > 0.0)
+        & (lr_sc_f < flt_max_f)
+        & (lr_base_f == lr_base_f)
+        & (lr_base_f >= 0.0)
+        & (tl.abs(lr_base_f) < flt_max_f)
         & (lr_f == lr_f)
         & (tl.abs(lr_f) < flt_max_f)
         & (lr_f >= 0.0)
@@ -541,17 +561,22 @@ def zipsr_adamw_4bit_fp8_epilogue_v3_kernel(
                 m_store = m_new
             elif WEIGHT_MODE == 2:
                 k_blk = kahan_ptr + elem_base
-                k_prev = tl.load(k_blk + offs_128).to(tl.float32)
+                k_prev_i8 = tl.load(k_blk + offs_128)
+                k_prev = k_prev_i8.to(tl.float32)
                 w_eff = w + (k_prev * 0.007874015718698502) * _bf16_half_ulp_f32(w)
                 w_dec = w_eff * decay_f
                 w_ideal = tl.where(nonzero_lr, w_dec - lr_f * upd, w_dec)
                 w_new = w_ideal.to(tl.bfloat16)
-                w_post_f32 = w_new.to(tl.float32)
+                w_new_f32 = w_new.to(tl.float32)
                 k_new = _pack_kahan_i8_rtn_triton(
-                    w_ideal - w_post_f32, _bf16_half_ulp_f32(w_post_f32)
+                    w_ideal - w_new_f32, _bf16_half_ulp_f32(w_new_f32)
                 )
-                tl.store(p_blk + offs_128, w_new.to(p_ptr.dtype.element_ty))
-                tl.store(k_blk + offs_128, k_new)
+                skip_kahan = (lr_f == 0.0) & (decay_f == 1.0)
+                w_store = tl.where(skip_kahan, w.to(tl.bfloat16), w_new)
+                k_store = tl.where(skip_kahan, k_prev_i8, k_new)
+                w_post_f32 = w_store.to(tl.float32)
+                tl.store(p_blk + offs_128, w_store.to(p_ptr.dtype.element_ty))
+                tl.store(k_blk + offs_128, k_store)
                 m_store = m_new
             else:
                 w_dec = w * decay_f
@@ -708,10 +733,15 @@ def zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel(
         lr_sc_f = tl.load(lr_scale_ptr).to(tl.float32)
     else:
         lr_sc_f = tl.full((), 1.0, dtype=tl.float32)
-    lr_f = lr.to(tl.float32) * lr_sc_f
+    lr_base_f = lr.to(tl.float32)
+    lr_f = lr_base_f * lr_sc_f
     if not (
         (lr_sc_f == lr_sc_f)
         & (lr_sc_f > 0.0)
+        & (lr_sc_f < flt_max_f)
+        & (lr_base_f == lr_base_f)
+        & (lr_base_f >= 0.0)
+        & (tl.abs(lr_base_f) < flt_max_f)
         & (lr_f == lr_f)
         & (tl.abs(lr_f) < flt_max_f)
         & (lr_f >= 0.0)
@@ -836,15 +866,20 @@ def zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel(
             m_store = m_new
         elif WEIGHT_MODE == 2:
             k_blk = kahan_ptr + elem_base
-            k_prev = tl.load(k_blk + offs_128).to(tl.float32)
+            k_prev_i8 = tl.load(k_blk + offs_128)
+            k_prev = k_prev_i8.to(tl.float32)
             w_eff = w + (k_prev * 0.007874015718698502) * _bf16_half_ulp_f32(w)
             w_dec = w_eff * decay_f
             w_ideal = tl.where(nonzero_lr, w_dec - lr_f * upd, w_dec)
             w_new = w_ideal.to(tl.bfloat16)
-            w_post_f32 = w_new.to(tl.float32)
-            k_new = _pack_kahan_i8_rtn_triton(w_ideal - w_post_f32, _bf16_half_ulp_f32(w_post_f32))
-            tl.store(p_blk + offs_128, w_new.to(p_ptr.dtype.element_ty))
-            tl.store(k_blk + offs_128, k_new)
+            w_new_f32 = w_new.to(tl.float32)
+            k_new = _pack_kahan_i8_rtn_triton(w_ideal - w_new_f32, _bf16_half_ulp_f32(w_new_f32))
+            skip_kahan = (lr_f == 0.0) & (decay_f == 1.0)
+            w_store = tl.where(skip_kahan, w.to(tl.bfloat16), w_new)
+            k_store = tl.where(skip_kahan, k_prev_i8, k_new)
+            w_post_f32 = w_store.to(tl.float32)
+            tl.store(p_blk + offs_128, w_store.to(p_ptr.dtype.element_ty))
+            tl.store(k_blk + offs_128, k_store)
             m_store = m_new
         else:
             w_dec = w * decay_f
@@ -1075,6 +1110,10 @@ def launch_zipsr_fp8_epilogue_step(
     kahan_ptr = unwrap_local(kahan_raw) if kahan_raw is not None else p_local
 
     has_lr_scale = lr_scale is not None
+    lr_val_f = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
+    if not (math.isfinite(lr_val_f) and 0.0 <= lr_val_f < FP32_MAX):
+        return "skipped_invalid_lr"
+    valid_step_dev: torch.Tensor | None = None
     if has_lr_scale:
         assert lr_scale is not None
         prev_raw = st["step"]
@@ -1084,8 +1123,16 @@ def launch_zipsr_fp8_epilogue_step(
             step_t = torch.tensor(float(prev_raw), dtype=torch.float32, device=dev)
         st["step"] = step_t
         ls_f = lr_scale.to(device=dev, dtype=torch.float32).reshape(())
-        step_inc = (torch.isfinite(ls_f) & (ls_f > 0.0)).to(dtype=torch.float32)
-        step_t.add_(step_inc)
+        lr_prod = ls_f * lr_val_f
+        valid_step_dev = (
+            torch.isfinite(ls_f)
+            & (ls_f > 0.0)
+            & (ls_f < FP32_MAX)
+            & torch.isfinite(lr_prod)
+            & (lr_prod >= 0.0)
+            & (lr_prod.abs() < FP32_MAX)
+        )
+        step_t.add_(valid_step_dev.to(dtype=torch.float32))
         step_next = 1
         inv_bc1 = 1.0
         bc1 = 1.0
@@ -1139,7 +1186,7 @@ def launch_zipsr_fp8_epilogue_step(
             tbl_u64,
             n_rows,
             n_cols,
-            float(lr),
+            lr_val_f,
             step_next,
             float(beta1),
             float(beta2),
@@ -1167,13 +1214,16 @@ def launch_zipsr_fp8_epilogue_step(
         return "triton_fp8_epilogue"
 
     has_amax = amax_buf is not None and mode in ("fp8_rowwise", "fp8_tensorwise")
-    amax_i32_view = (
-        amax_buf.view(torch.int32)
-        if (amax_buf is not None and mode in ("fp8_rowwise", "fp8_tensorwise"))
-        else p_local
-    )
+    tmp_amax: torch.Tensor | None = None
     if amax_buf is not None and has_amax:
-        amax_buf.zero_()
+        if valid_step_dev is not None:
+            tmp_amax = torch.zeros_like(amax_buf)
+            amax_i32_view = tmp_amax.view(torch.int32)
+        else:
+            amax_buf.zero_()
+            amax_i32_view = amax_buf.view(torch.int32)
+    else:
+        amax_i32_view = p_local
 
     n_blk = p_local.numel() // 128
     grid_1d = (triton.cdiv(n_blk, bpp),)
@@ -1198,7 +1248,7 @@ def launch_zipsr_fp8_epilogue_step(
         tbl_u64,
         p_local.numel(),
         n_cols,
-        float(lr),
+        lr_val_f,
         step_next,
         float(beta1),
         float(beta2),
@@ -1227,6 +1277,8 @@ def launch_zipsr_fp8_epilogue_step(
         CAPTURED_STEP=captured_step,
         **lk,
     )
+    if tmp_amax is not None and amax_buf is not None and valid_step_dev is not None:
+        amax_buf.copy_(torch.where(valid_step_dev, tmp_amax, amax_buf))
     return "triton_fp8_epilogue"
 
 

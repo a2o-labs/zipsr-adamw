@@ -22,7 +22,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.2.2"
+__version__ = "0.2.5"
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "ADAMW4BIT_BLOCK_SIZE": (".quant", "ADAMW4BIT_BLOCK_SIZE"),
@@ -46,14 +46,19 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         ".distributed.fsdp2_controller",
         "FSDP2StepInBackwardController",
     ),
+    "FastFullFTBundle": (".fast_full_ft", "FastFullFTBundle"),
     "FlattenedTensorMetadata": (".integrations.tensor_bucket", "FlattenedTensorMetadata"),
     "GUARDED_ABSMAX_EPS": (".quant", "GUARDED_ABSMAX_EPS"),
     "HSDPReplicaHashPatrol": (".distributed.replica_patrol", "HSDPReplicaHashPatrol"),
+    "HostAnchorW0": (".anchor", "HostAnchorW0"),
+    "HostEDM2MultiEMA": (".ema", "HostEDM2MultiEMA"),
     "HostPolyakEMA": (".ema", "HostPolyakEMA"),
     "LayerPagedZipSR": (".distributed.layer_pager", "LayerPagedZipSR"),
     "MONITOR_METRIC_KEYS": (".monitor", "MONITOR_METRIC_KEYS"),
     "MuonWithZipSRAux": (".integrations.muon", "MuonWithZipSRAux"),
     "NF4_LEVELS_TUPLE": (".quant", "NF4_LEVELS_TUPLE"),
+    "PRESET_CONFIGS": (".presets", "PRESET_CONFIGS"),
+    "ParamOverrideRule": (".grouping", "ParamOverrideRule"),
     "PrometheusOTelSink": (".monitor", "PrometheusOTelSink"),
     "SUPPORTED_FP8_EPILOGUE_MODES": (
         ".kernels.triton_fp8_epilogue",
@@ -61,6 +66,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "SUPPORTED_MODES": (".core.schema", "SUPPORTED_MODES"),
     "TRITON_ZIPSR_AVAILABLE": (".kernels.backend", "TRITON_ZIPSR_AVAILABLE"),
+    "TargetEMAEpilogueHandle": (".integrations.target_ema", "TargetEMAEpilogueHandle"),
     "WandBSink": (".monitor", "WandBSink"),
     "ZIPSRSynthAdamW": (".optim", "ZIPSRSynthAdamW"),
     "ZIPSR_STATE_SCHEMA_VERSION": (".core.schema", "ZIPSR_STATE_SCHEMA_VERSION"),
@@ -74,12 +80,18 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ZipSRState4Bit": (".distributed.state_subclass", "ZipSRState4Bit"),
     "ZipSRWeightSync": (".integrations.rlvr_sync", "ZipSRWeightSync"),
     "ZipsrEmb32StepController": (".controller", "ZipsrEmb32StepController"),
+    "activation_offload_context": (".fast_full_ft", "activation_offload_context"),
     "attach_dual_paged_moe_hooks": (".distributed.moe_weight_hooks", "attach_dual_paged_moe_hooks"),
+    "attach_target_encoder_ema_epilogue": (
+        ".integrations.target_ema",
+        "attach_target_encoder_ema_epilogue",
+    ),
     "attach_te_fp8_epilogue": (".integrations.fp8_cache", "attach_te_fp8_epilogue"),
     "attach_torchao_fp8_epilogue": (".integrations.fp8_cache", "attach_torchao_fp8_epilogue"),
     "attach_zipsr_to_megatrain": (".integrations.megatrain", "attach_zipsr_to_megatrain"),
     "build_zipsr_adamw": (".core.builder", "build_zipsr_adamw"),
     "build_zipsr_mp_policy_kwargs": (".distributed.mesh4d", "build_zipsr_mp_policy_kwargs"),
+    "build_zipsr_preset": (".presets", "build_zipsr_preset"),
     "build_zipsr_v3_l1_tables": (".kernels.backend", "build_zipsr_v3_l1_tables"),
     "chunked_linear_cross_entropy": (".losses", "chunked_linear_cross_entropy"),
     "chunked_lm_head_cross_entropy": (".losses", "chunked_lm_head_cross_entropy"),
@@ -96,6 +108,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "dyn4_sr_prob_and_quant_l1_nodiv_cpu": (".quant", "dyn4_sr_prob_and_quant_l1_nodiv_cpu"),
     "dyn4_sr_prob_and_quant_lut_ref": (".quant", "dyn4_sr_prob_and_quant_lut_ref"),
     "dyn4_sr_prob_and_quant_nodiv": (".quant", "dyn4_sr_prob_and_quant_nodiv"),
+    "edm2_exp_to_std": (".ema", "edm2_exp_to_std"),
+    "edm2_std_to_exp": (".ema", "edm2_std_to_exp"),
+    "enable_fast_full_ft": (".fast_full_ft", "enable_fast_full_ft"),
     "estimate_checkpoint_compression_vs_fp32": (
         ".distributed.async_dcp",
         "estimate_checkpoint_compression_vs_fp32",
@@ -108,6 +123,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "extract_dtensor_shard_coord": (".seed", "extract_dtensor_shard_coord"),
     "fold_seed_to_i32": (".seed", "fold_seed_to_i32"),
     "is_1d_norm_module": (".grouping", "is_1d_norm_module"),
+    "is_adaln_module": (".grouping", "is_adaln_module"),
     "is_embedding_module": (".grouping", "is_embedding_module"),
     "is_moe_grouped_tensor": (".grouping", "is_moe_grouped_tensor"),
     "launch_zipsr_moe3d_step": (".kernels.triton_moe3d", "launch_zipsr_moe3d_step"),
@@ -133,13 +149,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "split_zipsr_param_groups": (".grouping", "split_zipsr_param_groups"),
     "sr_cast_fp32_to_bf16": (".integrations.rlvr_sync", "sr_cast_fp32_to_bf16"),
     "step_moe3d_cpu_ref": (".kernels.triton_moe3d", "step_moe3d_cpu_ref"),
+    "tag_zipsr_param_groups": (".grouping", "tag_zipsr_param_groups"),
     "to_signed_i64": (".seed", "to_signed_i64"),
     "triton_launch_kwargs": (".kernels.backend", "triton_launch_kwargs"),
+    "unfreeze_module_for_zipsr": (".core.builder", "unfreeze_module_for_zipsr"),
     "validate_or_rescale_ema_norm_for_world_size": (
         ".distributed.fsdp2_controller",
         "validate_or_rescale_ema_norm_for_world_size",
     ),
     "validate_triton_kernel_dtypes": (".kernels.backend", "validate_triton_kernel_dtypes"),
+    "wise_ft_blend": (".anchor", "wise_ft_blend"),
     "wrap_local_state_for_dtensor": (".distributed.state_subclass", "wrap_local_state_for_dtensor"),
 }
 

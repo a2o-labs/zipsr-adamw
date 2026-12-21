@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-ZIPSR_VERSION = "0.2.2"
+ZIPSR_VERSION = "0.2.5"
 FORMULA_OVERHEAD_FACTOR = 1.07
 FORMULA_CUDA_CTX_GIB = 0.85
 COLD_WEIGHT_DEFAULT = "bfloat16"
@@ -883,6 +883,90 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "BF16 cold-weight default ONLY (NO FP8 cold-weight default): weights_and_states requires 91.9 GB host RAM "
             "(57.98 GB BF16 cold weights + 32.44 GB 4-bit states + 1.5 GB staging -> fits 128G/256G RAM, exceeds 64G) "
             "and ~13.8-17.5 GiB VRAM (16G is tight*, requiring seq_len <= 512 and chunked_ce=True)."
+        ),
+    ),
+    ModelSpec(
+        model_id="qwen3.5-4b",
+        display_name="Qwen3.5-4B (3:1 GDN + 248K Vocab)",
+        aliases=("qwen35-4b", "4b-gdn"),
+        params_b=4.54,
+        active_params_b=4.54,
+        expert_params_b=0.0,
+        is_moe=False,
+        num_layers=32,
+        hidden_size=2560,
+        zipsr_bpp=3.06,
+        fp32_adamw_bpp=12.0,
+        bnb8_bpp=6.0,
+        provenance="measured",
+        source_receipt="SM120 Qwen3.5-4B 5-Arm Kill-LoRA Benchmark (cuda_sm120_qwen35_4b_h2h.json)",
+        hardware_tag="NVIDIA RTX PRO 6000 Blackwell (SM120)",
+        anchor_bs=2,
+        anchor_seq_len=256,
+        anchor_grad_ckpt=True,
+        anchor_alloc_gib=34.678,
+        anchor_reserved_gib=39.031,
+        anchor_sib_alloc_gib=None,
+        anchor_sib_reserved_gib=None,
+        anchor_offload_alloc_gib=None,
+        anchor_offload_reserved_gib=None,
+        states_only_host_gb=0.0,
+        weights_states_host_gb=None,
+        weights_states_gpu_alloc_gib=None,
+        weights_states_gpu_reserved_gib=None,
+        act_base_ckpt_gib=1.9,
+        act_per_bs_ckpt_gib=0.58,
+        act_per_bs_nockpt_gib=4.8,
+        notes=(
+            "Measured on SM120 (bs=2 micro-batch, ga=2, seq_len=256, unchunked FP32 CE, 4.21B trainable / "
+            "297 visual tensors frozen): zipsr_full 34.678 GiB alloc / 39.031 GiB resv "
+            "(opt 4.150 GiB = 1.06 B/p -> 3.06 B/p, 497.25 ms, fastest of 5 arms) vs FP32 AdamW "
+            "73.474 GiB alloc / 76.264 GiB resv (opt 31.335 GiB, 581.09 ms). "
+            "In that v0.2.4 receipt embed_tokens landed in the fp32 bucket (is_embedding=false, "
+            "emb_state_mode=null, fp32_state=false); use chunked_ce=True when extrapolating 248K vocab to longer seq_len."
+        ),
+    ),
+    ModelSpec(
+        model_id="qwen3.6-35b-a3b",
+        display_name="Qwen3.6-35B-A3B (MoE, Vals RSI Task 04)",
+        aliases=("qwen36-35b-a3b", "35b-a3b", "qwen3.5-35b-a3b"),
+        params_b=35.95,
+        active_params_b=3.00,
+        expert_params_b=32.21,
+        is_moe=True,
+        num_layers=40,
+        hidden_size=2048,
+        zipsr_bpp=3.09,
+        fp32_adamw_bpp=12.0,
+        bnb8_bpp=6.0,
+        provenance="analytical",
+        source_receipt=(
+            "Analytical from saved Qwen/Qwen3.6-35B-A3B HF config "
+            "(qwen36_35b_a3b_hf_config_receipt.json; 35.95B total, 32.21B 256-expert routed = 89.6%, 248K untied vocab)"
+        ),
+        hardware_tag="Analytical (Vals RSI Index Task 04 target: RTX PRO 6000 96GB)",
+        anchor_bs=1,
+        anchor_seq_len=1024,
+        anchor_grad_ckpt=True,
+        anchor_alloc_gib=96.5,
+        anchor_reserved_gib=101.0,
+        anchor_sib_alloc_gib=81.0,
+        anchor_sib_reserved_gib=85.0,
+        anchor_offload_alloc_gib=None,
+        anchor_offload_reserved_gib=None,
+        states_only_host_gb=38.2,
+        weights_states_host_gb=105.6,
+        weights_states_gpu_alloc_gib=15.5,
+        weights_states_gpu_reserved_gib=19.2,
+        act_base_ckpt_gib=1.9,
+        act_per_bs_ckpt_gib=0.70,
+        act_per_bs_nockpt_gib=5.4,
+        notes=(
+            "40 hybrid 3:1 GDN+Attention layers + 1 MTP layer, 256 experts (top-8), 248,320 untied vocab. "
+            "FP32 AdamW static=431.4 GB; ZipSR static=111.1 GB (2x RTX PRO 6000 96GB GPU-resident, "
+            "1x 96GB via ExpertPaged states_only+SIB ~81.0 GiB alloc / 85.0 GiB resv VRAM + 38.2 GB RAM, "
+            "or 1x 24G/32G via weights_and_states ~15.5-19.2 GiB VRAM + 105.6 GB host RAM: "
+            "64.42 GB BF16 cold weights + 38.20 GB 4-bit states + 3.0 GB staging buffer)."
         ),
     ),
 )

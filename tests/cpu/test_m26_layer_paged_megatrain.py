@@ -105,8 +105,8 @@ class _MockCPUMasterModel:
 
 
 def test_top_level_lazy_exports_and_version() -> None:
-    assert zipsr_adamw.__version__ == "0.2.2"
-    assert len(zipsr_adamw.__all__) == 87
+    assert zipsr_adamw.__version__ == "0.2.5"
+    assert len(zipsr_adamw.__all__) == 103
     for name in (
         "LayerPagedZipSR",
         "estimate_megatrain_vs_zipsr_host_ram",

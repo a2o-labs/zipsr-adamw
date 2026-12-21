@@ -81,6 +81,7 @@ jobs:
               "${VENV}/bin/python" -I -B -c 'import zipsr_adamw; assert len(zipsr_adamw.__all__) == len(zipsr_adamw._EXPORTS) + 1 and len(zipsr_adamw.__all__) >= 87; print("OK", zipsr_adamw.__version__)'
               "${VENV}/bin/zipsr-calc" --model modernllama-3.48b --gpu 24g --format json >/dev/null
               "${VENV}/bin/zipsr-convert" --help >/dev/null
+              "${VENV}/bin/zipsr-export-delta" --help >/dev/null
             )
           done
 

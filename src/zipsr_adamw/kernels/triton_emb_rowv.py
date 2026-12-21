@@ -33,6 +33,7 @@ EMB_ROWV_BLOCK_C: int = 128
 SUPPORTED_EMB_STATE_MODES: tuple[str, ...] = ("4bit", "fp32", "row_v_int8_m")
 EMB_STATE_MODE_ALIASES: dict[str, str] = {
     "row_v_fp32_m_int8": "row_v_int8_m",
+    "row_fp32_v_int8_m": "row_v_int8_m",
 }
 SUPPORTED_PRESETS: tuple[str, ...] = ("rlvr",)
 RLVR_PRESET_DEFAULTS: dict[str, Any] = {

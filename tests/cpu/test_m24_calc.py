@@ -74,7 +74,7 @@ def test_measured_crossover_json_parity() -> None:
 
 
 def test_full_grid_and_config_contracts() -> None:
-    assert len(calc.MODEL_SPECS) == 8
+    assert len(calc.MODEL_SPECS) == 10
     assert len(calc.GPU_TIERS_GIB) == 6
     assert len(calc.RAM_TIERS_GB) == 3
 
@@ -169,8 +169,8 @@ def test_cli_smoke_commands_and_export_table() -> None:
     exported = json.loads(proc_export.stdout)
     assert exported["schema_version"] == "zipsr_calc.table.v1"
     assert exported["formula"]["cold_weight_default"] == "bfloat16"
-    assert len(exported["models"]) == 8
-    assert len(exported["matrix_128g_bs1_seq1024_ckpt"]) == 8
+    assert len(exported["models"]) == 10
+    assert len(exported["matrix_128g_bs1_seq1024_ckpt"]) == 10
 
 
 def test_static_html_zero_cdn_and_embedded_json_parity() -> None:

@@ -40,6 +40,9 @@ from zipsr_adamw.kernels.triton_muon_int8 import (
     _muon_bf16_sr_writeback_kernel,
     _muon_int8_momentum_prepare_kernel,
 )
+from zipsr_adamw.kernels.triton_target_ema_epilogue import (
+    zipsr_adamw_4bit_target_ema_v3_kernel,
+)
 from zipsr_adamw.kernels.triton_v3 import (
     TRITON_ZIPSR_AVAILABLE,
     zipsr_adamw_4bit_multitensor_v3_kernel,
@@ -476,3 +479,71 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
         )
         assert comp_dual is not None
         _assert_zero_spills(comp_dual, f"mxfp8_dual_epilogue@{target}")
+
+
+@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
+@pytest.mark.parametrize("m_stochastic", [False, True])
+@pytest.mark.parametrize("target_mode", [0, 1])
+def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_mode: int) -> None:
+    import triton
+    from triton.compiler import ASTSource
+
+    targets = _available_offline_targets()
+    if not targets:
+        pytest.skip("No offline Triton GPU compiler backend available in this environment.")
+
+    for target in targets:
+        cache_mod = "" if getattr(target, "backend", "") == "hip" else ".ca"
+        src_tgt = ASTSource(
+            fn=zipsr_adamw_4bit_target_ema_v3_kernel,
+            signature={
+                "p_ptr": "*bf16",
+                "g_ptr": "*bf16",
+                "tgt_ptr": "*bf16",
+                "tgt_kahan_ptr": "*i8",
+                "m_q_ptr": "*u8",
+                "m_scale_ptr": "*fp32",
+                "v_q_ptr": "*u8",
+                "v_scale_ptr": "*fp32",
+                "kahan_ptr": "*i8",
+                "packed_tbl_ptr": "*u32",
+                "sqrt_pair_u64_ptr": "*u64",
+                "n_elements": "i64",
+                "lr": "fp32",
+                "tau": "fp32",
+                "step_counter": "i64",
+                "beta1": "fp32",
+                "beta2": "fp32",
+                "inv_bc1": "fp32",
+                "bc1": "fp32",
+                "inv_sqrt_bc2": "fp32",
+                "eps": "fp32",
+                "weight_decay": "fp32",
+                "eco_ef_gain": "fp32",
+                "eco_ef_cap": "fp32",
+                "base_seed": "i64",
+                "lr_ptr": "*fp32",
+                "lr_scale_ptr": "*fp32",
+                "step_ptr": "*fp32",
+                "tau_ptr": "*fp32",
+            },
+            constexprs={
+                "BLOCKS_PER_PROGRAM": 1,
+                "IS_FIRST_STEP": False,
+                "WEIGHT_MODE": 2,
+                "TARGET_MODE": target_mode,
+                "USE_CAUTIOUS": True,
+                "M_STOCHASTIC": m_stochastic,
+                "USE_L1_LUT": True,
+                "PHILOX_ROUNDS": 7,
+                "LUT_CACHE_MOD": cache_mod,
+                "HAS_LR_PTR": True,
+                "HAS_LR_SCALE": True,
+                "CAPTURED_TENSORS": True,
+            },
+        )
+        comp = triton.compile(src_tgt, target=target, options={"num_warps": 2, "num_stages": 1})
+        assert comp is not None
+        _assert_zero_spills(
+            comp, f"target_ema_v3(m_sr={m_stochastic},t_mode={target_mode})@{target}"
+        )

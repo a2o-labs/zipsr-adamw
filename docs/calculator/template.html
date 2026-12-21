@@ -6,34 +6,34 @@
   <title>ZipSR-Calc — Masterless 4-Bit Training VRAM &amp; Configurator</title>
   <style>
     :root {
-      --bg: #0b0d10;
-      --surface: #12161c;
-      --surface-2: #181d25;
-      --border: #252c38;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --accent: #3fb950;
-      --accent-soft: rgba(63, 185, 80, 0.14);
-      --blue: #58a6ff;
-      --blue-soft: rgba(88, 166, 255, 0.14);
-      --amber: #d29922;
-      --amber-soft: rgba(210, 153, 34, 0.16);
-      --red: #f85149;
-      --red-soft: rgba(248, 81, 73, 0.16);
+      --bg: #14161E;
+      --surface: #1B1F2C;
+      --surface-2: #202432;
+      --border: #2C3246;
+      --text: #ECEEF4;
+      --muted: #848CA0;
+      --accent: #5B75FF;
+      --accent-soft: rgba(91, 117, 255, 0.16);
+      --blue: #6882FF;
+      --blue-soft: rgba(104, 130, 255, 0.14);
+      --amber: #E5B54D;
+      --amber-soft: rgba(229, 181, 77, 0.16);
+      --red: #F87171;
+      --red-soft: rgba(248, 113, 113, 0.16);
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
       --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     html[data-theme="light"] {
-      --bg: #f6f7f9;
-      --surface: #ffffff;
-      --surface-2: #f0f2f5;
-      --border: #d8dee6;
-      --text: #1b2129;
-      --muted: #59636e;
-      --accent: #1a7f37;
-      --accent-soft: rgba(26, 127, 55, 0.12);
-      --blue: #0969da;
-      --blue-soft: rgba(9, 105, 218, 0.10);
+      --bg: #F6F7F9;
+      --surface: #FFFFFF;
+      --surface-2: #F0F2F5;
+      --border: #D8DEE6;
+      --text: #14161E;
+      --muted: #6E7585;
+      --accent: #3B55E6;
+      --accent-soft: #EEF1FF;
+      --blue: #5B75FF;
+      --blue-soft: rgba(91, 117, 255, 0.10);
       --amber: #9a6700;
       --amber-soft: rgba(154, 103, 0, 0.12);
       --red: #cf222e;
@@ -687,7 +687,7 @@
             "",
             "opt = CPUOffloadZipSR(",
             "    model, lr=1e-4, use_cautious=True,",
-            ")  # ~7.5 GB host RAM paged state, seq_len=" + seqLen + ", bs=" + bs,
+            ")  # ~" + Math.max(spec.states_only_host_gb, Math.round((spec.params_b * 1.1 + 0.5) * 10) / 10).toFixed(1) + " GB host RAM paged state, seq_len=" + seqLen + ", bs=" + bs,
             "ctl = ZipsrEmb32StepController(model, opt, step_in_backward=True)"
           ].join("\n");
         } else if (mode === "Step-in-Backward") {
@@ -797,19 +797,31 @@
         var chosen = null;
         var fallback = null;
 
-        for (var ci = 0; ci < ckpts.length; ci++) {
-          for (var mi = 0; mi < modes.length; mi++) {
-            var ckpt = ckpts[ci];
-            var mode = modes[mi];
-            var est = estimateZipSRMode(spec, mode, state.bs, state.seqLen, ckpt);
-            var lim = state.gpu * (state.ckpt === "auto" && !ckpt ? 0.90 : 1.0);
-            var vramFits = est.res <= lim && est.prov !== "measured_oom";
-            var ramFits = est.host <= state.ram;
-            var cand = { mode: mode, ckpt: ckpt, alloc: est.alloc, res: est.res, host: est.host, vramFits: vramFits, ramFits: ramFits, fits: vramFits && ramFits, prov: est.prov, note: est.note };
-            if (!fallback || cand.res < fallback.res) fallback = cand;
-            if (cand.fits) { chosen = cand; break; }
+        var searchOrder = [];
+        if (spec.is_moe) {
+          for (var mi0 = 0; mi0 < modes.length; mi0++) {
+            for (var ci0 = 0; ci0 < ckpts.length; ci0++) {
+              searchOrder.push([ckpts[ci0], modes[mi0]]);
+            }
           }
-          if (chosen) break;
+        } else {
+          for (var ci1 = 0; ci1 < ckpts.length; ci1++) {
+            for (var mi1 = 0; mi1 < modes.length; mi1++) {
+              searchOrder.push([ckpts[ci1], modes[mi1]]);
+            }
+          }
+        }
+
+        for (var si = 0; si < searchOrder.length; si++) {
+          var ckpt = searchOrder[si][0];
+          var mode = searchOrder[si][1];
+          var est = estimateZipSRMode(spec, mode, state.bs, state.seqLen, ckpt);
+          var lim = state.gpu * (state.ckpt === "auto" && !ckpt ? 0.90 : 1.0);
+          var vramFits = est.res <= lim && est.prov !== "measured_oom";
+          var ramFits = est.host <= state.ram;
+          var cand = { mode: mode, ckpt: ckpt, alloc: est.alloc, res: est.res, host: est.host, vramFits: vramFits, ramFits: ramFits, fits: vramFits && ramFits, prov: est.prov, note: est.note };
+          if (!fallback || cand.res < fallback.res) fallback = cand;
+          if (cand.fits) { chosen = cand; break; }
         }
         if (!chosen) chosen = fallback;
 
@@ -824,7 +836,10 @@
           warnings.push("Mode " + chosen.mode + " needs " + chosen.host.toFixed(1) + " GB host RAM (exceeds " + state.ram + " GB tier).");
         }
         if (spec.is_moe && chosen.mode === 'ExpertPaged("weights_and_states")' && state.gpu === 16 && !chosen.vramFits) {
-          warnings.push("16G headroom is tight* for 30B-A3B BF16 dual paging: lower seq_len to 512 and enable chunked_ce=True.");
+          warnings.push("16G headroom is tight* for " + spec.display_name + " BF16 dual paging: lower seq_len to 512 and enable chunked_ce=True.");
+        }
+        if (spec.model_id === "qwen3.5-4b" && chosen.prov === "analytical") {
+          warnings.push("Analytical extrapolation omits 248K-vocab unchunked CE logits spikes (measured bs=2, seq_len=256 anchor is 39.031 GiB reserved); enable chunked_ce=True for long sequences.");
         }
         if (spec.model_id === "modernllama-6.74b" && state.gpu === 16 && !chosen.vramFits) {
           warnings.push("16G headroom is tight* for 6.74B even with CPUOffload+SIB (17.79 GiB measured at seq_len=1024).");

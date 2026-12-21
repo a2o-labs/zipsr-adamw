@@ -184,12 +184,27 @@ def _zipsr_v3_tile_update(
     LUT_CACHE_MOD: tl.constexpr,
     HAS_MONITOR: tl.constexpr = False,
 ):
+    flt_max_f: tl.constexpr = 3.4028234663852886e38
     if HAS_LR_SCALE:
         ls_f = tl.load(lr_scale_ptr).to(tl.float32)
-        do_step = ls_f > 0.0
+        ls_ok = (ls_f == ls_f) & (ls_f > 0.0) & (ls_f < flt_max_f)
     else:
         ls_f = tl.full((), 1.0, dtype=tl.float32)
-        do_step = True
+        ls_ok = True
+    if CAPTURED_TENSORS:
+        lr_f = tl.load(lr_ptr).to(tl.float32)
+    else:
+        lr_f = lr.to(tl.float32)
+    eff_lr_f = lr_f * ls_f
+    do_step = (
+        ls_ok
+        & (lr_f == lr_f)
+        & (lr_f >= 0.0)
+        & (tl.abs(lr_f) < flt_max_f)
+        & (eff_lr_f == eff_lr_f)
+        & (eff_lr_f >= 0.0)
+        & (tl.abs(eff_lr_f) < flt_max_f)
+    )
 
     if do_step:
         b1_f = beta1.to(tl.float32)
@@ -197,7 +212,6 @@ def _zipsr_v3_tile_update(
         one_m_b1 = 1.0 - b1_f
         one_m_b2 = 1.0 - b2_f
         if CAPTURED_TENSORS:
-            lr_f = tl.load(lr_ptr).to(tl.float32)
             step_f = tl.load(step_ptr).to(tl.float32)
             b1_pow = tl.where(b1_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b1_f, 1e-30))), 0.0)
             b2_pow = tl.where(b2_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b2_f, 1e-30))), 0.0)
@@ -207,14 +221,12 @@ def _zipsr_v3_tile_update(
             is_first_rt = step_f <= 1.5
             step_u64 = step_f.to(tl.uint64)
         else:
-            lr_f = lr.to(tl.float32)
             inv_bc1_f = inv_bc1.to(tl.float32)
             bc1_f = bc1.to(tl.float32)
             inv_sbc2_f = inv_sqrt_bc2.to(tl.float32)
             is_first_rt = IS_FIRST_STEP
             step_u64 = tl.full((), step_counter, dtype=tl.int64).to(tl.uint64)
 
-        eff_lr_f = lr_f * ls_f
         nonzero_lr = eff_lr_f != 0.0
         eps_f = eps.to(tl.float32)
         decay_f = 1.0 - eff_lr_f * weight_decay.to(tl.float32)
@@ -229,7 +241,6 @@ def _zipsr_v3_tile_update(
         c2_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32)
         c3_scalar = ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
         seed_u64 = tl.full((), base_seed, dtype=tl.int64).to(tl.uint64)
-        flt_max_f: tl.constexpr = 3.4028234663852886e38
 
         for b_iter in range(BLOCKS_PER_PROGRAM):
             blk_id_64 = blk0_64 + b_iter
@@ -343,7 +354,8 @@ def _zipsr_v3_tile_update(
                     m_store = m_new
                 elif WEIGHT_MODE == 2:
                     k_blk = kahan_ptr + elem_base
-                    k_prev = tl.load(k_blk + offs_128).to(tl.float32)
+                    k_prev_i8 = tl.load(k_blk + offs_128)
+                    k_prev = k_prev_i8.to(tl.float32)
                     w_eff = w + (k_prev * 0.007874015718698502) * _bf16_half_ulp_f32(w)
                     w_dec = w_eff * decay_f
                     w_ideal = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
@@ -352,8 +364,11 @@ def _zipsr_v3_tile_update(
                     k_new = _pack_kahan_i8_rtn_triton(
                         w_ideal - w_new_f32, _bf16_half_ulp_f32(w_new_f32)
                     )
-                    tl.store(p_blk + offs_128, w_new.to(p_ptr.dtype.element_ty))
-                    tl.store(k_blk + offs_128, k_new)
+                    skip_kahan = (eff_lr_f == 0.0) & (decay_f == 1.0)
+                    w_store = tl.where(skip_kahan, w.to(tl.bfloat16), w_new)
+                    k_store = tl.where(skip_kahan, k_prev_i8, k_new)
+                    tl.store(p_blk + offs_128, w_store.to(p_ptr.dtype.element_ty))
+                    tl.store(k_blk + offs_128, k_store)
                     m_store = m_new
                 else:
                     w_dec = w * decay_f

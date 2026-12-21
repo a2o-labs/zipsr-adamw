@@ -66,16 +66,21 @@ from .core.step_cpu import (
     is_zero_lr as _is_zero_lr,
 )
 from .core.step_dispatch import (
+    apply_target_ema_fp32_param,
     build_or_get_mt_bucket,
     enqueue_mt_if_eligible,
+    flush_fp32_buckets,
     flush_mt_buckets,
+    flush_odd_dim_fp32_summary,
     init_param_state,
-    maybe_dispatch_fp8_epilogue,
+    maybe_dispatch_any_epilogue,
     maybe_step_emb_rowv,
+    record_odd_dim_fp32_fallback,
     resolve_init_param_groups,
     run_moe3d_step,
     should_use_emb_rowv,
     try_launch_triton_single,
+    validate_add_param_group_dtensor,
 )
 from .kernels.triton_emb_rowv import normalize_emb_state_mode, resolve_preset
 from .kernels.triton_v3 import (
@@ -181,9 +186,12 @@ class ZipSRAdamW(Optimizer):
         step_controller: ZipsrEmb32StepController | None = None,
         monitor: Any | None = None,
         warn_untagged_params: bool = True,
+        warn_non_multiple: str = "summary",
         expert_chunked_3d: bool = False,
         lazy_expert_step: bool = False,
     ) -> None:
+        if warn_non_multiple not in ("summary", "once", "per_param", "silent"):
+            raise ValueError(f"Invalid warn_non_multiple={warn_non_multiple!r}")
         mode, use_cautious, emb_raw = resolve_preset(
             preset, mode=mode, use_cautious=use_cautious, emb_state_mode=emb_state_mode
         )
@@ -255,10 +263,15 @@ class ZipSRAdamW(Optimizer):
         self._global_step: int = 0
         self._param_step_host: dict[int, int] = {}
         self._fp8_epilogue_targets: dict[int, Any] = {}
+        self._target_ema_targets: dict[int, Any] = {}
         self.expert_chunked_3d = bool(expert_chunked_3d)
         self.lazy_expert_step = bool(lazy_expert_step)
 
         self._warned_non_multiple_ids: set[int] = set()
+        self.warn_non_multiple = str(warn_non_multiple)
+        self._odd_dim_fp32_fallback_map: dict[int, tuple[str, int]] = {}
+        self._odd_dim_summary_emitted: bool = False
+        self._state_format_requested: str = state_format
         self._warned_dtype_fallback_ids: set[int] = set()
         self._warned_non_contig_ids: set[int] = set()
         self._warned_tp_moe3d_ids: set[int] = set()
@@ -320,6 +333,7 @@ class ZipSRAdamW(Optimizer):
             pg_in["params"] = ps_list
             pg_in["param_names"] = [str(getattr(p, "_zipsr_name", "")) for p in ps_list]
         _validate_group_hparams({**self.defaults, **pg_in})
+        validate_add_param_group_dtensor(self, pg_in)
         super().add_param_group(pg_in)
         if orig_names is not None:
             self.param_groups[-1]["param_names"] = list(orig_names)
@@ -379,10 +393,13 @@ class ZipSRAdamW(Optimizer):
         if self._step_controller is not None:
             self._step_controller.release_transient_grads(clear_native_grads=set_to_none)
 
-    def _effective_weight_mode(self, p_local: torch.Tensor) -> int:
+    def _effective_weight_mode(
+        self, p_local: torch.Tensor, group: dict[str, Any] | None = None
+    ) -> int:
         if p_local.dtype != torch.bfloat16:
             return WEIGHT_MODE_FP32_MASTER
-        return self.weight_mode
+        g_mode = group.get("mode") if group is not None else None
+        return _MODE_TO_INT[str(g_mode)] if g_mode is not None else self.weight_mode
 
     def _should_use_moe3d(self, p: torch.Tensor, group: dict[str, Any]) -> bool:
         if not self.expert_chunked_3d:
@@ -460,14 +477,7 @@ class ZipSRAdamW(Optimizer):
             else:
                 n_local = int(p_local.numel())
                 if (n_local % self.block_size) != 0:
-                    if pid not in self._warned_non_multiple_ids:
-                        self._warned_non_multiple_ids.add(pid)
-                        warnings.warn(
-                            f"Parameter with numel={n_local} (>= {self.min_numel}) is not divisible by "
-                            f"block_size={self.block_size}; falling back to FP32 optimizer state.",
-                            UserWarning,
-                            stacklevel=3,
-                        )
+                    record_odd_dim_fp32_fallback(self, p, n_local)
                     decision = True
         if is_registered:
             self._fp32_state_decision_cache[pid] = decision
@@ -500,7 +510,7 @@ class ZipSRAdamW(Optimizer):
             group,
             use_fp32_state=use_fp32_state,
             capturable=capturable,
-            eff_mode=self._effective_weight_mode(_unwrap_local(p)),
+            eff_mode=self._effective_weight_mode(_unwrap_local(p), group),
             block_size=self.block_size,
             state_format=self.state_format,
             use_moe3d=self._should_use_moe3d(p, group),
@@ -560,6 +570,7 @@ class ZipSRAdamW(Optimizer):
         use_cautious: bool,
         base_seed: int = 0,
         lr_scale: torch.Tensor | None = None,
+        group: dict[str, Any] | None = None,
     ) -> None:
         step_fp32_state_param(
             p_local,
@@ -572,7 +583,7 @@ class ZipSRAdamW(Optimizer):
             wd=wd,
             capturable=capturable,
             use_cautious=use_cautious,
-            eff_mode=self._effective_weight_mode(p_local),
+            eff_mode=self._effective_weight_mode(p_local, group),
             block_size=self.block_size,
             philox_rounds=self.philox_rounds,
             eco_ef_gain=self.eco_ef_gain,
@@ -596,6 +607,7 @@ class ZipSRAdamW(Optimizer):
         capturable: bool,
         use_cautious: bool,
         lr_scale: torch.Tensor | None = None,
+        group: dict[str, Any] | None = None,
     ) -> None:
         step_quant_cpu_or_eager(
             p_local,
@@ -609,7 +621,7 @@ class ZipSRAdamW(Optimizer):
             base_seed=base_seed,
             capturable=capturable,
             use_cautious=use_cautious,
-            eff_mode=self._effective_weight_mode(p_local),
+            eff_mode=self._effective_weight_mode(p_local, group),
             state_format=self.state_format,
             block_size=self.block_size,
             philox_rounds=self.philox_rounds,
@@ -708,7 +720,9 @@ class ZipSRAdamW(Optimizer):
                 use_cautious=self._should_apply_cautious(p, group),
                 base_seed=self._derive_seed(p, group, p_idx, global_p_idx, 0),
                 lr_scale=lr_scale,
+                group=group,
             )
+            apply_target_ema_fp32_param(self, p, p_local, lr_scale=lr_scale)
             return
 
         if self._should_use_moe3d(p, group):
@@ -739,9 +753,9 @@ class ZipSRAdamW(Optimizer):
             return
 
         base_seed = self._derive_seed(p, group, p_idx, global_p_idx, 0)
-        eff_mode = self._effective_weight_mode(p_local)
+        eff_mode = self._effective_weight_mode(p_local, group)
         use_cautious = self._should_apply_cautious(p, group)
-        if maybe_dispatch_fp8_epilogue(
+        if maybe_dispatch_any_epilogue(
             self,
             p,
             p_local,
@@ -808,6 +822,7 @@ class ZipSRAdamW(Optimizer):
             capturable=capturable,
             use_cautious=use_cautious,
             lr_scale=lr_scale,
+            group=group,
         )
         record_optimizer_step_stats(
             self.monitor, step=active_monitor_step(self), st=st, lr_scale=lr_scale
@@ -889,7 +904,7 @@ class ZipSRAdamW(Optimizer):
 
                     if use_fp32_state:
                         use_cautious = self._should_apply_cautious(p, group)
-                        eff_mode_fp32 = self._effective_weight_mode(p_local)
+                        eff_mode_fp32 = self._effective_weight_mode(p_local, group)
                         can_foreach_fp32 = (
                             (
                                 p_local.dtype is torch.float32
@@ -924,6 +939,7 @@ class ZipSRAdamW(Optimizer):
                             )
                             fp32_foreach_buckets.setdefault(fkey, []).append(
                                 {
+                                    "p": p,
                                     "p_local": p_local,
                                     "g_local": g_local,
                                     "st": st,
@@ -935,11 +951,13 @@ class ZipSRAdamW(Optimizer):
                                     "step_next": step_next,
                                     "eff_mode": eff_mode_fp32,
                                     "base_seed": base_seed_fp32,
+                                    "group": group,
                                 }
                             )
                         else:
                             fp32_fallback_items.append(
                                 {
+                                    "p": p,
                                     "p_local": p_local,
                                     "g_local": g_local,
                                     "st": st,
@@ -950,29 +968,34 @@ class ZipSRAdamW(Optimizer):
                                     "wd": wd,
                                     "use_cautious": use_cautious,
                                     "base_seed": base_seed_fp32,
+                                    "group": group,
                                 }
                             )
                         global_idx += 1
                         continue
 
-                    if id(p) not in self._fp8_epilogue_targets and enqueue_mt_if_eligible(
-                        self,
-                        mt_buckets,
-                        p,
-                        p_local,
-                        g_local,
-                        group,
-                        st,
-                        local_idx,
-                        global_idx,
-                        lr=lr,
-                        b1=float(b1),
-                        b2=float(b2),
-                        eps=eps,
-                        wd=wd,
-                        triton_available=TRITON_ZIPSR_AVAILABLE,
-                        is_triton_device_fn=is_triton_device,
-                        validate_dtypes_fn=validate_triton_kernel_dtypes,
+                    if (
+                        id(p) not in self._fp8_epilogue_targets
+                        and id(p) not in self._target_ema_targets
+                        and enqueue_mt_if_eligible(
+                            self,
+                            mt_buckets,
+                            p,
+                            p_local,
+                            g_local,
+                            group,
+                            st,
+                            local_idx,
+                            global_idx,
+                            lr=lr,
+                            b1=float(b1),
+                            b2=float(b2),
+                            eps=eps,
+                            wd=wd,
+                            triton_available=TRITON_ZIPSR_AVAILABLE,
+                            is_triton_device_fn=is_triton_device,
+                            validate_dtypes_fn=validate_triton_kernel_dtypes,
+                        )
                     ):
                         global_idx += 1
                         continue
@@ -988,51 +1011,24 @@ class ZipSRAdamW(Optimizer):
                 launch_single_fn=launch_zipsr_single_step,
                 launch_mt_fn=launch_zipsr_multitensor_step,
             )
-            for f_items in fp32_foreach_buckets.values():
-                if len(f_items) == 1:
-                    it = f_items[0]
-                    it["st"]["step"] = it["step_next"] - 1
-                    self._step_fp32_state_param(
-                        it["p_local"],
-                        it["g_local"],
-                        it["st"],
-                        lr=it["lr_f"],
-                        b1=it["b1"],
-                        b2=it["b2"],
-                        eps=it["eps"],
-                        wd=it["wd"],
-                        capturable=False,
-                        use_cautious=False,
-                        base_seed=it["base_seed"],
-                    )
-                else:
-                    self._flush_fp32_foreach_bucket(f_items)
-            for fb in fp32_fallback_items:
-                self._step_fp32_state_param(
-                    fb["p_local"],
-                    fb["g_local"],
-                    fb["st"],
-                    lr=fb["lr"],
-                    b1=fb["b1"],
-                    b2=fb["b2"],
-                    eps=fb["eps"],
-                    wd=fb["wd"],
-                    capturable=False,
-                    use_cautious=fb["use_cautious"],
-                    base_seed=fb["base_seed"],
-                )
+            flush_fp32_buckets(self, fp32_foreach_buckets, fp32_fallback_items)
             finish_opt_monitor(self, use_mt_or_foreach)
+            flush_odd_dim_fp32_summary(self)
         return loss
 
     def step_with_probe(self, closure: Callable[[], Any] | None = None) -> dict[str, Any]:
         """Run `step(closure)` and return lightweight state telemetry (unwrapping DTensor)."""
         loss = self.step(closure=closure)
-        n_quant, n_fp32, state_bytes = compute_state_probe_stats(self.state)
+        ps = compute_state_probe_stats(
+            self.state, odd_dim_fallback_map=self._odd_dim_fp32_fallback_map
+        )
         return {
             "loss": loss,
-            "num_quantized_params": n_quant,
-            "num_fp32_params": n_fp32,
-            "state_bytes": state_bytes,
+            "num_quantized_params": ps[0],
+            "num_fp32_params": ps[1],
+            "state_bytes": ps[2],
+            "num_odd_dim_fp32_fallback": ps.num_odd_dim_fp32_fallback,
+            "odd_dim_fp32_fallback_bytes": ps.odd_dim_fp32_fallback_bytes,
         }
 
 

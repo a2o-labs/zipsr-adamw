@@ -143,7 +143,7 @@ def writeback_bf16_policy(
             )
             k_flat.copy_(torch.where(eff_keep, k_new, k_flat))
             w_out = w_bf16.to(dtype=p_local.dtype).view_as(p_local)
-            p_local.copy_(torch.where(eff_keep.view_as(p_local), w_out, p_local))
+            p_local.copy_(torch.where(eff_keep, w_out, p_local))
         else:
             k_flat.copy_(torch.where(keep_mask, k_new, k_flat) if keep_mask is not None else k_new)
             w_out = w_bf16.to(dtype=p_local.dtype).view_as(p_local)
@@ -202,20 +202,33 @@ def step_fp32_state_param(
         else None
     )
     lr_t_raw: float | torch.Tensor = (
-        lr.to(device=p_local.device, dtype=torch.float32)
+        lr.to(device=p_local.device, dtype=torch.float32).reshape(())
         if isinstance(lr, torch.Tensor)
         else float(lr)
     )
-    valid_lr_sc = (
-        (
-            torch.isfinite(lr_sc_dev)
-            & (lr_sc_dev > 0.0)
-            & torch.isfinite(lr_t_raw * lr_sc_dev)
-            & ((lr_t_raw * lr_sc_dev) >= 0.0)
+    if lr_sc_dev is None and not isinstance(lr_t_raw, torch.Tensor):
+        if not (math.isfinite(lr_t_raw) and 0.0 <= lr_t_raw < FP32_MAX):
+            return
+    if lr_sc_dev is not None:
+        lr_prod = lr_t_raw * lr_sc_dev
+        base_ok: bool | torch.Tensor = (
+            (torch.isfinite(lr_t_raw) & (lr_t_raw >= 0.0) & (lr_t_raw < FP32_MAX))
+            if isinstance(lr_t_raw, torch.Tensor)
+            else (math.isfinite(lr_t_raw) and 0.0 <= lr_t_raw < FP32_MAX)
         )
-        if lr_sc_dev is not None
-        else None
-    )
+        valid_lr_sc: torch.Tensor | None = (
+            base_ok
+            & torch.isfinite(lr_sc_dev)
+            & (lr_sc_dev > 0.0)
+            & (lr_sc_dev < FP32_MAX)
+            & torch.isfinite(lr_prod)
+            & (lr_prod >= 0.0)
+            & (lr_prod < FP32_MAX)
+        )
+    elif capturable and isinstance(lr_t_raw, torch.Tensor):
+        valid_lr_sc = torch.isfinite(lr_t_raw) & (lr_t_raw >= 0.0) & (lr_t_raw < FP32_MAX)
+    else:
+        valid_lr_sc = None
 
     use_tensor_step = capturable or (lr_sc_dev is not None)
     if use_tensor_step:
@@ -233,18 +246,27 @@ def step_fp32_state_param(
         lr_t: float | torch.Tensor = lr_t_raw
         step_counter: int | torch.Tensor = step_t
     else:
+        lr_t = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
+        if not (math.isfinite(lr_t) and 0.0 <= lr_t < FP32_MAX):
+            return
         prev_s = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
         step_next = prev_s + 1
         st["step"] = step_next
         bc1 = 1.0 - (b1**step_next)
         bc2 = 1.0 - (b2**step_next)
         inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
-        lr_t = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
         step_counter = step_next
 
     if lr_sc_dev is not None:
         assert valid_lr_sc is not None
         lr_t = torch.where(valid_lr_sc, lr_t * lr_sc_dev, torch.zeros_like(lr_sc_dev))
+        m_next = b1 * m + (1.0 - b1) * g_f32
+        v_next = b2 * v + (1.0 - b2) * (g_f32 * g_f32)
+        m.copy_(torch.where(valid_lr_sc, m_next, m))
+        v.copy_(torch.where(valid_lr_sc, v_next, v))
+    elif valid_lr_sc is not None:
+        assert isinstance(lr_t, torch.Tensor)
+        lr_t = torch.where(valid_lr_sc, lr_t, torch.zeros_like(lr_t))
         m_next = b1 * m + (1.0 - b1) * g_f32
         v_next = b2 * v + (1.0 - b2) * (g_f32 * g_f32)
         m.copy_(torch.where(valid_lr_sc, m_next, m))
@@ -329,22 +351,37 @@ def step_quant_cpu_or_eager(
 
     use_tensor_step = capturable or (lr_sc_dev is not None)
     if use_tensor_step:
-        lr_base: torch.Tensor = (
-            lr.to(device=dev, dtype=torch.float32)
+        if lr_sc_dev is None and not isinstance(lr, torch.Tensor):
+            lr_host_val = float(lr)
+            if not (math.isfinite(lr_host_val) and 0.0 <= lr_host_val < FP32_MAX):
+                return
+        lr_base: float | torch.Tensor = (
+            lr.to(device=dev, dtype=torch.float32).reshape(())
             if isinstance(lr, torch.Tensor)
-            else torch.tensor(float(lr), dtype=torch.float32, device=dev)
+            else float(lr)
         )
         if lr_sc_dev is not None:
             lr_prod = lr_base * lr_sc_dev
+            base_ok_q: bool | torch.Tensor = (
+                (torch.isfinite(lr_base) & (lr_base >= 0.0) & (lr_base < FP32_MAX))
+                if isinstance(lr_base, torch.Tensor)
+                else (math.isfinite(lr_base) and 0.0 <= lr_base < FP32_MAX)
+            )
             valid_lr_sc = (
-                torch.isfinite(lr_sc_dev)
+                base_ok_q
+                & torch.isfinite(lr_sc_dev)
                 & (lr_sc_dev > 0.0)
+                & (lr_sc_dev < FP32_MAX)
                 & torch.isfinite(lr_prod)
                 & (lr_prod >= 0.0)
+                & (lr_prod < FP32_MAX)
             )
             lr_f: float | torch.Tensor = torch.where(
                 valid_lr_sc, lr_prod, torch.zeros_like(lr_prod)
             )
+        elif isinstance(lr_base, torch.Tensor):
+            valid_lr_sc = torch.isfinite(lr_base) & (lr_base >= 0.0) & (lr_base < FP32_MAX)
+            lr_f = torch.where(valid_lr_sc, lr_base, torch.zeros_like(lr_base))
         else:
             lr_f = lr_base
         step_t = st["step"]
@@ -362,6 +399,9 @@ def step_quant_cpu_or_eager(
         is_first_step = False
         step_counter: int | torch.Tensor = step_t
     else:
+        lr_f = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
+        if not (math.isfinite(lr_f) and 0.0 <= lr_f < FP32_MAX):
+            return
         prev_step = (
             int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
         )
@@ -372,7 +412,6 @@ def step_quant_cpu_or_eager(
         bc2 = 1.0 - (b2**step_next)
         inv_bc1 = 1.0 / max(bc1, 1e-30)
         inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
-        lr_f = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
         step_counter = step_next
 
     if state_format == "subclass":
@@ -442,7 +481,7 @@ def step_quant_cpu_or_eager(
             k_buf = torch.zeros(numel, dtype=torch.int8, device=dev)
             st["kahan_i8"] = k_buf
         k_flat = unwrap_local(k_buf).reshape(-1)
-        if not is_lr_t and float(lr_f) == 0.0 and float(wd) == 0.0:
+        if not is_lr_t and float(lr_f) == 0.0 and float(decay) == 1.0:
             w_out = w_flat.to(dtype=p_local.dtype)
         else:
             k_prev = k_flat.to(dtype=torch.float32)

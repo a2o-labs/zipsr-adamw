@@ -6,7 +6,7 @@ body:
     id: zipsr_version
     attributes:
       label: zipsr-adamw version
-      placeholder: "0.2.2"
+      placeholder: "0.2.5"
     validations:
       required: true
   - type: input

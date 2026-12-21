@@ -30,34 +30,190 @@ import math
 import os
 import re
 import sys
+import tempfile
+import warnings
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
-import torch.distributed as dist
+if TYPE_CHECKING:
+    import torch
+    import torch.distributed as dist
 
-from .._dtensor import unwrap_local as _unwrap_local
-from ..distributed.state_subclass import ZipSRState4Bit
-from ..grouping import (
-    DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
-    split_zipsr_named_params,
+    from .._dtensor import unwrap_local as _unwrap_local
+    from ..distributed.state_subclass import ZipSRState4Bit
+    from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, split_zipsr_named_params
+    from ..optim import SUPPORTED_MODES, ZIPSR_STATE_SCHEMA_VERSION
+    from ..quant import (
+        ADAMW4BIT_BLOCK_SIZE,
+        ADAMW4BIT_MIN_NUMEL,
+        DEFAULT_PHILOX_ROUNDS,
+        DYN4_LEVELS_TUPLE,
+        FP32_MAX,
+        GUARDED_ABSMAX_EPS,
+        NF4_LEVELS_TUPLE,
+        _bracket_lo_15,
+        bf16_half_ulp_f32,
+        dequantize_table_block128,
+        make_codebook_tensor,
+        pack_uint4,
+        quantize_nf4_block128,
+    )
+else:
+    torch: Any = None
+    dist: Any = None
+    _unwrap_local: Any = None
+    ZipSRState4Bit: Any = None
+    DEFAULT_EXEMPT_CAUTIOUS_PATTERNS: Any = None
+    split_zipsr_named_params: Any = None
+    SUPPORTED_MODES: Any = None
+    ZIPSR_STATE_SCHEMA_VERSION: Any = None
+    ADAMW4BIT_BLOCK_SIZE: Any = 128
+    ADAMW4BIT_MIN_NUMEL: Any = 4096
+    DEFAULT_PHILOX_ROUNDS: Any = 7
+    DYN4_LEVELS_TUPLE: Any = None
+    FP32_MAX: Any = None
+    GUARDED_ABSMAX_EPS: Any = None
+    NF4_LEVELS_TUPLE: Any = None
+    _bracket_lo_15: Any = None
+    bf16_half_ulp_f32: Any = None
+    dequantize_table_block128: Any = None
+    make_codebook_tensor: Any = None
+    pack_uint4: Any = None
+    quantize_nf4_block128: Any = None
+
+_CLI_SUPPORTED_MODES: tuple[str, ...] = (
+    "fp32_master",
+    "bf16_sr_noeco",
+    "bf16_int8_kahan",
+    "bf16_rtn_eco050",
 )
-from ..optim import SUPPORTED_MODES, ZIPSR_STATE_SCHEMA_VERSION
-from ..quant import (
-    ADAMW4BIT_BLOCK_SIZE,
-    ADAMW4BIT_MIN_NUMEL,
-    DEFAULT_PHILOX_ROUNDS,
-    DYN4_LEVELS_TUPLE,
-    FP32_MAX,
-    GUARDED_ABSMAX_EPS,
-    NF4_LEVELS_TUPLE,
-    _bracket_lo_15,
-    bf16_half_ulp_f32,
-    dequantize_table_block128,
-    make_codebook_tensor,
-    pack_uint4,
-    quantize_nf4_block128,
-)
+_CLI_DEFAULT_BLOCK_SIZE: int = 128
+_CLI_DEFAULT_MIN_NUMEL: int = 4096
+_CLI_DEFAULT_PHILOX_ROUNDS: int = 7
+_TORCH_LOADED: bool = False
+
+
+def _ensure_torch() -> None:
+    """Lazily import PyTorch & torch-coupled helpers so `--help` needs zero `torch` (`RT3-08`)."""
+    global _TORCH_LOADED
+    if _TORCH_LOADED:
+        return
+    import torch as _torch
+    import torch.distributed as _dist
+
+    from .._dtensor import unwrap_local as _unwrap_local
+    from ..distributed.state_subclass import ZipSRState4Bit as _ZipSRState4Bit
+    from ..grouping import (
+        DEFAULT_EXEMPT_CAUTIOUS_PATTERNS as _DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
+    )
+    from ..grouping import split_zipsr_named_params as _split_zipsr_named_params
+    from ..optim import SUPPORTED_MODES as _SUPPORTED_MODES
+    from ..optim import ZIPSR_STATE_SCHEMA_VERSION as _ZIPSR_STATE_SCHEMA_VERSION
+    from ..quant import (
+        ADAMW4BIT_BLOCK_SIZE as _ADAMW4BIT_BLOCK_SIZE,
+    )
+    from ..quant import (
+        ADAMW4BIT_MIN_NUMEL as _ADAMW4BIT_MIN_NUMEL,
+    )
+    from ..quant import (
+        DEFAULT_PHILOX_ROUNDS as _DEFAULT_PHILOX_ROUNDS,
+    )
+    from ..quant import (
+        DYN4_LEVELS_TUPLE as _DYN4_LEVELS_TUPLE,
+    )
+    from ..quant import (
+        FP32_MAX as _FP32_MAX,
+    )
+    from ..quant import (
+        GUARDED_ABSMAX_EPS as _GUARDED_ABSMAX_EPS,
+    )
+    from ..quant import (
+        NF4_LEVELS_TUPLE as _NF4_LEVELS_TUPLE,
+    )
+    from ..quant import (
+        _bracket_lo_15 as _b_lo_15,
+    )
+    from ..quant import (
+        bf16_half_ulp_f32 as _bf16_half_ulp_f32,
+    )
+    from ..quant import (
+        dequantize_table_block128 as _dequantize_table_block128,
+    )
+    from ..quant import (
+        make_codebook_tensor as _make_codebook_tensor,
+    )
+    from ..quant import (
+        pack_uint4 as _pack_uint4,
+    )
+    from ..quant import (
+        quantize_nf4_block128 as _quantize_nf4_block128,
+    )
+
+    globals().update(
+        {
+            "torch": _torch,
+            "dist": _dist,
+            "_unwrap_local": _unwrap_local,
+            "ZipSRState4Bit": _ZipSRState4Bit,
+            "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS": _DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
+            "split_zipsr_named_params": _split_zipsr_named_params,
+            "SUPPORTED_MODES": _SUPPORTED_MODES,
+            "ZIPSR_STATE_SCHEMA_VERSION": _ZIPSR_STATE_SCHEMA_VERSION,
+            "ADAMW4BIT_BLOCK_SIZE": _ADAMW4BIT_BLOCK_SIZE,
+            "ADAMW4BIT_MIN_NUMEL": _ADAMW4BIT_MIN_NUMEL,
+            "DEFAULT_PHILOX_ROUNDS": _DEFAULT_PHILOX_ROUNDS,
+            "DYN4_LEVELS_TUPLE": _DYN4_LEVELS_TUPLE,
+            "FP32_MAX": _FP32_MAX,
+            "GUARDED_ABSMAX_EPS": _GUARDED_ABSMAX_EPS,
+            "NF4_LEVELS_TUPLE": _NF4_LEVELS_TUPLE,
+            "_bracket_lo_15": _b_lo_15,
+            "bf16_half_ulp_f32": _bf16_half_ulp_f32,
+            "dequantize_table_block128": _dequantize_table_block128,
+            "make_codebook_tensor": _make_codebook_tensor,
+            "pack_uint4": _pack_uint4,
+            "quantize_nf4_block128": _quantize_nf4_block128,
+        }
+    )
+    _TORCH_LOADED = True
+
+
+def _reject_symlink(path: Path, role: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink {role} path: {path}")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _reject_symlink(path, "output")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def _atomic_torch_save(obj: Any, path: Path) -> None:
+    _ensure_torch()
+    _reject_symlink(path, "output")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            torch.save(obj, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
 
 FORBIDDEN_HF_KEY_SUBSTRINGS: tuple[str, ...] = (
     "zipsr_",
@@ -104,6 +260,7 @@ def _parse_size_bytes(spec: str | int) -> int:
 
 
 def _extract_step_int(val: Any) -> int:
+    _ensure_torch()
     if val is None:
         return 0
     if isinstance(val, torch.Tensor):
@@ -123,11 +280,14 @@ _KNOWN_STATE_LEAVES: tuple[str, ...] = (
     ".expert_steps",
     ".expert_numel",
     ".param_shape",
+    ".m_scale_i8",
     ".exp_avg_sq",
     ".kahan_i8",
     ".exp_avg",
     ".m_scale",
     ".v_scale",
+    ".m_q_i8",
+    ".v_row",
     ".step",
     ".m_q",
     ".v_q",
@@ -179,8 +339,15 @@ def _merge_dcp_sidecar(loaded: dict[str, Any], sidecar: dict[str, Any]) -> dict[
     return out
 
 
-def _load_obj(path: str | Path, *, fmt: str = "auto") -> Any:
+def _load_obj(
+    path: str | Path,
+    *,
+    fmt: str = "auto",
+    allow_unsafe_pickle: bool = False,
+) -> Any:
+    _ensure_torch()
     p = Path(path)
+    _reject_symlink(p, "input")
     use_fmt = fmt
     if use_fmt == "auto":
         use_fmt = "dcp" if p.is_dir() else "pt"
@@ -203,18 +370,33 @@ def _load_obj(path: str | Path, *, fmt: str = "auto") -> Any:
         rebuilt = _unflatten_dcp_dict(sd_template)
         sidecar_path = p / "zipsr_convert_meta.json"
         if sidecar_path.is_file():
+            _reject_symlink(sidecar_path, "sidecar")
             sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
             if isinstance(sidecar, dict):
                 rebuilt = _merge_dcp_sidecar(rebuilt, sidecar)
         return rebuilt
-    # Local CLI trust boundary: try safe weights_only=True first; allow legacy pickled
-    # local optimizer checkpoints only as an explicit fallback.
+    # P0-1: fail closed on weights_only=True; require explicit allow_unsafe_pickle opt-in.
+    if allow_unsafe_pickle:
+        warnings.warn(
+            f"Loading {p} with weights_only=False because --allow-unsafe-pickle was explicitly "
+            "requested. Only load checkpoints from trusted sources.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return torch.load(str(p), map_location="cpu", weights_only=False)  # nosec B614 -- explicit allow_unsafe_pickle opt-in
+    safe_ctx = getattr(torch.serialization, "safe_globals", None)
     try:
+        get_sg = getattr(torch.serialization, "get_safe_globals", None)
+        already_safe = callable(get_sg) and ZipSRState4Bit in get_sg()
+        if not already_safe and callable(safe_ctx):
+            with safe_ctx([ZipSRState4Bit]):
+                return torch.load(str(p), map_location="cpu", weights_only=True)
         return torch.load(str(p), map_location="cpu", weights_only=True)
-    except TypeError:
-        return torch.load(str(p), map_location="cpu")  # nosec B614
-    except Exception:
-        return torch.load(str(p), map_location="cpu", weights_only=False)  # nosec B614
+    except Exception as exc:
+        raise RuntimeError(
+            f"Refused unsafe pickle load for {p} under weights_only=True: {exc}. "
+            "Pass --allow-unsafe-pickle only for trusted checkpoints."
+        ) from exc
 
 
 def _unflatten_dcp_dict(flat: dict[str, Any]) -> dict[str, Any]:
@@ -270,7 +452,9 @@ def _flatten_for_dcp(obj: Any, prefix: str = "") -> dict[str, Any]:
 
 
 def _save_obj(obj: Any, path: str | Path, *, fmt: str = "pt") -> None:
+    _ensure_torch()
     p = Path(path)
+    _reject_symlink(p, "output")
     if fmt == "dcp":
         import torch.distributed.checkpoint as dcp
 
@@ -284,10 +468,9 @@ def _save_obj(obj: Any, path: str | Path, *, fmt: str = "pt") -> None:
             no_dist=no_dist,
         )
         sidecar = _strip_tensors_for_json(obj)
-        (p / "zipsr_convert_meta.json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+        _atomic_write_text(p / "zipsr_convert_meta.json", json.dumps(sidecar, indent=2))
         return
-    p.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(obj, str(p))
+    _atomic_torch_save(obj, p)
 
 
 def _strip_tensors_for_json(obj: Any) -> Any:
@@ -310,13 +493,14 @@ def _quantize_dyn4_sqrt_rtn_block(
     step: int,
     beta2: float = 0.999,
     eps: float = 1e-8,
-    block_size: int = ADAMW4BIT_BLOCK_SIZE,
+    block_size: int = _CLI_DEFAULT_BLOCK_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Deterministic sqrt-preconditioner-domain Dyn4 RTN quantization (`v >= 0.0`).
 
     Chooses bracket endpoint `lo` vs `hi` minimizing:
         |1 / (sqrt(q * s / bc2) + eps) - 1 / (sqrt(v / bc2) + eps)|
     """
+    _ensure_torch()
     flat = torch.clamp(v_f32.reshape(-1).to(dtype=torch.float32), min=0.0)
     numel = flat.numel()
     if numel == 0:
@@ -350,6 +534,7 @@ def _quantize_dyn4_sqrt_rtn_block(
 
 def _dequantize_bnb_state_pair(st: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Pure-PyTorch `bitsandbytes` 8-bit (`state1`/`state2`/`absmax`/`qmap`) dequantizer."""
+    _ensure_torch()
     step = _extract_step_int(st.get("step", 0))
     s1 = st["state1"].to(dtype=torch.long)
     s2 = st["state2"].to(dtype=torch.long)
@@ -395,6 +580,7 @@ def _dequantize_torchao_tensor(obj: Any, *, nibble_order: str = "high_first") ->
 
     Handles zero-omitting qmaps (e.g. `torch.linspace(0, 1, 17)[1:]`) cleanly.
     """
+    _ensure_torch()
     if (
         isinstance(obj, torch.Tensor)
         and not hasattr(obj, "codes")
@@ -458,10 +644,11 @@ def _dequantize_torchao_tensor(obj: Any, *, nibble_order: str = "high_first") ->
 def _dequantize_zipsr_state_entry(
     st: dict[str, Any],
     *,
-    block_size: int = ADAMW4BIT_BLOCK_SIZE,
+    block_size: int = _CLI_DEFAULT_BLOCK_SIZE,
     fallback_shape: tuple[int, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor | None]:
     """Dequantize one ZipSR optimizer state dict entry to `(m_f32, v_f32, step, kahan_i8)`."""
+    _ensure_torch()
     step = _extract_step_int(st.get("step", 0))
     kahan_raw = st.get("kahan_i8")
     kahan_i8 = (
@@ -482,6 +669,22 @@ def _dequantize_zipsr_state_entry(
             else es.to(dtype=torch.float32)
         )
         return m_f32.detach().cpu(), torch.clamp(v_f32.detach().cpu(), min=0.0), step, kahan_i8
+
+    # RT3-10: support row_v_int8_m embedding state entries (v_row, m_q_i8, m_scale_i8).
+    if "v_row" in st and "m_q_i8" in st and "m_scale_i8" in st:
+        v_row = _unwrap_local(st["v_row"]).detach().cpu().to(dtype=torch.float32)
+        m_q_i8 = _unwrap_local(st["m_q_i8"]).detach().cpu()
+        m_scale_i8 = _unwrap_local(st["m_scale_i8"]).detach().cpu().to(dtype=torch.float32)
+        v_dim, d_dim = int(m_q_i8.shape[0]), int(m_q_i8.shape[1])
+        n_blk = int(m_scale_i8.shape[1])
+        scale_exp = m_scale_i8.repeat_interleave(block_size, dim=1)[:, :d_dim]
+        if scale_exp.shape[1] < d_dim and n_blk > 0:
+            raise ValueError(
+                f"m_scale_i8 blocks ({n_blk}*{block_size}) cannot cover embedding dim {d_dim}"
+            )
+        m_f32 = (m_q_i8.to(dtype=torch.float32) / 127.0) * scale_exp
+        v_f32 = torch.clamp(v_row.reshape(v_dim, 1).expand(v_dim, d_dim).contiguous(), min=0.0)
+        return m_f32.contiguous(), v_f32, step, kahan_i8
 
     if "m_q" not in st or "v_q" not in st:
         raise KeyError(f"Unrecognized ZipSR state entry keys: {sorted(st.keys())}")
@@ -551,6 +754,7 @@ def _filter_dedup_model_params(
     model_sd: dict[str, torch.Tensor],
 ) -> list[tuple[str, torch.Tensor]]:
     """Filter out likely non-parameter buffers and deduplicate tied weight aliases."""
+    _ensure_torch()
     deduped, _dropped = _dedup_tied_weights(model_sd, "auto")
     out: list[tuple[str, torch.Tensor]] = []
     for name, t in deduped.items():
@@ -702,6 +906,7 @@ def _build_moe3d_entry(
     block_size: int,
     mode: str,
 ) -> dict[str, Any]:
+    _ensure_torch()
     num_e = int(m_f32.shape[0])
     expert_numel = int(m_f32.numel() // max(1, num_e))
     b_e = (expert_numel + block_size - 1) // block_size
@@ -811,6 +1016,7 @@ def _convert_pair_to_zipsr(
 
 
 def _tensor_nbytes(obj: Any) -> int:
+    _ensure_torch()
     if isinstance(obj, ZipSRState4Bit):
         return int(
             obj.codes.numel() * obj.codes.element_size()
@@ -839,6 +1045,7 @@ def _build_zipsr_meta(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _fold_kahan_residual(w: torch.Tensor, kahan_i8: torch.Tensor) -> torch.Tensor:
+    _ensure_torch()
     w_f32 = w.detach().to(device="cpu", dtype=torch.float32)
     k_f32 = kahan_i8.detach().to(device="cpu", dtype=torch.float32).reshape(w_f32.shape)
     hu = bf16_half_ulp_f32(w_f32)
@@ -846,13 +1053,19 @@ def _fold_kahan_residual(w: torch.Tensor, kahan_i8: torch.Tensor) -> torch.Tenso
 
 
 def _convert_to_zipsr_cmd(args: argparse.Namespace, source: str) -> int:
+    _ensure_torch()
     if args.mode not in SUPPORTED_MODES:
         raise ValueError(f"Unsupported --mode={args.mode!r}; expected one of {SUPPORTED_MODES}")
 
-    src_sd = _load_obj(args.inp, fmt="auto")
+    allow_unsafe = bool(getattr(args, "allow_unsafe_pickle", False))
+    src_sd = _load_obj(args.inp, fmt="auto", allow_unsafe_pickle=allow_unsafe)
     if not isinstance(src_sd, dict) or "state" not in src_sd:
         raise ValueError(f"Expected optimizer state_dict with 'state' key at {args.inp}")
-    model_sd = _load_obj(args.model_state, fmt="auto") if args.model_state else None
+    model_sd = (
+        _load_obj(args.model_state, fmt="auto", allow_unsafe_pickle=allow_unsafe)
+        if args.model_state
+        else None
+    )
     if isinstance(model_sd, dict) and "model" in model_sd and isinstance(model_sd["model"], dict):
         model_sd = model_sd["model"]
 
@@ -1041,7 +1254,8 @@ def _convert_to_zipsr_cmd(args: argparse.Namespace, source: str) -> int:
 
 
 def _to_adamw_cmd(args: argparse.Namespace) -> int:
-    src_sd = _load_obj(args.inp, fmt="auto")
+    allow_unsafe = bool(getattr(args, "allow_unsafe_pickle", False))
+    src_sd = _load_obj(args.inp, fmt="auto", allow_unsafe_pickle=allow_unsafe)
     if not isinstance(src_sd, dict) or "state" not in src_sd:
         raise ValueError(f"Expected ZipSR state_dict with 'state' key at {args.inp}")
 
@@ -1053,7 +1267,7 @@ def _to_adamw_cmd(args: argparse.Namespace) -> int:
     fallback_shapes: dict[Any, tuple[int, ...]] = {}
     pid_to_name: dict[Any, str] = {}
     if args.model_state:
-        loaded_m = _load_obj(args.model_state, fmt="auto")
+        loaded_m = _load_obj(args.model_state, fmt="auto", allow_unsafe_pickle=allow_unsafe)
         if (
             isinstance(loaded_m, dict)
             and "model" in loaded_m
@@ -1204,7 +1418,8 @@ def _shard_tensors(
 
 
 def _export_hf_cmd(args: argparse.Namespace) -> int:
-    raw = _load_obj(args.inp, fmt="auto")
+    allow_unsafe = bool(getattr(args, "allow_unsafe_pickle", False))
+    raw = _load_obj(args.inp, fmt="auto", allow_unsafe_pickle=allow_unsafe)
     if isinstance(raw, dict) and "model" in raw and isinstance(raw["model"], dict):
         raw = raw["model"]
     if not isinstance(raw, dict):
@@ -1235,7 +1450,7 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
     # Optional HostPolyakEMA shadow folding (supports "shadows", "shadows_fp32", nested {"ema": ...}).
     ema_folded = 0
     if args.ema:
-        ema_sd = _load_obj(args.ema, fmt="auto")
+        ema_sd = _load_obj(args.ema, fmt="auto", allow_unsafe_pickle=allow_unsafe)
         shadows: Any = None
         if isinstance(ema_sd, dict):
             shadows = ema_sd.get("shadows")
@@ -1265,7 +1480,7 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
     # Optional Kahan sub-ULP residual folding.
     kahan_folded = 0
     if args.kahan_opt:
-        kopt = _load_obj(args.kahan_opt, fmt="auto")
+        kopt = _load_obj(args.kahan_opt, fmt="auto", allow_unsafe_pickle=allow_unsafe)
         kstate = kopt.get("state") if isinstance(kopt, dict) else None
         kgroups = (kopt.get("param_groups") if isinstance(kopt, dict) else None) or []
         if isinstance(kstate, dict):
@@ -1348,13 +1563,25 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
                 if n_shards == 1
                 else f"model-{i:05d}-of-{n_shards:05d}.safetensors"
             )
-            st_save_file(shard, str(out_dir / fname), metadata={"format": "pt"})
+            st_dst = out_dir / fname
+            _reject_symlink(st_dst, "output")
+            fd_s, tmp_s = tempfile.mkstemp(prefix=f".{fname}.tmp.", dir=str(out_dir))
+            os.close(fd_s)
+            try:
+                st_save_file(shard, tmp_s, metadata={"format": "pt"})
+                with open(tmp_s, "rb") as fh_s:
+                    os.fsync(fh_s.fileno())
+                os.replace(tmp_s, st_dst)
+            except Exception:
+                if os.path.exists(tmp_s):
+                    os.unlink(tmp_s)
+                raise
             for k in shard:
                 weight_map[k] = fname
         if n_shards > 1:
             index_obj = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
-            (out_dir / "model.safetensors.index.json").write_text(
-                json.dumps(index_obj, indent=2), encoding="utf-8"
+            _atomic_write_text(
+                out_dir / "model.safetensors.index.json", json.dumps(index_obj, indent=2)
             )
         if args.verify:
             loaded_keys: list[str] = []
@@ -1370,14 +1597,12 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
         n_shards = len(shards)
         for i, shard in enumerate(shards, start=1):
             fname = "model.pt" if n_shards == 1 else f"model-{i:05d}-of-{n_shards:05d}.pt"
-            torch.save(shard, str(out_dir / fname))
+            _atomic_torch_save(shard, out_dir / fname)
             for k in shard:
                 weight_map[k] = fname
         if n_shards > 1:
             index_obj = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
-            (out_dir / "model.pt.index.json").write_text(
-                json.dumps(index_obj, indent=2), encoding="utf-8"
-            )
+            _atomic_write_text(out_dir / "model.pt.index.json", json.dumps(index_obj, indent=2))
         if args.verify:
             loaded_keys = []
             for fname in sorted(set(weight_map.values())):
@@ -1405,7 +1630,7 @@ def _add_target_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional model state_dict for Emb32/LN32 & MoE grouping.",
     )
-    p.add_argument("--mode", default="bf16_sr_noeco", choices=list(SUPPORTED_MODES))
+    p.add_argument("--mode", default="bf16_sr_noeco", choices=list(_CLI_SUPPORTED_MODES))
     p.add_argument("--state-format", default="packed", choices=["packed", "subclass"])
     p.add_argument("--emb-state-fp32", action="store_true")
     p.add_argument(
@@ -1414,10 +1639,10 @@ def _add_target_flags(p: argparse.ArgumentParser) -> None:
         help="Regroup converted param_groups using split_zipsr_named_params (requires --model-state).",
     )
     p.add_argument("--expert-chunked-3d", action="store_true")
-    p.add_argument("--block-size", type=int, default=ADAMW4BIT_BLOCK_SIZE)
-    p.add_argument("--min-numel", type=int, default=ADAMW4BIT_MIN_NUMEL)
+    p.add_argument("--block-size", type=int, default=_CLI_DEFAULT_BLOCK_SIZE)
+    p.add_argument("--min-numel", type=int, default=_CLI_DEFAULT_MIN_NUMEL)
     p.add_argument("--eps", type=float, default=None)
-    p.add_argument("--philox-rounds", type=int, default=DEFAULT_PHILOX_ROUNDS)
+    p.add_argument("--philox-rounds", type=int, default=_CLI_DEFAULT_PHILOX_ROUNDS)
     p.add_argument("--no-cautious", action="store_true")
     p.add_argument("--no-l1-lut", action="store_true")
     p.add_argument("--m-nf4-sr", action="store_true")
@@ -1425,6 +1650,11 @@ def _add_target_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--streaming", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--verify", action="store_true")
+    p.add_argument(
+        "--allow-unsafe-pickle",
+        action="store_true",
+        help="Allow unsafe weights_only=False loading for trusted legacy .pt checkpoints.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1449,11 +1679,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_to.add_argument("--out", required=True)
     p_to.add_argument("--model-state", default=None)
     p_to.add_argument("--dtype", default="fp32", choices=["fp32", "bf16"])
-    p_to.add_argument("--block-size", type=int, default=ADAMW4BIT_BLOCK_SIZE)
+    p_to.add_argument("--block-size", type=int, default=_CLI_DEFAULT_BLOCK_SIZE)
     p_to.add_argument("--format", default="pt", choices=["pt", "dcp"])
     p_to.add_argument("--streaming", action="store_true")
     p_to.add_argument("--dry-run", action="store_true")
     p_to.add_argument("--verify", action="store_true")
+    p_to.add_argument("--allow-unsafe-pickle", action="store_true")
 
     p_hf = sub.add_parser(
         "export-hf", help="Export HF sharded safetensors (or .pt) with zero ZipSR keys."
@@ -1470,6 +1701,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hf.add_argument("--export-format", default="safetensors", choices=["safetensors", "pt"])
     p_hf.add_argument("--dry-run", action="store_true")
     p_hf.add_argument("--verify", action="store_true")
+    p_hf.add_argument("--allow-unsafe-pickle", action="store_true")
 
     return parser
 
@@ -1477,6 +1709,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _ensure_torch()
     if args.command == "from-adamw":
         return _convert_to_zipsr_cmd(args, "adamw")
     if args.command == "from-bnb":

@@ -590,7 +590,7 @@ def test_rt13_12_13_controllers_double_rescale_and_hybrid_grouping() -> None:
 
 
 def test_rt13_14_15_16_integrations_and_exports() -> None:
-    assert zipsr_adamw.__version__ == "0.2.2"
+    assert zipsr_adamw.__version__ == "0.2.5"
     assert "split_zipsr_named_params" in zipsr_adamw.__all__
     assert "is_moe_grouped_tensor" in zipsr_adamw.__all__
     assert is_moe_grouped_tensor is zipsr_adamw.is_moe_grouped_tensor

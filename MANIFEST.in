@@ -1,10 +1,13 @@
 include LICENSE
 include DCO
+include CITATION.cff
+include llms.txt
 include README.md
 include SECURITY.md
 include CONTRIBUTING.md
 include CODEOWNERS
 include AI_POLICY.md
 include RELEASE_NOTES_*.md
+include assets/*.svg
 recursive-include tests *
 global-exclude __pycache__ *.py[cod] *.so *.pt *.pth *.ckpt *.bin *.safetensors *.whl *.pkl

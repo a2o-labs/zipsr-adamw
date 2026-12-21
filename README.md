@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/zipsr-hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/zipsr-hero-light.svg">
+    <img alt="ZipSR-AdamW — Masterless BF16 & 4-bit Stochastic-Rounding AdamW in Triton" src="assets/zipsr-hero-dark.svg" width="680">
+  </picture>
+</p>
+
 # zipsr-adamw
 
 Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`NF4` first moment + preconditioner-space `Dyn4` second moment with block-128 scaling), Triton v3 fused kernels for CUDA and ROCm, zero-graph-break chunked linear cross-entropy, and PyTorch distributed integrations.
@@ -58,6 +66,22 @@ loss.backward()
 opt.step()
 opt.zero_grad(set_to_none=True)
 ```
+
+## What's New in v0.2.3 – v0.2.5
+
+- **3-Domain Real-Model Benchmarks (`v0.2.5`)**:
+  - **LLM (`Qwen/Qwen3.5-4B`, SM120)**: `73.474 -> 34.678 GiB` alloc (`39.031 GiB` resv), `31.335 -> 4.150 GiB` opt (`7.55x`), `497.25 ms` (fastest vs LoRA `r=16` `532.71 ms`); `HostAnchorW0 + WiSE-FT α=0.7` hits `0.16807` target NLL with `1.74x` less forgetting; `zipsr-export-delta` emits `58.24 MB` PEFT LoRA `r=16`.
+  - **Diffusion (`FLUX.1-schnell` `11.89B`, SM120, `imagenette2-320`)**: `FP32+GPU EMA` and `bnb 8-bit+GPU EMA` both OOM on `96GB`; `ZipSR + 0 B GPU Host EDM2 EMA` fits `81.928 GiB` alloc (`0.46927` val flow MSE, best of all arms) and exports `356.76 MB` diffusers / `356.80 MB` ComfyUI LoRA (`2.00x` smaller than native `713.36 MB`).
+  - **Robotics (`LeRobot DiffusionPolicy` `76.07M`, `94.57%` Conv1d, RX 7800 XT ROCm `6.4`, 3-arm PushT)**: `zipsr_bf16_int8_kahan` cuts opt state `3.79x` (`580.34 -> 153.12 MiB`), ties FP32 `2/50` success (`0/50` BF16 RTN), `0.6811` avg max reward (`2.55x` RTN), and `110.19` avg sum reward (beats FP32 `107.97`).
+- **`@ValsAI` Hardening & 3-Red-Team Remediation (`v0.2.5`)**: FLUX FP32 over-promotion cut from `42.6%` to `0.371%`, `canonicalize_signed_zero=True` FNV-1a-64 default, strict `< FP32_MAX` & product-overflow fail-closed guards (incl. scratch `amax_buf` preservation), zero-LR Kahan bit-exact no-op (`decay == 1.0`), `HostAnchorW0` `skip_cold_experts=True` + cross-device/dual-paged Kahan + `wise_ft_blend` flush/LRU invalidation, `preset="moe_agent_posttrain"`, `qwen3.5-4b` + `qwen3.6-35b-a3b` calculator specs, and `16/16` Red-Team P1s closed. See [`RELEASE_NOTES_v0.2.5.md`](RELEASE_NOTES_v0.2.5.md).
+- **`zipsr-export-delta` CLI (`v0.2.4`)**: Train 100% full-parameter models with zero low-rank bottleneck, then export standard `peft-lora` (`vLLM MaxLoRARanks` guard), `diffusers-lora`, `comfyui-lora`, `bitdelta` (`0.125 B/p` packed sign + FP32 scale), `lora-sparse`, or lossless 0-ULP `.zdelta` (`ulp-diff`).
+- **Zero-VRAM Anti-Forgetting (`v0.2.4`)**: `HostAnchorW0` (`0 B` GPU VRAM, BF16 or `nf4_block128` in CPU RAM) + `wise_ft_blend` (antipodal-safe SLERP/linear) + `preset="sft_low_forget"`.
+- **One-Line Fast Full-FT (`v0.2.4`)**: `enable_fast_full_ft()` combines `chunked_ce`, stream-safe `activation_offload_context`, lazy `Liger-Kernel` probing (CE conflict guard), `LayerPagedZipSR.for_consumer_gpu()` (fail-closed `85% MemAvailable`), and optional `HostAnchorW0` / `HostPolyakEMA`.
+- **Multimodal, DiT, World Model & VLA (`v0.2.3`)**: `ParamOverrideRule` / `lr_rules`, `unfreeze_module_for_zipsr()`, `53` verified modality tokens (`AdaLayerNorm*`, `action_head`, `FLUX.2` modulation), size-gated dense Conv (`>= 65536`), clean-room `HostEDM2MultiEMA` (`0 B` GPU VRAM), fused Triton GPU Target-Encoder EMA (`0` spills `gfx1101`/`SM80`), `diffusers`/`lerobot`/`llamafactory`/`ms_swift` adapters, and `6` domain presets.
+
+## Related Work Distinction (`ReAdam`, `arXiv:2612.29311`)
+
+*ReAdam* (Prabhu et al., `arXiv:2612.29311`, MIT) compresses **optimizer state only** via coordinate-wise gradient scale (Adafactor rank-1 FP32 row/column scales $S_t$), 8-bit dynamic fallback for 1D tensors, and blockless 4-bit hybrid log-linear normalized state $U_t \in [-1, 1]$ (`~0.50 B/p` state), while **retaining FP32/AMP master weights** with RTN casts (`~4.50–6.50 B/p` total) and applying Philox-4x32-10 stochastic rounding solely to the 4-bit state $U_t$ (no weight BF16-SR, no Triton/ROCm/XPU kernels, no single-pass FP8/MXFP8 epilogue, no FSDP2/HSDP/DCP patrol, and analytical metadata estimates rather than measured MoE training). By contrast, **ZipSR-AdamW** eliminates the FP32 master copy completely (`~3.06 B/p` total in `bf16_sr_noeco`, `~4.06 B/p` in `bf16_int8_kahan`), applying unbiased Philox-4x32 stochastic rounding directly to BF16 weights alongside Triton v3 CUDA/ROCm kernels, single-pass FP8/MXFP8 epilogues, FSDP2/HSDP/DCP support, and measured MoE/RLVR training.
 
 ## Quick Install
 
@@ -202,7 +226,7 @@ optimizer.step()
 optimizer.zero_grad(set_to_none=True)
 ```
 
-## Known Limitations (`0.2.2`)
+## Known Limitations (`0.2.5`)
 
 - When `promote_embeddings=True` / `promote_norms=True` is combined with `cast_2d_to_bf16=True`, run forward passes under `torch.amp.autocast(..., dtype=torch.bfloat16)` (or pass `cast_2d_to_bf16=False`) to avoid FP32-embedding into BF16-linear dtype mismatches.
 - `ExpertPagedZipSR` supports both `page_mode="states_only"` and `page_mode="weights_and_states"` (BF16 cold weights preserving exact `theta_t == q_t` masterless SR, optional spare-VRAM LRU cache, and `grad_accum`-amortized sparse paging) with host RAM budget enforcement. `cold_weight_dtype="fp8_e4m3"` is intentionally blocked as a masterless-SR safety guardrail (to accelerate FP8/MXFP8 GEMMs without corrupting BF16 SR masterless updates, use the `M3.1` single-pass read-only epilogue cache in `zipsr_adamw.integrations.fp8_cache`). `nvme_spill_dir` is an explicit low-priority non-goal (`3.0625 B/p` already fits `50B` models in `143.8 GiB` RAM and `Qwen3-30B-A3B` in `93.5 GB`).

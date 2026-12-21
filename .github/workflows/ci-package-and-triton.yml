@@ -71,7 +71,8 @@ jobs:
               "axolotl", "vllm", "sglang", "safetensors", "bitsandbytes",
               "trl", "verl", "torchao", "infinity", "megatrain",
               "wandb", "opentelemetry", "prometheus_client", "transformer_engine",
-              "torchtitan",
+              "torchtitan", "diffusers", "lerobot", "draccus", "swift",
+              "llamafactory", "zstandard", "peft", "liger_kernel",
           }
 
           class Blocker(importlib.abc.MetaPathFinder):
@@ -95,6 +96,7 @@ jobs:
           PY
               "${VENV}/bin/zipsr-calc" --model modernllama-3.48b --gpu 24g --format json | "${VENV}/bin/python" -c 'import json,sys; d=json.load(sys.stdin); assert d["persistent_bpp"]["zipsr_adamw"] > 0'
               "${VENV}/bin/zipsr-convert" --help >/dev/null
+              "${VENV}/bin/zipsr-export-delta" --help >/dev/null
             )
           done
 

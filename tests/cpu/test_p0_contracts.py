@@ -231,7 +231,7 @@ def test_zero_grad_set_to_none_false_preserves_zeroed_grads() -> None:
 
 def test_large_non_multiple_128_warns_once_and_falls_back_to_fp32() -> None:
     p = nn.Parameter(torch.randn(2, 2050, dtype=torch.bfloat16))
-    opt = ZipSRAdamW([p], lr=1e-3, use_triton=False)
+    opt = ZipSRAdamW([p], lr=1e-3, use_triton=False, warn_non_multiple="per_param")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         for _ in range(3):

@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import warnings
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -33,7 +35,7 @@ from ..kernels.triton_moe3d import (
     launch_zipsr_moe3d_step,
 )
 from ..monitor import active_monitor_step, record_optimizer_step_stats
-from ..quant import GUARDED_ABSMAX_EPS
+from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
 from ..seed import to_signed_i64
 
 
@@ -116,7 +118,146 @@ def resolve_init_param_groups(
                 UserWarning,
                 stacklevel=3,
             )
+    is_untagged_group_dicts = (
+        bool(params_list)
+        and all(isinstance(item, dict) and "params" in item for item in params_list)
+        and not any("zipsr_emb" in item or "param_names" in item for item in params_list)
+    )
+    if is_untagged_group_dicts and warn_untagged_params:
+        flat_ps: list[torch.Tensor] = []
+        for grp in cast(list[dict[str, Any]], params_list):
+            rp = grp["params"]
+            if isinstance(rp, torch.Tensor):
+                flat_ps.append(rp)
+            else:
+                flat_ps.extend(rp)
+        has_multi_g = len(flat_ps) >= 2
+        has_vocab_g = (
+            len(flat_ps) == 1
+            and isinstance(flat_ps[0], torch.Tensor)
+            and flat_ps[0].ndim == 2
+            and flat_ps[0].shape[0] >= 16384
+            and flat_ps[0].shape[0] >= 4 * flat_ps[0].shape[1]
+        )
+        if has_multi_g or has_vocab_g:
+            warned = True
+            warnings.warn(
+                "ZipSRAdamW received raw untagged param_groups dicts without zipsr_emb / "
+                "param_names metadata; Emb32/LN32/modality/Cautious-exemption tags are inactive. "
+                "Prefer build_zipsr_adamw(model, lr_rules=...) or "
+                "tag_zipsr_param_groups(model, param_groups) "
+                "(pass warn_untagged_params=False to silence).",
+                UserWarning,
+                stacklevel=3,
+            )
     return params_list, warned
+
+
+def validate_add_param_group_dtensor(optimizer: Any, pg_in: dict[str, Any]) -> None:
+    """Handle `state_format='auto'` DTensor upgrade or fail closed after packed state exists."""
+    if getattr(optimizer, "state_format", None) != "packed":
+        return
+    raw_ps = pg_in.get("params", ())
+    ps_list = [raw_ps] if isinstance(raw_ps, torch.Tensor) else list(raw_ps)
+    if any(is_dtensor(p) for p in ps_list):
+        if len(optimizer.state) == 0:
+            optimizer.state_format = "subclass"
+        else:
+            raise ValueError(
+                "Cannot add DTensor parameters after packed GPU optimizer state is already "
+                "populated; pass state_format='subclass' at Phase 1 initialization."
+            )
+
+
+def record_odd_dim_fp32_fallback(optimizer: Any, p: torch.Tensor, n_local: int) -> None:
+    """Record odd-dim (`numel % block_size != 0`) FP32 fallback according to `warn_non_multiple`."""
+    pid = id(p)
+    p_local = unwrap_local(p)
+    name = str(getattr(p, "_zipsr_name", "") or f"shape{tuple(int(d) for d in p_local.shape)}")
+    fmap: dict[int, tuple[str, int]] = optimizer._odd_dim_fp32_fallback_map
+    if pid not in fmap:
+        fmap[pid] = (name, int(n_local) * 8)
+    mode = getattr(optimizer, "warn_non_multiple", "summary")
+    if mode == "per_param" and pid not in optimizer._warned_non_multiple_ids:
+        optimizer._warned_non_multiple_ids.add(pid)
+        warnings.warn(
+            f"Parameter with numel={n_local} (>= {optimizer.min_numel}) is not divisible by "
+            f"block_size={optimizer.block_size}; falling back to FP32 optimizer state.",
+            UserWarning,
+            stacklevel=4,
+        )
+
+
+def flush_odd_dim_fp32_summary(optimizer: Any) -> None:
+    """Emit at most one summary log/warning for odd-dim FP32 fallbacks per optimizer."""
+    if getattr(optimizer, "_odd_dim_summary_emitted", False):
+        return
+    fmap: dict[int, tuple[str, int]] = getattr(optimizer, "_odd_dim_fp32_fallback_map", {})
+    if not fmap:
+        return
+    mode = getattr(optimizer, "warn_non_multiple", "summary")
+    if mode in ("per_param", "silent"):
+        optimizer._odd_dim_summary_emitted = True
+        return
+    total_b = sum(b for _n, b in fmap.values())
+    sample = ", ".join(n for n, _b in list(fmap.values())[:5])
+    msg = (
+        f"ZipSRAdamW odd-dim FP32 fallback: {len(fmap)} parameter(s) "
+        f"({total_b} B FP32 state, sample=[{sample}]) not divisible by "
+        f"block_size={optimizer.block_size}."
+    )
+    optimizer._odd_dim_summary_emitted = True
+    if mode == "once":
+        warnings.warn(msg, UserWarning, stacklevel=3)
+    elif mode == "summary":
+        logging.getLogger("zipsr_adamw").debug(msg)
+
+
+def flush_fp32_buckets(
+    optimizer: Any,
+    fp32_foreach_buckets: dict[Any, list[dict[str, Any]]],
+    fp32_fallback_items: list[dict[str, Any]],
+) -> None:
+    """Flush batched FP32-state `_foreach_*` buckets and single/fallback FP32 items."""
+    for f_items in fp32_foreach_buckets.values():
+        if len(f_items) == 1:
+            it = f_items[0]
+            it["st"]["step"] = it["step_next"] - 1
+            optimizer._step_fp32_state_param(
+                it["p_local"],
+                it["g_local"],
+                it["st"],
+                lr=it["lr_f"],
+                b1=it["b1"],
+                b2=it["b2"],
+                eps=it["eps"],
+                wd=it["wd"],
+                capturable=False,
+                use_cautious=False,
+                base_seed=it["base_seed"],
+                group=it["group"],
+            )
+            apply_target_ema_fp32_param(optimizer, it.get("p"), it["p_local"])
+        else:
+            optimizer._flush_fp32_foreach_bucket(f_items)
+            for it in f_items:
+                apply_target_ema_fp32_param(optimizer, it.get("p"), it["p_local"])
+    for fb in fp32_fallback_items:
+        optimizer._step_fp32_state_param(
+            fb["p_local"],
+            fb["g_local"],
+            fb["st"],
+            lr=fb["lr"],
+            b1=fb["b1"],
+            b2=fb["b2"],
+            eps=fb["eps"],
+            wd=fb["wd"],
+            capturable=False,
+            use_cautious=fb["use_cautious"],
+            base_seed=fb["base_seed"],
+            group=fb["group"],
+        )
+        apply_target_ema_fp32_param(optimizer, fb.get("p"), fb["p_local"])
 
 
 def should_use_emb_rowv(optimizer: Any, p: torch.Tensor, group: dict[str, Any]) -> bool:
@@ -320,7 +461,7 @@ def run_moe3d_step(
         capturable or isinstance(lr, torch.Tensor) or isinstance(st.get("step"), torch.Tensor)
     )
     base_seed_moe = optimizer._derive_seed(p, group, p_idx, global_p_idx, 0)
-    eff_mode_moe = optimizer._effective_weight_mode(p_local)
+    eff_mode_moe = optimizer._effective_weight_mode(p_local, group)
     moe_step_st: dict[str, Any] = {
         mk: (unwrap_local(mv) if isinstance(mv, torch.Tensor) else mv)
         for mk, mv in st.items()
@@ -561,13 +702,46 @@ def try_launch_triton_single(
     m_q, m_scale, v_q, v_scale = extract_q_state(st, optimizer.state_format)
     kahan = unwrap_local(st["kahan_i8"]) if st.get("kahan_i8") is not None else None
     if capturable or lr_scale is not None:
+        if not isinstance(lr, torch.Tensor):
+            lr_val_h = float(lr)
+            if not (math.isfinite(lr_val_h) and 0.0 <= lr_val_h < FP32_MAX):
+                return True
         step_t = st["step"]
         if not isinstance(step_t, torch.Tensor):
             step_t = torch.tensor(float(step_t), dtype=torch.float32, device=p_local.device)
             st["step"] = step_t
-        if lr_scale is not None:
+        if isinstance(lr, torch.Tensor):
+            lr_base_t = lr.to(device=p_local.device, dtype=torch.float32).reshape(())
+            base_ok = torch.isfinite(lr_base_t) & (lr_base_t >= 0.0) & (lr_base_t < FP32_MAX)
+            if lr_scale is not None:
+                lr_sc_dev = lr_scale.to(device=p_local.device, dtype=torch.float32).reshape(())
+                lr_prod = lr_base_t * lr_sc_dev
+                inc = (
+                    base_ok
+                    & torch.isfinite(lr_sc_dev)
+                    & (lr_sc_dev > 0.0)
+                    & (lr_sc_dev < FP32_MAX)
+                    & torch.isfinite(lr_prod)
+                    & (lr_prod >= 0.0)
+                    & (lr_prod < FP32_MAX)
+                ).to(dtype=step_t.dtype)
+                step_t.add_(inc)
+            else:
+                lr_sc_dev = None
+                step_t.add_(base_ok.to(dtype=step_t.dtype))
+        elif lr_scale is not None:
+            lr_val_h = float(lr)
             lr_sc_dev = lr_scale.to(device=p_local.device, dtype=torch.float32).reshape(())
-            step_t.add_((lr_sc_dev > 0.0).to(dtype=step_t.dtype))
+            lr_prod = lr_val_h * lr_sc_dev
+            inc = (
+                torch.isfinite(lr_sc_dev)
+                & (lr_sc_dev > 0.0)
+                & (lr_sc_dev < FP32_MAX)
+                & torch.isfinite(lr_prod)
+                & (lr_prod >= 0.0)
+                & (lr_prod < FP32_MAX)
+            ).to(dtype=step_t.dtype)
+            step_t.add_(inc)
         else:
             lr_sc_dev = None
             step_t.add_(1.0)
@@ -606,6 +780,9 @@ def try_launch_triton_single(
         )
         return True
 
+    lr_val_e = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
+    if not (math.isfinite(lr_val_e) and 0.0 <= lr_val_e < FP32_MAX):
+        return True
     prev_step_int = (
         int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
     )
@@ -804,7 +981,10 @@ def enqueue_mt_if_eligible(
         return False
     if not g_local.is_contiguous():
         g_local = g_local.contiguous()
-    eff_mode = optimizer._effective_weight_mode(p_local)
+    lr_val_mt = float(lr)
+    if not (math.isfinite(lr_val_mt) and 0.0 <= lr_val_mt < FP32_MAX):
+        return True
+    eff_mode = optimizer._effective_weight_mode(p_local, group)
     use_cautious = optimizer._should_apply_cautious(p, group)
     prev_s = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
     step_next = prev_s + 1
@@ -884,7 +1064,7 @@ def maybe_dispatch_fp8_epilogue(
         return False
     from ..kernels.triton_fp8_epilogue import launch_zipsr_fp8_epilogue_step
 
-    launch_zipsr_fp8_epilogue_step(
+    status = launch_zipsr_fp8_epilogue_step(
         p_local,
         g_local,
         st,
@@ -917,6 +1097,8 @@ def maybe_dispatch_fp8_epilogue(
         use_triton=optimizer.use_triton,
         lr_scale=lr_scale,
     )
+    if status == "skipped_invalid_lr":
+        return True
     # RT030-03: roll delayed-scale factor forward after step t so step t+1 never clamps at +-448.
     if target.delayed_scale_update and target.amax_buf is not None:
         target.update_delayed_scale_from_amax()
@@ -940,3 +1122,207 @@ def maybe_dispatch_fp8_epilogue(
     host_map[id(p)] = fresh_idx
     target.mark_fresh(fresh_idx)
     return True
+
+
+def apply_target_ema_fp32_param(
+    optimizer: Any,
+    p: torch.Tensor | None,
+    p_local: torch.Tensor,
+    *,
+    lr_scale: torch.Tensor | None = None,
+) -> None:
+    """Update a matched Target-Encoder parameter after an FP32-state Student step."""
+    if p is None:
+        return
+    reg = getattr(optimizer, "_target_ema_targets", None)
+    if not reg:
+        return
+    target = reg.get(id(p))
+    if target is None:
+        return
+    t_loc = unwrap_local(target.target_param)
+    tau_t = target.tau_buf.to(device=t_loc.device, dtype=torch.float32).reshape(())
+    valid = torch.isfinite(tau_t) & (tau_t >= 0.0) & (tau_t <= 1.0)
+    if lr_scale is not None:
+        ls = lr_scale.to(device=t_loc.device, dtype=torch.float32).reshape(())
+        valid = valid & torch.isfinite(ls) & (ls > 0.0) & (ls < FP32_MAX)
+    alpha = torch.where(valid, 1.0 - tau_t, torch.zeros_like(tau_t))
+    if t_loc.dtype == torch.float32:
+        s_f = p_local.detach().to(device=t_loc.device, dtype=torch.float32)
+        t_next = torch.lerp(t_loc, s_f, alpha)
+        t_loc.copy_(torch.where(valid, t_next, t_loc))
+    elif t_loc.dtype == torch.bfloat16:
+        from ..quant import bf16_half_ulp_f32, fp32_to_bf16_sr_u16, pack_kahan_i8_rtn, philox4x32
+        from ..seed import derive_hsdp_sr_seed, extract_dtensor_shard_coord
+
+        step_val = int(getattr(optimizer, "_global_step", 0))
+        fqn = str(getattr(p, "_zipsr_name", "") or getattr(target, "name", "") or id(p))
+        shard_coord = extract_dtensor_shard_coord(target.target_param)
+        p_seed = derive_hsdp_sr_seed(
+            int(getattr(optimizer, "global_seed", 0)), step_val, fqn, shard_coord
+        )
+        n_el = int(t_loc.numel())
+        s_f = p_local.detach().reshape(-1).to(device=t_loc.device, dtype=torch.float32)
+        t_f = t_loc.detach().reshape(-1).to(dtype=torch.float32)
+        if getattr(target, "target_mode", "bf16_sr") == "bf16_kahan_sr":
+            tk_buf = target.ensure_tgt_kahan()
+            if tk_buf is not None:
+                tk_flat = tk_buf.reshape(-1)
+                hu_cur = bf16_half_ulp_f32(t_f)
+                t_exact = t_f + (tk_flat.to(dtype=torch.float32) / 127.0) * hu_cur
+                t_ideal = torch.lerp(t_exact, s_f, alpha)
+                t_bf16 = t_ideal.to(dtype=torch.bfloat16)
+                t_bf16_f32 = t_bf16.to(dtype=torch.float32)
+                tk_new = pack_kahan_i8_rtn(t_ideal - t_bf16_f32, bf16_half_ulp_f32(t_bf16_f32))
+                t_loc.copy_(torch.where(valid, t_bf16.view_as(t_loc), t_loc))
+                tk_flat.copy_(torch.where(valid, tk_new, tk_flat))
+                return
+        t_ideal = torch.lerp(t_f, s_f, alpha)
+        pair_offs = torch.arange((n_el + 1) // 2, device=t_loc.device, dtype=torch.int64)
+        r0, _r1, _r2, _r3 = philox4x32(p_seed, pair_offs, step_counter=step_val)
+        r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=1).reshape(-1)[:n_el]
+        t_sr = fp32_to_bf16_sr_u16(t_ideal, r16).view_as(t_loc)
+        t_loc.copy_(torch.where(valid, t_sr, t_loc))
+    else:
+        s_f = p_local.detach().to(device=t_loc.device, dtype=torch.float32)
+        t_f = t_loc.detach().to(dtype=torch.float32)
+        t_next = torch.lerp(t_f, s_f, alpha).to(dtype=t_loc.dtype)
+        t_loc.copy_(torch.where(valid, t_next, t_loc))
+
+
+def maybe_dispatch_target_ema_epilogue(
+    optimizer: Any,
+    p: torch.Tensor,
+    p_local: torch.Tensor,
+    g_local: torch.Tensor,
+    st: dict[str, Any],
+    *,
+    lr: float | torch.Tensor,
+    b1: float,
+    b2: float,
+    eps: float,
+    wd: float,
+    base_seed: int,
+    capturable: bool,
+    eff_mode: int,
+    use_cautious: bool,
+    lr_scale: torch.Tensor | None,
+) -> bool:
+    """Dispatch fused Target-Encoder EMA epilogue if `p` is registered."""
+    reg = getattr(optimizer, "_target_ema_targets", None)
+    if not reg:
+        return False
+    target = reg.get(id(p))
+    if target is None:
+        return False
+    from ..kernels.triton_target_ema_epilogue import launch_zipsr_target_ema_step
+
+    t_loc = unwrap_local(target.target_param)
+    tk_buf = target.ensure_tgt_kahan()
+    _backend, tk_out = launch_zipsr_target_ema_step(
+        p_local,
+        g_local,
+        t_loc,
+        st,
+        tau=target.tau_buf,
+        target_mode=target.target_mode,
+        tgt_kahan=tk_buf,
+        lr=lr,
+        beta1=b1,
+        beta2=b2,
+        eps=eps,
+        weight_decay=wd,
+        base_seed=base_seed,
+        capturable=capturable,
+        use_cautious=use_cautious,
+        weight_mode=eff_mode,
+        state_format=optimizer.state_format,
+        block_size=optimizer.block_size,
+        philox_rounds=optimizer.philox_rounds,
+        m_nf4_sr=optimizer.m_nf4_sr,
+        use_l1_lut=optimizer.use_l1_lut,
+        eco_ef_gain=optimizer.eco_ef_gain,
+        eco_ef_cap=optimizer.eco_ef_cap,
+        blocks_per_program=optimizer.blocks_per_program,
+        num_warps=optimizer.triton_num_warps,
+        num_stages=optimizer.triton_num_stages,
+        use_triton=optimizer.use_triton,
+        lr_scale=lr_scale,
+    )
+    if target.target_mode == "bf16_kahan_sr" and tk_out is not None:
+        target.tgt_kahan = tk_out
+    sv = st.get("step", 0)
+    host_map = getattr(optimizer, "_param_step_host", None)
+    if not isinstance(host_map, dict):
+        host_map = {}
+        try:
+            optimizer._param_step_host = host_map
+        except Exception:
+            pass
+    if isinstance(sv, torch.Tensor):
+        fresh_idx = (
+            int(sv.item())
+            if sv.device.type == "cpu"
+            else int(host_map.get(id(p), int(getattr(optimizer, "_global_step", 0)))) + 1
+        )
+    else:
+        fresh_idx = int(sv)
+    host_map[id(p)] = fresh_idx
+    target.fresh_step = fresh_idx
+    return True
+
+
+def maybe_dispatch_any_epilogue(
+    optimizer: Any,
+    p: torch.Tensor,
+    p_local: torch.Tensor,
+    g_local: torch.Tensor,
+    st: dict[str, Any],
+    *,
+    lr: float | torch.Tensor,
+    b1: float,
+    b2: float,
+    eps: float,
+    wd: float,
+    base_seed: int,
+    capturable: bool,
+    eff_mode: int,
+    use_cautious: bool,
+    lr_scale: torch.Tensor | None,
+) -> bool:
+    """Dispatch FP8/MXFP8 or Target-EMA epilogue if registered; return False for normal path."""
+    if maybe_dispatch_fp8_epilogue(
+        optimizer,
+        p,
+        p_local,
+        g_local,
+        st,
+        lr=lr,
+        b1=b1,
+        b2=b2,
+        eps=eps,
+        wd=wd,
+        base_seed=base_seed,
+        capturable=capturable,
+        eff_mode=eff_mode,
+        use_cautious=use_cautious,
+        lr_scale=lr_scale,
+    ):
+        return True
+    return maybe_dispatch_target_ema_epilogue(
+        optimizer,
+        p,
+        p_local,
+        g_local,
+        st,
+        lr=lr,
+        b1=b1,
+        b2=b2,
+        eps=eps,
+        wd=wd,
+        base_seed=base_seed,
+        capturable=capturable,
+        eff_mode=eff_mode,
+        use_cautious=use_cautious,
+        lr_scale=lr_scale,
+    )

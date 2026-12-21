@@ -1,9 +1,10 @@
 # Upstream Plan for `huggingface/trl` (Issue-First) + Optional `huggingface/transformers` Companion PR
 
-- **Status**: Draft Issue + Companion PR Sketch (DO NOT auto-submit — human review & assignment required first)
-- **Primary Target**: `huggingface/trl` (GitHub **Feature Request Issue first**)
-- **Optional Companion Target**: `huggingface/transformers` (`src/transformers/training_args.py`, `src/transformers/trainer.py`)
-- **Reference Package**: `a2o-labs/zipsr-adamw` (Apache-2.0, `zipsr-adamw==0.2.0`, built on `v0.1.3` GA)
+- **Status**: Draft Issue + Recipe PR Sketch (DO NOT auto-submit — human review & assignment required first)
+- **Primary Target**: `huggingface/trl` (audited ref `0c20001ed88dc3d8`, `Apache-2.0`; GitHub **Feature Request Issue first**)
+- **Companion Target**: `huggingface/transformers` (`docs/upstream_prs/transformers_pr.md`, audited ref `0012fdd57534259b`; `0` duplicate optimizer dispatch LOC in `trl`)
+- **Key Verified `trl` Seam**: `trl/trainer/sft_config.py:25-31` & `grpo_trainer.py:329,1100` inherit `TrainingArguments.optim` directly; `trl/trainer/sft_trainer.py:708` already accepts `optimizer_cls_and_kwargs`!
+- **Reference Package**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.5`)
 
 ## Hard `huggingface/trl` `CONTRIBUTING.md` Compliance Gates
 

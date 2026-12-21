@@ -314,8 +314,8 @@ def test_mock_te_warmup_aware_workspace_hook() -> None:
 
 
 def test_stage4_invariants_and_lazy_imports() -> None:
-    assert zipsr_adamw.__version__ == "0.2.2"
-    assert len(zipsr_adamw.__all__) == 87
+    assert zipsr_adamw.__version__ == "0.2.5"
+    assert len(zipsr_adamw.__all__) == 103
     optim_lines = sum(1 for _ in (SRC_ROOT / "optim.py").open(encoding="utf-8"))
     triton_lines = sum(1 for _ in (SRC_ROOT / "kernels" / "triton_v3.py").open(encoding="utf-8"))
     # Adjusted for v0.2.2 mechanical `ruff format` (841->1017 and 732->1163, 0 logic growth).
@@ -346,7 +346,7 @@ class Blocker(importlib.abc.MetaPathFinder):
 sys.meta_path[:0] = [Blocker()]
 sys.path[:0] = [sys.argv[1]]
 import zipsr_adamw
-assert zipsr_adamw.__version__ == "0.2.2"
+assert zipsr_adamw.__version__ == "0.2.5"
 bare = [m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw.")]
 assert len(bare) == 1, bare
 attrs = (
@@ -371,7 +371,7 @@ print("DEV4_LAZY_OK", len(bare), len(zipsr_adamw.__all__))
         check=False,
     )
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
-    assert "DEV4_LAZY_OK 1 87" in proc.stdout
+    assert "DEV4_LAZY_OK 1 103" in proc.stdout
 
     m_lin = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
     with pytest.raises(ValueError):

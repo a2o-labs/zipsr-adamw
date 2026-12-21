@@ -61,7 +61,7 @@ def test_backward_compat_reexports_and_shared_identities() -> None:
     import zipsr_adamw.kernels.triton_v3 as tv3_mod
     import zipsr_adamw.optim as optim_mod
 
-    assert zipsr_adamw.__version__ == "0.2.2"
+    assert zipsr_adamw.__version__ == "0.2.5"
 
     for name in (
         "is_dtensor",
@@ -156,7 +156,7 @@ sys.meta_path[:0] = [Blocker()]
 sys.path[:0] = [sys.argv[1]]
 
 import zipsr_adamw
-assert zipsr_adamw.__version__ == "0.2.2", zipsr_adamw.__version__
+assert zipsr_adamw.__version__ == "0.2.5", zipsr_adamw.__version__
 bare_mods = sorted(m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw."))
 assert len(bare_mods) == 1, f"Expected bare import=1, got {bare_mods}"
 assert len(zipsr_adamw.__all__) >= 70, len(zipsr_adamw.__all__)

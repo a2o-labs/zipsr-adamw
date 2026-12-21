@@ -59,6 +59,14 @@ _FORBIDDEN_TOPLEVEL_OPTIONAL_DEPS = (
     "prometheus_client",
     "transformer_engine",
     "torchtitan",
+    "diffusers",
+    "lerobot",
+    "draccus",
+    "swift",
+    "llamafactory",
+    "zstandard",
+    "peft",
+    "liger_kernel",
 )
 
 

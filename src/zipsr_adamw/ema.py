@@ -31,11 +31,12 @@ Design highlights:
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
 import warnings
 import weakref
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Literal
 
@@ -53,11 +54,83 @@ from ._dtensor import is_dtensor as _is_dtensor
 from ._dtensor import unwrap_local as _unwrap_local
 from .grouping import _DIRECT_EMBED_PARAM_TOKENS, _name_matches_patterns
 
-EMAMode = Literal["ema", "polyak_window", "swa"]
+EMAMode = Literal["ema", "polyak_window", "swa", "edm2_power"]
+DecaySchedule = Literal["fixed", "linear_warmup", "diffusers_power", "edm2_power"]
 
+EDM2_MAX_SIGMA_REL: float = 12.0**-0.5
 _MAX_SCRATCH_F32_ELEMS: int = 16 * 1024 * 1024  # 64 MiB max reusable CPU FP32 scratch
 _DEFAULT_UPDATE_EVERY: int = 10
 _WARN_LARGE_MODEL_BYTES: int = 2 * (1024**3)  # 2 GiB
+_VALID_EMA_MODES: tuple[str, ...] = ("ema", "polyak_window", "swa", "edm2_power")
+_VALID_DECAY_SCHEDULES: tuple[str, ...] = (
+    "fixed",
+    "linear_warmup",
+    "diffusers_power",
+    "edm2_power",
+)
+
+
+def edm2_exp_to_std(gamma: float) -> float:
+    """Clean-room Apache-2.0 utility: map EDM2 power exponent `gamma >= 0` to `sigma_rel`.
+
+    Implements the CVPR 2024 power-function EMA relation
+    `sigma_rel(gamma) = sqrt((gamma + 1) / ((gamma + 2)^2 * (gamma + 3)))` using pure `math`
+    (zero `numpy` dependency, no code copied from `CC-BY-NC-SA-4.0` sources; utility only).
+    """
+    g = float(gamma)
+    if not math.isfinite(g) or g < 0.0:
+        raise ValueError(f"EDM2 gamma must be finite and >= 0.0, got {gamma!r}")
+    return math.sqrt((g + 1.0) / (((g + 2.0) ** 2) * (g + 3.0)))
+
+
+def edm2_std_to_exp(sigma_rel: float) -> float:
+    """Clean-room Apache-2.0 utility: solve EDM2 cubic for exponent `gamma >= 0` from `sigma_rel`.
+
+    Solves `x^3 + 7x^2 + (16 - c)x + (12 - c) = 0` (`c = sigma_rel**-2 >= 12.0`) on the unique
+    non-negative root via safeguarded Newton-bisection in pure Python `math` (zero `numpy`
+    dependency, `< 1e-13` accuracy; no code copied from `CC-BY-NC-SA-4.0` sources).
+    """
+    s = float(sigma_rel)
+    if not math.isfinite(s) or s <= 0.0 or s > EDM2_MAX_SIGMA_REL * (1.0 + 1e-12):
+        raise ValueError(
+            f"EDM2 sigma_rel must be in (0.0, {EDM2_MAX_SIGMA_REL:.12f}] (12**-0.5), got {sigma_rel!r}"
+        )
+    s2 = s * s
+    if s2 == 0.0:
+        raise ValueError(f"EDM2 sigma_rel={sigma_rel!r} is too small (sigma_rel^2 underflowed).")
+    c = 1.0 / s2
+    if not math.isfinite(c):
+        raise ValueError(f"EDM2 sigma_rel={sigma_rel!r} is too small (1/sigma_rel^2 overflowed).")
+    if c <= 12.0:
+        return 0.0
+
+    def _f(x: float) -> float:
+        return ((x + 7.0) * x + (16.0 - c)) * x + (12.0 - c)
+
+    def _df(x: float) -> float:
+        return (3.0 * x + 14.0) * x + (16.0 - c)
+
+    lo = 0.0
+    hi = max(1.0, math.sqrt(c))
+    while _f(hi) < 0.0:
+        next_hi = hi * 2.0
+        if not math.isfinite(next_hi):
+            raise ValueError(f"EDM2 bracket overflowed for sigma_rel={sigma_rel!r}")
+        hi = next_hi
+    x = 0.5 * (lo + hi)
+    for _ in range(80):
+        fx = _f(x)
+        if fx < 0.0:
+            lo = x
+        else:
+            hi = x
+        if abs(fx) <= 1e-15 * max(1.0, c) and (hi - lo) <= 1e-15 * max(1.0, x):
+            break
+        dfx = _df(x)
+        cand = x - fx / dfx if dfx > 0.0 else 0.5 * (lo + hi)
+        x = cand if (lo < cand < hi) else 0.5 * (lo + hi)
+    return x
+
 
 try:
     from torch.distributed.checkpoint.stateful import Stateful as _DCPStatefulBase
@@ -78,6 +151,37 @@ def _shutdown_executor_box(exec_box: list[ThreadPoolExecutor | None]) -> None:
         ex.shutdown(wait=False)
 
 
+def _validate_edm2_pair(
+    *,
+    sigma_rel: float | None,
+    gamma: float | None,
+    require_for_edm2: bool,
+) -> tuple[float | None, float | None]:
+    if sigma_rel is not None and gamma is not None:
+        s = float(sigma_rel)
+        g = float(gamma)
+        g_from_s = edm2_std_to_exp(s)
+        if not math.isfinite(g) or g <= 0.0:
+            raise ValueError(f"EDM2 gamma must be finite and > 0.0, got {gamma!r}")
+        if not math.isclose(g_from_s, g, rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError(
+                f"Inconsistent EDM2 sigma_rel={sigma_rel!r} (gamma={g_from_s:.8g}) and gamma={gamma!r}."
+            )
+        return s, g
+    if sigma_rel is not None:
+        s = float(sigma_rel)
+        return s, edm2_std_to_exp(s)
+    if gamma is not None:
+        g = float(gamma)
+        if not math.isfinite(g) or g <= 0.0:
+            raise ValueError(f"EDM2 gamma must be finite and > 0.0, got {gamma!r}")
+        return edm2_exp_to_std(g), g
+    if require_for_edm2:
+        s_def = 0.10
+        return s_def, edm2_std_to_exp(s_def)
+    return None, None
+
+
 def _validate_hparams(
     *,
     mode: Any,
@@ -86,10 +190,30 @@ def _validate_hparams(
     warmup_steps: Any,
     window_size: Any,
     staging_chunk_mb: int | None = None,
-) -> tuple[EMAMode, float, int, int, int]:
-    if mode not in ("ema", "polyak_window", "swa"):
+    sigma_rel: float | None = None,
+    gamma: float | None = None,
+    decay_schedule: Any = None,
+    inv_gamma: float = 1.0,
+    power: float = 0.75,
+    min_decay: float = 0.0,
+    update_after_step: int = 0,
+) -> tuple[
+    EMAMode,
+    float,
+    int,
+    int,
+    int,
+    DecaySchedule,
+    float | None,
+    float | None,
+    float,
+    float,
+    float,
+    int,
+]:
+    if mode not in _VALID_EMA_MODES:
         raise ValueError(
-            f"Unsupported HostPolyakEMA mode={mode!r}; expected 'ema', 'polyak_window', or 'swa'."
+            f"Unsupported HostPolyakEMA mode={mode!r}; expected one of {_VALID_EMA_MODES}."
         )
     dec_f = float(decay)
     if not (0.0 <= dec_f < 1.0):
@@ -105,7 +229,48 @@ def _validate_hparams(
         raise ValueError(f"window_size must be >= 1, got {window_size}")
     if staging_chunk_mb is not None and int(staging_chunk_mb) < 1:
         raise ValueError(f"staging_chunk_mb must be >= 1, got {staging_chunk_mb}")
-    return mode, dec_f, ue_i, ws_i, win_i
+
+    eff_sched = (
+        ("edm2_power" if mode == "edm2_power" else "linear_warmup")
+        if decay_schedule is None
+        else str(decay_schedule)
+    )
+    if eff_sched not in _VALID_DECAY_SCHEDULES:
+        raise ValueError(
+            f"Unsupported decay_schedule={decay_schedule!r}; expected one of {_VALID_DECAY_SCHEDULES}."
+        )
+    inv_g_f = float(inv_gamma)
+    if not math.isfinite(inv_g_f) or inv_g_f <= 0.0:
+        raise ValueError(f"inv_gamma must be finite and > 0.0, got {inv_gamma!r}")
+    pow_f = float(power)
+    if not math.isfinite(pow_f) or pow_f <= 0.0:
+        raise ValueError(f"power must be finite and > 0.0, got {power!r}")
+    min_dec_f = float(min_decay)
+    if not math.isfinite(min_dec_f) or not (0.0 <= min_dec_f < 1.0):
+        raise ValueError(f"min_decay must be in [0.0, 1.0), got {min_decay!r}")
+    if min_dec_f > dec_f:
+        raise ValueError(f"min_decay ({min_dec_f}) must be <= decay ({dec_f}).")
+    ua_i = int(update_after_step)
+    if ua_i < 0:
+        raise ValueError(f"update_after_step must be >= 0, got {update_after_step!r}")
+    need_edm2 = mode == "edm2_power" or eff_sched == "edm2_power"
+    s_rel_v, gamma_v = _validate_edm2_pair(
+        sigma_rel=sigma_rel, gamma=gamma, require_for_edm2=need_edm2
+    )
+    return (
+        mode,
+        dec_f,
+        ue_i,
+        ws_i,
+        win_i,
+        eff_sched,  # type: ignore[return-value]
+        s_rel_v,
+        gamma_v,
+        inv_g_f,
+        pow_f,
+        min_dec_f,
+        ua_i,
+    )
 
 
 def _materialize_dtensor(template: torch.Tensor, local_cpu: torch.Tensor) -> torch.Tensor:
@@ -219,6 +384,13 @@ class _HostEMADCPStateful(_DCPStatefulBase):
             "call_count": self._ema.call_count,
             "last_step": int(self._ema._last_step),
             "restore_row_rms": bool(self._ema.restore_row_rms),
+            "sigma_rel": self._ema.sigma_rel,
+            "gamma": self._ema.gamma,
+            "decay_schedule": self._ema.decay_schedule,
+            "inv_gamma": self._ema.inv_gamma,
+            "power": self._ema.power,
+            "min_decay": self._ema.min_decay,
+            "update_after_step": self._ema.update_after_step,
             "shadows": shadows_out,
             "window_bufs": window_bufs_out,
             "window_valid_len": window_valid_len,
@@ -228,12 +400,36 @@ class _HostEMADCPStateful(_DCPStatefulBase):
         self._ema.wait()
         if "shadows" not in state_dict:
             raise ValueError("HostPolyakEMA DCP state_dict missing 'shadows' key.")
-        mode, decay, update_every, warmup_steps, window_size = _validate_hparams(
-            mode=state_dict.get("mode", self._ema.mode),
+        in_mode = state_dict.get("mode", self._ema.mode)
+        in_sched = state_dict.get(
+            "decay_schedule", "edm2_power" if in_mode == "edm2_power" else "linear_warmup"
+        )
+        (
+            mode,
+            decay,
+            update_every,
+            warmup_steps,
+            window_size,
+            decay_schedule,
+            sigma_rel,
+            gamma,
+            inv_gamma,
+            power,
+            min_decay,
+            update_after_step,
+        ) = _validate_hparams(
+            mode=in_mode,
             decay=state_dict.get("decay", self._ema.decay),
             update_every=state_dict.get("update_every", self._ema.update_every),
             warmup_steps=state_dict.get("warmup_steps", self._ema.warmup_steps),
             window_size=state_dict.get("window_size", self._ema.window_size),
+            sigma_rel=state_dict.get("sigma_rel", None),
+            gamma=state_dict.get("gamma", None),
+            decay_schedule=in_sched,
+            inv_gamma=state_dict.get("inv_gamma", 1.0),
+            power=state_dict.get("power", 0.75),
+            min_decay=state_dict.get("min_decay", 0.0),
+            update_after_step=state_dict.get("update_after_step", 0),
         )
         incoming = state_dict["shadows"]
         if set(incoming.keys()) != set(self._ema._shadows.keys()):
@@ -275,6 +471,13 @@ class _HostEMADCPStateful(_DCPStatefulBase):
         self._ema.update_every = update_every
         self._ema.warmup_steps = warmup_steps
         self._ema.window_size = window_size
+        self._ema.decay_schedule = decay_schedule
+        self._ema.sigma_rel = sigma_rel
+        self._ema.gamma = gamma
+        self._ema.inv_gamma = inv_gamma
+        self._ema.power = power
+        self._ema.min_decay = min_decay
+        self._ema.update_after_step = update_after_step
         self._ema.num_updates = int(state_dict.get("num_updates", self._ema.num_updates))
         self._ema.call_count = int(state_dict.get("call_count", self._ema.call_count))
         self._ema._last_step = int(state_dict.get("last_step", 0))
@@ -323,6 +526,13 @@ class HostPolyakEMA:
         include_buffers: bool = False,
         trainable_only: bool = True,
         restore_row_rms: bool = False,
+        sigma_rel: float | None = None,
+        gamma: float | None = None,
+        decay_schedule: DecaySchedule | None = None,
+        inv_gamma: float = 1.0,
+        power: float = 0.75,
+        min_decay: float = 0.0,
+        update_after_step: int = 0,
     ) -> None:
         if update_every is not None and update_interval is not None:
             if int(update_every) != int(update_interval):
@@ -335,13 +545,33 @@ class HostPolyakEMA:
             if update_every is not None
             else (int(update_interval) if update_interval is not None else _DEFAULT_UPDATE_EVERY)
         )
-        mode_v, dec_v, ue_v, ws_v, win_v = _validate_hparams(
+        (
+            mode_v,
+            dec_v,
+            ue_v,
+            ws_v,
+            win_v,
+            sched_v,
+            sigma_rel_v,
+            gamma_v,
+            inv_gamma_v,
+            power_v,
+            min_decay_v,
+            ua_v,
+        ) = _validate_hparams(
             mode=mode,
             decay=decay,
             update_every=eff_update_every,
             warmup_steps=warmup_steps,
             window_size=window_size,
             staging_chunk_mb=staging_chunk_mb,
+            sigma_rel=sigma_rel,
+            gamma=gamma,
+            decay_schedule=decay_schedule,
+            inv_gamma=inv_gamma,
+            power=power,
+            min_decay=min_decay,
+            update_after_step=update_after_step,
         )
 
         self.model: nn.Module | None = model
@@ -350,6 +580,13 @@ class HostPolyakEMA:
         self.update_every = ue_v
         self.warmup_steps = ws_v
         self.window_size = win_v
+        self.decay_schedule: DecaySchedule = sched_v
+        self.sigma_rel: float | None = sigma_rel_v
+        self.gamma: float | None = gamma_v
+        self.inv_gamma: float = inv_gamma_v
+        self.power: float = power_v
+        self.min_decay: float = min_decay_v
+        self.update_after_step: int = ua_v
         self.pin_shadow = bool(pin_shadow)
         self.staging_chunk_mb = int(staging_chunk_mb)
         self.async_cpu_thread = bool(async_cpu_thread)
@@ -473,6 +710,80 @@ class HostPolyakEMA:
         """Read-only alias for `update_every`."""
         return self.update_every
 
+    def _ensure_staging_slabs(self) -> None:
+        if not (self._has_accelerator and self._total_acc_bytes > 0):
+            return
+        req_bytes = self.staging_chunk_mb * 1024 * 1024
+        slab_bytes = max(16, min(req_bytes, _align_up(self._total_acc_bytes, 16)))
+        if slab_bytes <= self._staging_slab_bytes and len(self._staging_slabs) == 2:
+            return
+        first_dev = next(
+            _unwrap_local(p).device
+            for p in self._params_by_name.values()
+            if is_accelerator_tensor(_unwrap_local(p))
+        )
+        self._staging_slabs = [
+            safe_pin_memory(
+                torch.empty(slab_bytes, dtype=torch.uint8, device="cpu"),
+                device=first_dev,
+                enabled=True,
+            )
+            for _ in range(2)
+        ]
+        self._staging_slab_bytes = slab_bytes
+
+    def _ensure_cpu_scratch(self) -> None:
+        if not self._needs_f32_scratch:
+            return
+        scratch_elems = min(self._max_param_numel, _MAX_SCRATCH_F32_ELEMS)
+        cur_elems = int(self._cpu_f32_scratch.numel()) if self._cpu_f32_scratch is not None else 0
+        if scratch_elems > cur_elems:
+            self._cpu_f32_scratch = torch.empty(scratch_elems, dtype=torch.float32, device="cpu")
+
+    def register_module(
+        self,
+        module_or_named_params: nn.Module | Iterable[tuple[str, torch.Tensor]],
+        *,
+        prefix: str = "",
+    ) -> list[str]:
+        """Register newly unfrozen floating-point parameters (`0 B` GPU VRAM host shadows)."""
+        if self._closed:
+            raise RuntimeError("HostPolyakEMA.register_module() called after close().")
+        self.wait()
+        if isinstance(module_or_named_params, nn.Module):
+            items: list[tuple[str, torch.Tensor]] = [
+                (f"{prefix}.{n}" if prefix else n, p)
+                for n, p in module_or_named_params.named_parameters()
+            ]
+        else:
+            items = [(f"{prefix}.{n}" if prefix else str(n), p) for n, p in module_or_named_params]
+        existing_ids = {id(p) for p in self._params_by_name.values()}
+        added: list[str] = []
+        for name, p in items:
+            if not p.is_floating_point():
+                continue
+            if self.trainable_only and not p.requires_grad:
+                continue
+            if name in self._params_by_name or id(p) in existing_ids:
+                continue
+            existing_ids.add(id(p))
+            if any(
+                tok in name.lower() for tok in ("embed", "wte", "wpe")
+            ) or _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS):
+                self._emb_param_names.add(name)
+            self._register_tensor(name, p)
+            added.append(name)
+        if added:
+            self._ensure_staging_slabs()
+            self._ensure_cpu_scratch()
+        return added
+
+    def refresh_trainable_params(self) -> list[str]:
+        """Scan `self.model` for newly `requires_grad=True` floating-point params and track them."""
+        if self.model is None:
+            return []
+        return self.register_module(self.model)
+
     def _register_tensor(self, name: str, t: torch.Tensor) -> None:
         loc = _unwrap_local(t)
         is_acc = is_accelerator_tensor(loc)
@@ -568,7 +879,21 @@ class HostPolyakEMA:
             self._d2h_streams[key] = st
         return st
 
-    def _effective_ema_decay(self, update_idx: int) -> float:
+    def _effective_ema_decay(self, update_idx: int, step_count: int | None = None) -> float:
+        s = int(self.call_count if step_count is None else step_count)
+        if s <= self.update_after_step:
+            return 0.0
+        if self.mode == "edm2_power" or self.decay_schedule == "edm2_power":
+            assert self.gamma is not None
+            t_next = float(max(1, s - self.update_after_step))
+            t_delta = float(min(self.update_every, max(1, s - self.update_after_step)))
+            return max(0.0, min(1.0, (1.0 - t_delta / t_next) ** (self.gamma + 1.0)))
+        if self.decay_schedule == "diffusers_power":
+            s_eff = float(max(0, s - self.update_after_step - 1))
+            val = 1.0 - (1.0 + s_eff / self.inv_gamma) ** (-self.power)
+            return max(self.min_decay, min(self.decay, val))
+        if self.decay_schedule == "fixed":
+            return self.decay
         if self.warmup_steps > 0 and update_idx <= self.warmup_steps:
             return min(self.decay, (1.0 + float(update_idx)) / (10.0 + float(update_idx)))
         return self.decay
@@ -607,6 +932,7 @@ class HostPolyakEMA:
         sample_1d: torch.Tensor,
         *,
         update_idx: int,
+        step_count: int | None = None,
         is_final_chunk: bool,
         full_shape: tuple[int, ...],
         full_numel: int,
@@ -661,8 +987,8 @@ class HostPolyakEMA:
             return
 
         step_elems = _MAX_SCRATCH_F32_ELEMS
-        if self.mode == "ema":
-            d = self._effective_ema_decay(update_idx)
+        if self.mode in ("ema", "edm2_power"):
+            d = self._effective_ema_decay(update_idx, step_count=step_count)
             one_m_d = 1.0 - d
             for start in range(0, total_n, step_elems):
                 end = min(start + step_elems, total_n)
@@ -675,7 +1001,10 @@ class HostPolyakEMA:
                     )
                     continue
                 s_sl = shadow_flat[elem_offset + start : elem_offset + end]
-                s_sl.mul_(d).add_(x_sl, alpha=one_m_d)
+                if d == 0.0:
+                    s_sl.copy_(x_sl)
+                else:
+                    s_sl.mul_(d).add_(x_sl, alpha=one_m_d)
         else:  # swa
             if update_idx <= 1:
                 for start in range(0, total_n, step_elems):
@@ -710,6 +1039,7 @@ class HostPolyakEMA:
         entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]],
         *,
         update_idx: int,
+        step_count: int | None = None,
         ev_read: Any | None = None,
         slot_idx: int | None = None,
     ) -> None:
@@ -722,6 +1052,7 @@ class HostPolyakEMA:
                     elem_offset,
                     sample_1d,
                     update_idx=update_idx,
+                    step_count=step_count,
                     is_final_chunk=is_final,
                     full_shape=full_shape,
                     full_numel=full_numel,
@@ -735,6 +1066,7 @@ class HostPolyakEMA:
         entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]],
         *,
         update_idx: int,
+        step_count: int | None = None,
         ev_read: Any | None = None,
         slot_idx: int | None = None,
     ) -> None:
@@ -747,6 +1079,7 @@ class HostPolyakEMA:
                 self._process_packed_slab_cpu,
                 entries,
                 update_idx=update_idx,
+                step_count=step_count,
                 ev_read=ev_read,
                 slot_idx=slot_idx,
             )
@@ -756,6 +1089,7 @@ class HostPolyakEMA:
             self._process_packed_slab_cpu(
                 entries,
                 update_idx=update_idx,
+                step_count=step_count,
                 ev_read=ev_read,
                 slot_idx=slot_idx,
             )
@@ -793,6 +1127,7 @@ class HostPolyakEMA:
 
         self.num_updates += 1
         u_idx = self.num_updates
+        step_snap = self.call_count
         with torch.no_grad():
             acc_items: list[tuple[str, torch.Tensor]] = []
             cpu_entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]] = []
@@ -811,7 +1146,7 @@ class HostPolyakEMA:
                     cpu_entries.append((name, 0, src, True, tuple(p_loc.shape), int(p_loc.numel())))
 
             if cpu_entries:
-                self._dispatch_slab(cpu_entries, update_idx=u_idx)
+                self._dispatch_slab(cpu_entries, update_idx=u_idx, step_count=step_snap)
 
             if acc_items and self._staging_slabs:
                 by_dev: dict[torch.device, list[tuple[str, torch.Tensor]]] = {}
@@ -849,6 +1184,7 @@ class HostPolyakEMA:
                         self._dispatch_slab(
                             slab_entries,
                             update_idx=u_idx,
+                            step_count=step_snap,
                             ev_read=ev,
                             slot_idx=handed_slot,
                         )
@@ -901,6 +1237,7 @@ class HostPolyakEMA:
                             self._dispatch_slab(
                                 slab_entries,
                                 update_idx=u_idx,
+                                step_count=step_snap,
                                 ev_read=ev,
                                 slot_idx=handed_slot,
                             )
@@ -1022,6 +1359,13 @@ class HostPolyakEMA:
             "call_count": self.call_count,
             "last_step": int(self._last_step),
             "restore_row_rms": bool(self.restore_row_rms),
+            "sigma_rel": self.sigma_rel,
+            "gamma": self.gamma,
+            "decay_schedule": self.decay_schedule,
+            "inv_gamma": self.inv_gamma,
+            "power": self.power,
+            "min_decay": self.min_decay,
+            "update_after_step": self.update_after_step,
             "shadows": {k: v.detach().cpu().clone() for k, v in self._shadows.items()},
             "window_bufs": {
                 k: [item.detach().cpu().clone() for item in dq]
@@ -1034,12 +1378,36 @@ class HostPolyakEMA:
         self.wait()
         if "shadows" not in state_dict:
             raise ValueError("HostPolyakEMA state_dict missing 'shadows' key.")
-        mode, decay, update_every, warmup_steps, window_size = _validate_hparams(
-            mode=state_dict.get("mode", self.mode),
+        in_mode = state_dict.get("mode", self.mode)
+        in_sched = state_dict.get(
+            "decay_schedule", "edm2_power" if in_mode == "edm2_power" else "linear_warmup"
+        )
+        (
+            mode,
+            decay,
+            update_every,
+            warmup_steps,
+            window_size,
+            decay_schedule,
+            sigma_rel,
+            gamma,
+            inv_gamma,
+            power,
+            min_decay,
+            update_after_step,
+        ) = _validate_hparams(
+            mode=in_mode,
             decay=state_dict.get("decay", self.decay),
             update_every=state_dict.get("update_every", self.update_every),
             warmup_steps=state_dict.get("warmup_steps", self.warmup_steps),
             window_size=state_dict.get("window_size", self.window_size),
+            sigma_rel=state_dict.get("sigma_rel", None),
+            gamma=state_dict.get("gamma", None),
+            decay_schedule=in_sched,
+            inv_gamma=state_dict.get("inv_gamma", 1.0),
+            power=state_dict.get("power", 0.75),
+            min_decay=state_dict.get("min_decay", 0.0),
+            update_after_step=state_dict.get("update_after_step", 0),
         )
         incoming = state_dict["shadows"]
         if set(incoming.keys()) != set(self._shadows.keys()):
@@ -1070,6 +1438,13 @@ class HostPolyakEMA:
         self.update_every = update_every
         self.warmup_steps = warmup_steps
         self.window_size = window_size
+        self.decay_schedule = decay_schedule
+        self.sigma_rel = sigma_rel
+        self.gamma = gamma
+        self.inv_gamma = inv_gamma
+        self.power = power
+        self.min_decay = min_decay
+        self.update_after_step = update_after_step
         self.num_updates = int(state_dict.get("num_updates", 0))
         self.call_count = int(state_dict.get("call_count", 0))
         self._last_step = int(state_dict.get("last_step", 0))
@@ -1133,3 +1508,193 @@ class HostPolyakEMA:
             self._staging_slabs.clear()
             self._cpu_f32_scratch = None
             self._d2h_streams.clear()
+
+
+class HostEDM2MultiEMA:
+    """Clean-room `0 B` GPU VRAM multi-profile EDM2 Power-Function EMA wrapper.
+
+    Manages multiple `sigma_rel` profiles (default `(0.05, 0.10)`) while sharing the primary
+    profile's pinned D2H staging slabs on accelerators so only one D2H copy runs per update.
+    Apache-2.0 clean-room utility (no `numpy`, no code copied from `CC-BY-NC-SA-4.0` sources).
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        stds: Iterable[float] = (0.05, 0.10),
+        update_every: int = _DEFAULT_UPDATE_EVERY,
+        update_after_step: int = 0,
+        pin_shadow: bool = False,
+        staging_chunk_mb: int = 64,
+        async_cpu_thread: bool = True,
+        include_buffers: bool = False,
+        trainable_only: bool = True,
+        restore_row_rms: bool = False,
+    ) -> None:
+        parsed: list[float] = [float(s) for s in stds]
+        if not parsed:
+            raise ValueError("HostEDM2MultiEMA requires at least one sigma_rel in `stds`.")
+        if len(set(parsed)) != len(parsed):
+            raise ValueError(f"HostEDM2MultiEMA `stds` must be unique, got {parsed!r}.")
+        self.profiles: tuple[float, ...] = tuple(parsed)
+        self.emas: dict[float, HostPolyakEMA] = {}
+        self._ema_list: list[HostPolyakEMA] = []
+        for idx, s_rel in enumerate(self.profiles):
+            ema = HostPolyakEMA(
+                model,
+                mode="edm2_power",
+                sigma_rel=s_rel,
+                update_every=update_every,
+                update_after_step=update_after_step,
+                pin_shadow=pin_shadow,
+                staging_chunk_mb=staging_chunk_mb,
+                async_cpu_thread=async_cpu_thread if idx == 0 else False,
+                include_buffers=include_buffers,
+                trainable_only=trainable_only,
+                restore_row_rms=restore_row_rms,
+            )
+            if idx > 0:
+                ema._staging_slabs.clear()
+                ema._staging_slab_bytes = 0
+            self.emas[s_rel] = ema
+            self._ema_list.append(ema)
+        self._primary: HostPolyakEMA = self._ema_list[0]
+        self._secondaries: list[HostPolyakEMA] = self._ema_list[1:]
+        self._orig_process_slab = self._primary._process_packed_slab_cpu
+        if self._secondaries:
+
+            def _fanout_process_slab(
+                entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]],
+                *,
+                update_idx: int,
+                step_count: int | None = None,
+                ev_read: Any | None = None,
+                slot_idx: int | None = None,
+            ) -> None:
+                try:
+                    if ev_read is not None:
+                        ev_read.synchronize()
+                    for name, elem_offset, sample_1d, is_final, full_shape, full_numel in entries:
+                        for ema_i in self._ema_list:
+                            ema_i._apply_chunk_to_shadow(
+                                name,
+                                elem_offset,
+                                sample_1d,
+                                update_idx=update_idx,
+                                step_count=step_count,
+                                is_final_chunk=is_final,
+                                full_shape=full_shape,
+                                full_numel=full_numel,
+                            )
+                finally:
+                    if slot_idx is not None:
+                        self._primary._slot_free[slot_idx].set()
+
+            self._primary._process_packed_slab_cpu = _fanout_process_slab  # type: ignore[method-assign]
+
+    def get_ema(self, sigma_rel: float) -> HostPolyakEMA:
+        return self.emas[float(sigma_rel)]
+
+    def update(self, step: int | None = None) -> bool:
+        """Advance all EDM2 profiles using a single D2H pass on accelerators."""
+        prev_updates = self._primary.num_updates
+        did_update = self._primary.update(step=step)
+        if did_update:
+            for sec in self._secondaries:
+                sec.call_count = self._primary.call_count
+                sec._last_step = self._primary._last_step
+                sec.num_updates = self._primary.num_updates
+        elif self._primary.num_updates == prev_updates:
+            for sec in self._secondaries:
+                sec.call_count = self._primary.call_count
+                sec._last_step = self._primary._last_step
+        return did_update
+
+    def wait(self) -> None:
+        for ema in self._ema_list:
+            ema.wait()
+
+    def register_module(
+        self,
+        module_or_named_params: nn.Module | Iterable[tuple[str, torch.Tensor]],
+        *,
+        prefix: str = "",
+    ) -> list[str]:
+        added = self._primary.register_module(module_or_named_params, prefix=prefix)
+        for sec in self._secondaries:
+            sec.register_module(module_or_named_params, prefix=prefix)
+            sec._staging_slabs.clear()
+            sec._staging_slab_bytes = 0
+        return added
+
+    def refresh_trainable_params(self) -> list[str]:
+        added = self._primary.refresh_trainable_params()
+        for sec in self._secondaries:
+            sec.refresh_trainable_params()
+            sec._staging_slabs.clear()
+            sec._staging_slab_bytes = 0
+        return added
+
+    @contextlib.contextmanager
+    def swap_for_eval(self, sigma_rel: float | None = None) -> Iterator[None]:
+        key = self.profiles[0] if sigma_rel is None else float(sigma_rel)
+        self.wait()
+        with self.emas[key].swap_for_eval():
+            yield
+
+    def copy_to_model(self, sigma_rel: float | None = None) -> None:
+        key = self.profiles[0] if sigma_rel is None else float(sigma_rel)
+        self.wait()
+        self.emas[key].copy_to_model()
+
+    def export_state_dict(self, sigma_rel: float | None = None) -> dict[str, torch.Tensor]:
+        key = self.profiles[0] if sigma_rel is None else float(sigma_rel)
+        self.wait()
+        return self.emas[key].export_state_dict()
+
+    def report_memory_bytes(self) -> dict[str, int]:
+        self.wait()
+        reps = [ema.report_memory_bytes() for ema in self._ema_list]
+        return {
+            "gpu_persistent_bytes": 0,
+            "gpu_scratch_bytes": 0,
+            "host_shadow_bytes": sum(r["host_shadow_bytes"] for r in reps),
+            "host_staging_bytes": sum(r["host_staging_bytes"] for r in reps),
+            "host_scratch_bytes": sum(r["host_scratch_bytes"] for r in reps),
+            "host_window_bytes": sum(r["host_window_bytes"] for r in reps),
+            "host_total_bytes": sum(r["host_total_bytes"] for r in reps),
+            "num_profiles": len(self._ema_list),
+            "num_tracked_tensors": reps[0]["num_tracked_tensors"] if reps else 0,
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        self.wait()
+        return {
+            "profiles": [float(s) for s in self.profiles],
+            "emas": {f"{s:.12g}": self.emas[s].state_dict() for s in self.profiles},
+        }
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        self.wait()
+        if "profiles" not in state_dict or "emas" not in state_dict:
+            raise ValueError("HostEDM2MultiEMA state_dict missing 'profiles' or 'emas' key.")
+        in_profiles = [float(s) for s in state_dict["profiles"]]
+        if len(in_profiles) != len(self.profiles) or not all(
+            math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+            for a, b in zip(in_profiles, self.profiles, strict=True)
+        ):
+            raise ValueError(
+                f"HostEDM2MultiEMA profiles mismatch: got {in_profiles}, expected {list(self.profiles)}"
+            )
+        in_emas = state_dict["emas"]
+        for s in self.profiles:
+            k = f"{s:.12g}"
+            if k not in in_emas:
+                raise ValueError(f"HostEDM2MultiEMA state_dict missing profile {k!r}.")
+            self.emas[s].load_state_dict(in_emas[k])
+
+    def close(self) -> None:
+        self.wait()
+        for ema in self._ema_list:
+            ema.close()
