@@ -38,10 +38,12 @@ from .hf_trainer import compute_chunked_ce_loss, resolve_base_and_lm_head
 class ZipSRTRLConfig:
     """Optimizer and chunked-loss knobs forwarded to TRL trainer subclasses."""
 
-    mode: str = "bf16_sr_noeco"
-    use_cautious: bool = True
+    mode: str | None = None
+    use_cautious: bool | None = None
     cautious_2d_only: bool = True
     emb_state_fp32: bool = False
+    emb_state_mode: str | None = None
+    preset: str | None = None
     state_format: str = "auto"
     use_chunked_ce: bool = True
     chunk_size: int = 2048
@@ -71,6 +73,8 @@ def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> An
             use_cautious=cfg.use_cautious,
             cautious_2d_only=cfg.cautious_2d_only,
             emb_state_fp32=cfg.emb_state_fp32,
+            emb_state_mode=cfg.emb_state_mode,
+            preset=cfg.preset,
             state_format=cfg.state_format,
             grad_accum=grad_accum,
             create_step_controller=False,
@@ -78,7 +82,11 @@ def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> An
         )
         opt: Any = bundle.optimizer
         if cfg.cpu_offload:
-            use_paged = bool(cfg.expert_paged) if cfg.expert_paged is not None else bool(opt.expert_chunked_3d)
+            use_paged = (
+                bool(cfg.expert_paged)
+                if cfg.expert_paged is not None
+                else bool(opt.expert_chunked_3d)
+            )
             if use_paged:
                 opt = ExpertPagedZipSR(
                     opt,
@@ -247,7 +255,11 @@ def make_zipsr_grpo_trainer_cls(base_cls: type[Any]) -> type[Any]:
                 )
             backbone, lm_head = resolved
             temperature = float(getattr(self, "temperature", 1.0))
-            mb_size = int(batch_size) if batch_size is not None and int(batch_size) > 0 else int(input_ids.shape[0])
+            mb_size = (
+                int(batch_size)
+                if batch_size is not None and int(batch_size) > 0
+                else int(input_ids.shape[0])
+            )
             all_logps: list[torch.Tensor] = []
             all_ents: list[torch.Tensor] = []
             for start in range(0, int(input_ids.shape[0]), mb_size):

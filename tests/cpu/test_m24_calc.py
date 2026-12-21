@@ -119,7 +119,10 @@ def test_qwen3_30b_bf16_cold_weight_default_and_ram_gate() -> None:
     assert res_ok["host_ram_needed_gb"] == 91.9
     assert res_ok["provenance"] == "analytical"
     assert res_ok["fits"] is True
-    assert "cold_weight_dtype" not in res_ok["configs"]["verl"] or "# Note:" in res_ok["configs"]["verl"]
+    assert (
+        "cold_weight_dtype" not in res_ok["configs"]["verl"]
+        or "# Note:" in res_ok["configs"]["verl"]
+    )
     assert "page_mode:" not in res_ok["configs"]["verl"]
     assert "cpu_offload:" not in res_ok["configs"]["verl"]
     assert "step_in_backward:" not in res_ok["configs"]["verl"]
@@ -138,12 +141,25 @@ def test_cli_smoke_commands_and_export_table() -> None:
     for spec in calc.MODEL_SPECS:
         assert spec.model_id in proc_list.stdout
 
-    proc_s1 = _run_calc("--model", "qwen3-30b-a3b", "--gpu", "24g", "--ram", "128g", "--format", "verl")
+    proc_s1 = _run_calc(
+        "--model", "qwen3-30b-a3b", "--gpu", "24g", "--ram", "128g", "--format", "verl"
+    )
     assert proc_s1.returncode == 0
     assert "FSDPOptimizerConfig" in proc_s1.stdout
     assert "tag_verl_model_for_zipsr" in proc_s1.stdout
 
-    proc_s2 = _run_calc("--model", "modernllama-3.48b", "--gpu", "96g", "--bs", "16", "--grad-ckpt", "false", "--format", "table")
+    proc_s2 = _run_calc(
+        "--model",
+        "modernllama-3.48b",
+        "--gpu",
+        "96g",
+        "--bs",
+        "16",
+        "--grad-ckpt",
+        "false",
+        "--format",
+        "table",
+    )
     assert proc_s2.returncode == 0
     assert "90.785 GiB" in proc_s2.stdout
     assert "12,751.3 tok/s" in proc_s2.stdout
@@ -164,7 +180,7 @@ def test_static_html_zero_cdn_and_embedded_json_parity() -> None:
     assert not re.search(r'(?i)<script[^>]+src\s*=\s*["\']https?:', html)
     assert not re.search(r'(?i)<link[^>]+href\s*=\s*["\']https?:', html)
     assert not re.search(r'(?i)@import\s+url\(["\']?https?:', html)
-    assert not re.search(r'(?i)fonts\.googleapis|cdn\.jsdelivr|unpkg\.com|cdnjs\.', html)
+    assert not re.search(r"(?i)fonts\.googleapis|cdn\.jsdelivr|unpkg\.com|cdnjs\.", html)
 
     match = re.search(
         r'<script id="zipsr-calc-data" type="application/json">(.*?)</script>',
@@ -270,7 +286,9 @@ def test_all_8_models_all_4_generated_tabs_instantiate_live() -> None:
             py_src = res["configs"]["python"]
             ns: dict[str, object] = {"model": model}
             if "ExpertPagedZipSR" in py_src:
-                py_src = py_src.replace("use_cautious=True,", "use_cautious=True, pin_memory=False, use_triton=False,")
+                py_src = py_src.replace(
+                    "use_cautious=True,", "use_cautious=True, pin_memory=False, use_triton=False,"
+                )
             exec(compile(py_src, f"<calc:{spec.model_id}:{gpu}>", "exec"), ns)
             assert "opt" in ns
 
@@ -283,7 +301,24 @@ def test_all_8_models_all_4_generated_tabs_instantiate_live() -> None:
 
             # 3) Axolotl tab activates ZipSRAxolotlPlugin (must NOT return None!).
             ax_cfg = _parse_kv_yaml(res["configs"]["axolotl"])
-            trainer_stub = type("_T", (), {"model": _MoEStub() if spec.is_moe else _DenseStub(), "args": type("_A", (), {"learning_rate": 1e-4, "weight_decay": 0.0, "adam_beta1": 0.9, "adam_beta2": 0.999, "adam_epsilon": 1e-8})()})()
+            trainer_stub = type(
+                "_T",
+                (),
+                {
+                    "model": _MoEStub() if spec.is_moe else _DenseStub(),
+                    "args": type(
+                        "_A",
+                        (),
+                        {
+                            "learning_rate": 1e-4,
+                            "weight_decay": 0.0,
+                            "adam_beta1": 0.9,
+                            "adam_beta2": 0.999,
+                            "adam_epsilon": 1e-8,
+                        },
+                    )(),
+                },
+            )()
             ax_opt = ZipSRAxolotlPlugin().create_optimizer(ax_cfg, trainer_stub)
             assert ax_opt is not None, f"Axolotl returned None for {spec.model_id} {gpu}"
 

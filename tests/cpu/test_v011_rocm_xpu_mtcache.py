@@ -86,7 +86,9 @@ def test_mt_cache_constant_across_20_steps_with_changing_lr_and_gptr() -> None:
     def _mk_items(g1: torch.Tensor, g2: torch.Tensor) -> list[dict[str, Any]]:
         out = []
         for idx, (p, g) in enumerate([(p1, g1), (p2, g2)]):
-            st = opt._init_param_state(p, opt.param_groups[0], use_fp32_state=False, capturable=False)
+            st = opt._init_param_state(
+                p, opt.param_groups[0], use_fp32_state=False, capturable=False
+            )
             opt.state.setdefault(p, st)
             st = opt.state[p]
             out.append(
@@ -110,7 +112,7 @@ def test_mt_cache_constant_across_20_steps_with_changing_lr_and_gptr() -> None:
     first_g_buf = None
     for step in range(20):
         # Change lr and allocate distinct gradient buffers every step.
-        opt.param_groups[0]["lr"] = 1e-3 * (0.95 ** step)
+        opt.param_groups[0]["lr"] = 1e-3 * (0.95**step)
         g1 = torch.randn_like(p1)
         g2 = torch.randn_like(p2)
         keep_refs.extend([g1, g2])
@@ -218,7 +220,9 @@ def test_philox_scalar_hi_bit_exact_including_2p31_boundary() -> None:
             c1_scalar = (byte_base >> 32) & 0xFFFFFFFF
             c2_scalar = step_val & 0xFFFFFFFF
             c3_scalar = (step_val >> 32) & 0xFFFFFFFF
-            got = _philox4x32_scalar_hi_pyref(seed, c0_vec, c1_scalar, c2_scalar, c3_scalar, n_rounds=7)
+            got = _philox4x32_scalar_hi_pyref(
+                seed, c0_vec, c1_scalar, c2_scalar, c3_scalar, n_rounds=7
+            )
             for a, b in zip(ref, got, strict=True):
                 assert torch.equal(a, b), f"Mismatch at byte_base={byte_base}, step={step_val}"
 
@@ -230,26 +234,38 @@ def test_rc6_endpoint_guard_parity_across_all_dyn4_levels() -> None:
     levels = torch.tensor(DYN4_LEVELS_TUPLE, dtype=torch.float32)
     for r in range(v_sc.shape[0]):
         sc = float(v_sc[r, 0].item())
-        scale_sqrt = torch.full((16, 1), (sc ** 0.5) * inv_sbc2, dtype=torch.float32)
+        scale_sqrt = torch.full((16, 1), (sc**0.5) * inv_sbc2, dtype=torch.float32)
         inv_scale_sqrt = 1.0 / torch.clamp(scale_sqrt, min=1e-30)
         v_pos = (levels * sc).unsqueeze(1)
         sqrt_v = torch.sqrt(v_pos) * inv_sbc2
         inv_den = 1.0 / (sqrt_v + eps)
         u_rand = torch.full_like(v_pos, 0.5)
         q_ref, p_left_ref = dyn4_sr_prob_and_quant_nodiv(
-            v_pos, sqrt_v, inv_den, torch.full_like(scale_sqrt, 1.0 / sc),
-            scale_sqrt, inv_scale_sqrt, eps, u_rand,
+            v_pos,
+            sqrt_v,
+            inv_den,
+            torch.full_like(scale_sqrt, 1.0 / sc),
+            scale_sqrt,
+            inv_scale_sqrt,
+            eps,
+            u_rand,
             v_sc=torch.full_like(scale_sqrt, sc),
         )
         # RT-05: verify exact lo_lvl/hi_lvl guards with 0 mismatches (no ULP relaxation).
         lo = torch.clamp(torch.arange(16), max=14)
-        at_lo = (levels.unsqueeze(1) <= levels[lo].unsqueeze(1)) | (v_pos <= levels[lo].unsqueeze(1) * sc)
-        at_hi = (levels.unsqueeze(1) >= levels[lo + 1].unsqueeze(1)) | (v_pos >= levels[lo + 1].unsqueeze(1) * sc)
+        at_lo = (levels.unsqueeze(1) <= levels[lo].unsqueeze(1)) | (
+            v_pos <= levels[lo].unsqueeze(1) * sc
+        )
+        at_hi = (levels.unsqueeze(1) >= levels[lo + 1].unsqueeze(1)) | (
+            v_pos >= levels[lo + 1].unsqueeze(1) * sc
+        )
         for i in range(16):
             if i == 0:
                 assert bool(at_lo[i, 0]) and float(p_left_ref[i, 0]) == 1.0
             elif i == 15:
-                assert bool(at_hi[i, 0]) and float(p_left_ref[i, 0]) == 0.0 and int(q_ref[i, 0]) == 15
+                assert (
+                    bool(at_hi[i, 0]) and float(p_left_ref[i, 0]) == 0.0 and int(q_ref[i, 0]) == 15
+                )
             else:
                 assert int(q_ref[i, 0]) == i
                 assert bool(at_lo[i, 0]) or bool(at_hi[i, 0])

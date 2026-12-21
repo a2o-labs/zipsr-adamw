@@ -23,17 +23,26 @@ import importlib
 from typing import Any
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "AsyncZipSRCheckpointAdapter": (".async_dcp", "AsyncZipSRCheckpointAdapter"),
     "CPUOffloadZipSR": (".cpu_offload", "CPUOffloadZipSR"),
     "DDPTransientFP32GradController": (".ddp_controller", "DDPTransientFP32GradController"),
     "DualPagedMoEHandle": (".moe_weight_hooks", "DualPagedMoEHandle"),
     "ExpertLRUCache": (".moe_weight_hooks", "ExpertLRUCache"),
     "ExpertPagedZipSR": (".expert_pager", "ExpertPagedZipSR"),
     "FSDP2StepInBackwardController": (".fsdp2_controller", "FSDP2StepInBackwardController"),
+    "HSDPReplicaHashPatrol": (".replica_patrol", "HSDPReplicaHashPatrol"),
     "LayerPagedZipSR": (".layer_pager", "LayerPagedZipSR"),
     "TORCHAO_BASE_AVAILABLE": (".state_subclass", "TORCHAO_BASE_AVAILABLE"),
     "ZeroSyncInBackwardClipper": (".fsdp2_controller", "ZeroSyncInBackwardClipper"),
     "ZipSRState4Bit": (".state_subclass", "ZipSRState4Bit"),
     "attach_dual_paged_moe_hooks": (".moe_weight_hooks", "attach_dual_paged_moe_hooks"),
+    "build_zipsr_mp_policy_kwargs": (".mesh4d", "build_zipsr_mp_policy_kwargs"),
+    "clip_grad_norm_4d_mesh": (".mesh4d", "clip_grad_norm_4d_mesh"),
+    "compute_tensor_fnv64_xor_ref": (".replica_patrol", "compute_tensor_fnv64_xor_ref"),
+    "estimate_checkpoint_compression_vs_fp32": (
+        ".async_dcp",
+        "estimate_checkpoint_compression_vs_fp32",
+    ),
     "estimate_megatrain_vs_zipsr_host_ram": (
         ".layer_pager",
         "estimate_megatrain_vs_zipsr_host_ram",

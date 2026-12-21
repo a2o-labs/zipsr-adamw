@@ -40,18 +40,12 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from .._device import get_device_module, is_accelerator_tensor
+from .._dtensor import is_dtensor as _is_dtensor
+from .._dtensor import unwrap_local as _unwrap_local
 from .cpu_offload import CPUOffloadZipSR
 
 ClipMode = Literal["agc_row", "ema_norm", "per_param_norm", "none"]
 NonFinitePolicy = Literal["raise", "warn"]
-
-
-def _is_dtensor(t: Any) -> bool:
-    return hasattr(t, "device_mesh") and hasattr(t, "placements")
-
-
-def _unwrap_local(t: torch.Tensor) -> torch.Tensor:
-    return t.to_local() if hasattr(t, "to_local") else t
 
 
 def _is_partial_placement(pl: Any) -> bool:
@@ -103,7 +97,9 @@ class ZeroSyncInBackwardClipper:
     ) -> None:
         if clip_mode not in ("agc_row", "ema_norm", "per_param_norm", "none"):
             raise ValueError(f"Unsupported clip_mode={clip_mode!r}")
-        if clip_mode == "per_param_norm" and (per_param_clip_norm is None or float(per_param_clip_norm) <= 0.0):
+        if clip_mode == "per_param_norm" and (
+            per_param_clip_norm is None or float(per_param_clip_norm) <= 0.0
+        ):
             raise ValueError("clip_mode='per_param_norm' requires per_param_clip_norm > 0")
         self.clip_mode: ClipMode = clip_mode
         self.agc_clip_factor = float(agc_clip_factor)
@@ -113,7 +109,9 @@ class ZeroSyncInBackwardClipper:
         self.ema_clip_mult = float(ema_clip_mult)
         self.ema_warmup_steps = int(ema_warmup_steps)
         self.ema_min_norm = float(ema_min_norm)
-        self.per_param_clip_norm = float(per_param_clip_norm) if per_param_clip_norm is not None else None
+        self.per_param_clip_norm = (
+            float(per_param_clip_norm) if per_param_clip_norm is not None else None
+        )
 
     def _clip_agc_row(
         self,
@@ -127,7 +125,10 @@ class ZeroSyncInBackwardClipper:
             if self.agc_exempt_1d:
                 safe_g = torch.where(is_fin, g_local.detach(), torch.zeros_like(g_local))
                 return safe_g, is_fin
-            w_norm = torch.clamp(torch.linalg.vector_norm(w_local.detach().to(dtype=torch.float32), ord=2), min=self.agc_eps)
+            w_norm = torch.clamp(
+                torch.linalg.vector_norm(w_local.detach().to(dtype=torch.float32), ord=2),
+                min=self.agc_eps,
+            )
             max_norm = self.agc_clip_factor * w_norm
             scale = torch.clamp(max_norm / (g_norm + 1e-6), max=1.0)
             clipped = (g_f32 * scale).to(dtype=g_local.dtype)
@@ -135,7 +136,9 @@ class ZeroSyncInBackwardClipper:
 
         dims = tuple(range(1, g_local.ndim))
         w_norm_r = torch.clamp(
-            torch.linalg.vector_norm(w_local.detach().to(dtype=torch.float32), ord=2, dim=dims, keepdim=True),
+            torch.linalg.vector_norm(
+                w_local.detach().to(dtype=torch.float32), ord=2, dim=dims, keepdim=True
+            ),
             min=self.agc_eps,
         )
         g_norm_r = torch.linalg.vector_norm(g_f32, ord=2, dim=dims, keepdim=True)
@@ -174,7 +177,9 @@ class ZeroSyncInBackwardClipper:
         eff_ws = (
             int(world_size)
             if world_size is not None
-            else (int(dist.get_world_size()) if (dist.is_available() and dist.is_initialized()) else 1)
+            else (
+                int(dist.get_world_size()) if (dist.is_available() and dist.is_initialized()) else 1
+            )
         )
         opt_state["ema_world_size"] = eff_ws
 
@@ -240,7 +245,11 @@ class ZeroSyncInBackwardClipper:
 
 
 def _check_not_compiled(root_module: nn.Module) -> None:
-    if hasattr(torch, "compiler") and hasattr(torch.compiler, "is_compiling") and torch.compiler.is_compiling():
+    if (
+        hasattr(torch, "compiler")
+        and hasattr(torch.compiler, "is_compiling")
+        and torch.compiler.is_compiling()
+    ):
         raise RuntimeError(
             "FSDP2StepInBackwardController is incompatible with torch.compile / compiled_autograd "
             "because in-backward Triton weight mutation and sharded_param.grad=None violate AOTAutograd capture."
@@ -254,7 +263,9 @@ def _check_not_compiled(root_module: nn.Module) -> None:
                 "because in-backward Triton weight mutation and sharded_param.grad=None violate AOTAutograd capture."
             )
         eval_frame = getattr(dynamo_mod, "eval_frame", None)
-        opt_mod_cls = getattr(eval_frame, "OptimizedModule", None) if eval_frame is not None else None
+        opt_mod_cls = (
+            getattr(eval_frame, "OptimizedModule", None) if eval_frame is not None else None
+        )
         if opt_mod_cls is not None:
             if isinstance(root_module, opt_mod_cls) or any(
                 isinstance(m, opt_mod_cls) for m in root_module.modules()
@@ -326,7 +337,9 @@ class FSDP2StepInBackwardController:
         _check_not_compiled(root_module)
 
         # Guard #2: enabled GradScaler
-        opt_scaler = getattr(optimizer, "_grad_scaler", None) or getattr(_base_optimizer(optimizer), "_grad_scaler", None)
+        opt_scaler = getattr(optimizer, "_grad_scaler", None) or getattr(
+            _base_optimizer(optimizer), "_grad_scaler", None
+        )
         if _is_scaler_enabled(scaler) or _is_scaler_enabled(opt_scaler):
             raise ValueError(
                 "FSDP2 step_in_backward cannot be combined with an enabled GradScaler "
@@ -351,7 +364,9 @@ class FSDP2StepInBackwardController:
 
         # Guard #4: DDP
         ddp_cls = nn.parallel.DistributedDataParallel
-        if isinstance(root_module, ddp_cls) or any(isinstance(m, ddp_cls) for m in root_module.modules()):
+        if isinstance(root_module, ddp_cls) or any(
+            isinstance(m, ddp_cls) for m in root_module.modules()
+        ):
             raise ValueError(
                 "DDP fires post_accumulate_grad_hook before bucket all-reduce. "
                 "Use FSDP2 (fully_shard) or DDPTransientFP32GradController without step_in_backward."
@@ -399,7 +414,9 @@ class FSDP2StepInBackwardController:
             dist.is_available()
             and dist.is_initialized()
             and dist.get_backend(group=self.process_group) == "gloo"
-            and not (torch.cuda.is_available() or (hasattr(torch, "xpu") and torch.xpu.is_available()))
+            and not (
+                torch.cuda.is_available() or (hasattr(torch, "xpu") and torch.xpu.is_available())
+            )
         )
         if isinstance(optimizer, CPUOffloadZipSR) and has_cpu_params and not is_pure_cpu_gloo:
             raise ValueError(
@@ -416,7 +433,12 @@ class FSDP2StepInBackwardController:
         # Guard #10: state_format != "subclass" on DTensor
         base_opt = base_opt_pre
         has_dtensor = any(_is_dtensor(p) for p in self._all_params)
-        if has_dtensor and dist.is_available() and dist.is_initialized() and dist.get_world_size(group=self.process_group) > 1:
+        if (
+            has_dtensor
+            and dist.is_available()
+            and dist.is_initialized()
+            and dist.get_world_size(group=self.process_group) > 1
+        ):
             non_dt = [p for p in self._all_params if not _is_dtensor(p)]
             if non_dt:
                 raise ValueError(
@@ -443,7 +465,10 @@ class FSDP2StepInBackwardController:
             mode_p: ClipMode = self.clipper.clip_mode
             if mode_p == "agc_row" and _is_dtensor(p):
                 if _unwrap_local(p).ndim < 2 and not self.clipper.agc_exempt_1d:
-                    has_shard0 = any(getattr(pl, "dim", None) == 0 and type(pl).__name__ == "Shard" for pl in p.placements)  # type: ignore[attr-defined]
+                    has_shard0 = any(
+                        getattr(pl, "dim", None) == 0 and type(pl).__name__ == "Shard"
+                        for pl in p.placements
+                    )  # type: ignore[attr-defined]
                     if has_shard0:
                         if self.strict_shard_invariant:
                             raise ValueError(
@@ -524,7 +549,9 @@ class FSDP2StepInBackwardController:
         dev = p_loc.device
         mode_p = self._param_clip_mode.get(pid, self.clipper.clip_mode)
 
-        use_separate_stream = isinstance(self.optimizer, CPUOffloadZipSR) and is_accelerator_tensor(p_loc)
+        use_separate_stream = isinstance(self.optimizer, CPUOffloadZipSR) and is_accelerator_tensor(
+            p_loc
+        )
         # Compute per-param Shard(0) degree (supports 2D HSDP (Replicate, Shard(0))).
         eff_ws = 1
         if _is_dtensor(sharded_param):
@@ -596,7 +623,9 @@ class FSDP2StepInBackwardController:
             if id(p) in self._tied_param_ids:
                 continue
             if hasattr(p, "register_post_accumulate_grad_hook"):
-                self._hook_handles.append(p.register_post_accumulate_grad_hook(self._make_fsdp2_hook(p)))
+                self._hook_handles.append(
+                    p.register_post_accumulate_grad_hook(self._make_fsdp2_hook(p))
+                )
 
     def remove_hooks(self) -> None:
         for h in self._hook_handles:
@@ -608,7 +637,9 @@ class FSDP2StepInBackwardController:
         """Toggle FSDP2 `set_requires_gradient_sync` and hook stepping across `grad_accum`."""
         ms_i = int(microstep_idx)
         if not (0 <= ms_i < self.grad_accum):
-            raise ValueError(f"microstep_idx must be in [0, {self.grad_accum}), got {microstep_idx}")
+            raise ValueError(
+                f"microstep_idx must be in [0, {self.grad_accum}), got {microstep_idx}"
+            )
         is_final = ms_i == (self.grad_accum - 1)
         if is_final and self._awaiting_finish_step:
             raise RuntimeError(
@@ -674,7 +705,11 @@ class FSDP2StepInBackwardController:
             global_nonfinite = 0
             if self._local_nonfinite_count is not None:
                 cnt_buf = self._local_nonfinite_count.clone()
-                if dist.is_available() and dist.is_initialized() and dist.get_world_size(group=self.process_group) > 1:
+                if (
+                    dist.is_available()
+                    and dist.is_initialized()
+                    and dist.get_world_size(group=self.process_group) > 1
+                ):
                     dist.all_reduce(cnt_buf, op=dist.ReduceOp.MAX, group=self.process_group)
                 global_nonfinite = int(cnt_buf.item())
                 self._local_nonfinite_count.zero_()
@@ -682,6 +717,18 @@ class FSDP2StepInBackwardController:
             stepped_count = len(self._stepped_this_iter)
             self._stepped_this_iter.clear()
             self._step_enabled = False
+            base_opt = getattr(self.optimizer, "base_optimizer", self.optimizer)
+            if hasattr(self.optimizer, "_global_step"):
+                self.optimizer._global_step = int(getattr(self.optimizer, "_global_step", 0)) + 1
+            if base_opt is not self.optimizer and hasattr(base_opt, "_global_step"):
+                base_opt._global_step = int(getattr(base_opt, "_global_step", 0)) + 1
+            if stepped_count > 0:
+                from ..monitor import finish_opt_monitor
+
+                finish_opt_monitor(
+                    base_opt,
+                    fallback_monitor=getattr(self.optimizer, "monitor", None),
+                )
 
             lingering = [p for p in self._all_params if p.grad is not None]
             if lingering:
@@ -710,6 +757,13 @@ class FSDP2StepInBackwardController:
             self._step_enabled = False
             self._awaiting_finish_step = False
             self._stepped_this_iter.clear()
+            base_opt_fin = getattr(self.optimizer, "base_optimizer", self.optimizer)
+            if hasattr(base_opt_fin, "_monitor_step_begun"):
+                base_opt_fin._monitor_step_begun = False
+            if base_opt_fin is not self.optimizer and hasattr(
+                self.optimizer, "_monitor_step_begun"
+            ):
+                self.optimizer._monitor_step_begun = False
 
 
 def validate_or_rescale_ema_norm_for_world_size(
@@ -734,21 +788,22 @@ def validate_or_rescale_ema_norm_for_world_size(
 
     meta = state_dict.get("zipsr_meta")
     state_map = state_dict.get("state", {})
-    has_ema = any(
-        isinstance(st, dict) and "ema_grad_norm" in st
-        for st in state_map.values()
-    )
+    has_ema = any(isinstance(st, dict) and "ema_grad_norm" in st for st in state_map.values())
     if not has_ema:
         return state_dict
 
     recorded_ws: int | None = None
     if isinstance(meta, dict) and meta.get("ema_world_size") is not None:
         recorded_ws = int(meta["ema_world_size"])
-    per_param_ws = sorted({
-        int(st["ema_world_size"])
-        for st in state_map.values()
-        if isinstance(st, dict) and "ema_grad_norm" in st and st.get("ema_world_size") is not None
-    })
+    per_param_ws = sorted(
+        {
+            int(st["ema_world_size"])
+            for st in state_map.values()
+            if isinstance(st, dict)
+            and "ema_grad_norm" in st
+            and st.get("ema_world_size") is not None
+        }
+    )
     if recorded_ws is None and len(per_param_ws) == 1:
         recorded_ws = per_param_ws[0]
 

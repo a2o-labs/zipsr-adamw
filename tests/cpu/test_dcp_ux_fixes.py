@@ -122,7 +122,9 @@ def test_zipsr_state_4bit_constant_pad_nd_lossless_and_fallback() -> None:
         assert torch.all(deq[95:] == 0.0)
 
     # Non-zero / non-aligned fallback paths
-    s_small = ZipSRState4Bit.from_float(torch.randn(8, 64), kind="nf4", block_size=128, dtype=torch.float32)
+    s_small = ZipSRState4Bit.from_float(
+        torch.randn(8, 64), kind="nf4", block_size=128, dtype=torch.float32
+    )
     p_nz = F.pad(s_small, (0, 0, 0, 2), mode="constant", value=1.0)
     assert isinstance(p_nz, ZipSRState4Bit) and tuple(p_nz.shape) == (10, 64)
     p_odd = F.pad(s_small, (0, 1, 0, 0), mode="constant", value=0.0)
@@ -132,17 +134,30 @@ def test_zipsr_state_4bit_constant_pad_nd_lossless_and_fallback() -> None:
 def _uneven_full_tensor_worker(rank: int, world_size: int, port: int, q: mp.Queue) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["HIP_VISIBLE_DEVICES"] = ""
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size)
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
+    )
     try:
         mesh = init_device_mesh("cpu", (world_size,))
         torch.manual_seed(99)
         full_w = torch.randn(191, 128, dtype=torch.float32)
         dt_w = distribute_tensor(full_w, mesh, [Shard(0)])
-        local_sub = ZipSRState4Bit.from_float(dt_w.to_local(), kind="nf4", block_size=128, dtype=torch.float32)
-        dt_sub = DTensor.from_local(local_sub, mesh, [Shard(0)], run_check=False, shape=dt_w.shape, stride=dt_w.stride())
+        local_sub = ZipSRState4Bit.from_float(
+            dt_w.to_local(), kind="nf4", block_size=128, dtype=torch.float32
+        )
+        dt_sub = DTensor.from_local(
+            local_sub, mesh, [Shard(0)], run_check=False, shape=dt_w.shape, stride=dt_w.stride()
+        )
         gathered = dt_sub.full_tensor()
         g_loc = gathered.to_local() if hasattr(gathered, "to_local") else gathered
-        q.put((rank, tuple(dt_w.to_local().shape), tuple(g_loc.shape), isinstance(g_loc, ZipSRState4Bit)))
+        q.put(
+            (
+                rank,
+                tuple(dt_w.to_local().shape),
+                tuple(g_loc.shape),
+                isinstance(g_loc, ZipSRState4Bit),
+            )
+        )
     finally:
         dist.destroy_process_group()
 

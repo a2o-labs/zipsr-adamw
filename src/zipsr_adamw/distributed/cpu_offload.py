@@ -42,7 +42,8 @@ from .._device import (
     safe_pin_memory,
     wrap_host_tensor_for_dtensor,
 )
-from ..optim import ZipSRAdamW, _unwrap_local
+from .._dtensor import unwrap_local as _unwrap_local
+from ..optim import ZipSRAdamW
 from .state_subclass import ZipSRState4Bit
 
 SLAB_ALIGNMENT_BYTES: int = 4096
@@ -90,7 +91,9 @@ class _AlignedSlabSlot:
         if device.type == "cpu" and pin_memory:
             # Pin BEFORE computing alignment slice so data_ptr() reflects the pinned allocation.
             raw = safe_pin_memory(raw, device=pin_target_device, enabled=True)
-        offset = (SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)) % SLAB_ALIGNMENT_BYTES
+        offset = (
+            SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)
+        ) % SLAB_ALIGNMENT_BYTES
         self.raw: torch.Tensor = raw
         self.buf: torch.Tensor = raw[offset : offset + req]
         self.cap_bytes: int = req
@@ -156,7 +159,9 @@ class _AlignedSlabPool:
 
     def __init__(self, *, prefetch_depth: int = 2) -> None:
         self.n_slots: int = max(2, int(prefetch_depth))
-        self._rings: dict[tuple[str, int], list[tuple[_AlignedSlabSlot, _AlignedSlabSlot | None]]] = {}
+        self._rings: dict[
+            tuple[str, int], list[tuple[_AlignedSlabSlot, _AlignedSlabSlot | None]]
+        ] = {}
         self._next_idx: dict[tuple[str, int], int] = {}
 
     @staticmethod
@@ -200,9 +205,16 @@ class _AlignedSlabPool:
             ring = []
             for _ in range(self.n_slots):
                 h_slot = _AlignedSlabSlot(
-                    req, torch.device("cpu"), pin_memory=use_pin_memory, pin_target_device=pin_target
+                    req,
+                    torch.device("cpu"),
+                    pin_memory=use_pin_memory,
+                    pin_target_device=pin_target,
                 )
-                d_slot = _AlignedSlabSlot(req, device) if (need_device and device.type != "cpu") else None
+                d_slot = (
+                    _AlignedSlabSlot(req, device)
+                    if (need_device and device.type != "cpu")
+                    else None
+                )
                 ring.append((h_slot, d_slot))
             self._rings[key] = ring
             self._next_idx[key] = 0
@@ -213,7 +225,9 @@ class _AlignedSlabPool:
                 # Never reallocate or orphan a slot currently held by an unconsumed prefetch!
                 continue
             need_h = h_slot.cap_bytes < req
-            need_d = need_device and device.type != "cpu" and (d_slot is None or d_slot.cap_bytes < req)
+            need_d = (
+                need_device and device.type != "cpu" and (d_slot is None or d_slot.cap_bytes < req)
+            )
             if need_h or need_d:
                 h_slot.wait_and_drain()
                 if d_slot is not None:
@@ -276,7 +290,9 @@ class _AlignedSlabPool:
             h_new = _AlignedSlabSlot(
                 req, torch.device("cpu"), pin_memory=use_pin_memory, pin_target_device=pin_target
             )
-            d_new = _AlignedSlabSlot(req, device) if (need_device and device.type != "cpu") else None
+            d_new = (
+                _AlignedSlabSlot(req, device) if (need_device and device.type != "cpu") else None
+            )
             chosen = len(ring)
             ring.append((h_new, d_new))
             self._next_idx[key] = (chosen + 1) % len(ring)
@@ -291,7 +307,9 @@ class _AlignedSlabPool:
             d_slot.reset()
         return idx, h_slot, d_slot
 
-    def get_slot(self, device: torch.device, slot_idx: int) -> tuple[_AlignedSlabSlot, _AlignedSlabSlot | None] | None:
+    def get_slot(
+        self, device: torch.device, slot_idx: int
+    ) -> tuple[_AlignedSlabSlot, _AlignedSlabSlot | None] | None:
         key = self._dev_key(device)
         ring = self._rings.get(key)
         if ring is None:
@@ -375,13 +393,21 @@ def _state_item_to_host(
             block_size=val.block_size,
             dtype=val.dtype,
         )
-        if ref_param is not None and hasattr(ref_param, "device_mesh") and hasattr(ref_param, "placements"):
+        if (
+            ref_param is not None
+            and hasattr(ref_param, "device_mesh")
+            and hasattr(ref_param, "placements")
+        ):
             return wrap_host_tensor_for_dtensor(sub_cpu, ref_param, global_shape=global_shape)
         return sub_cpu
     if isinstance(val, torch.Tensor):
         v_loc = _unwrap_local(val)
         if isinstance(v_loc, ZipSRState4Bit):
-            dst_loc = _unwrap_local(dst_existing) if isinstance(dst_existing, torch.Tensor) else dst_existing
+            dst_loc = (
+                _unwrap_local(dst_existing)
+                if isinstance(dst_existing, torch.Tensor)
+                else dst_existing
+            )
             if isinstance(dst_loc, ZipSRState4Bit) and dst_loc._shape == v_loc._shape:
                 nb_c = is_accelerator_tensor(v_loc.codes) and dst_loc.codes.is_pinned()
                 nb_s = is_accelerator_tensor(v_loc.scale) and dst_loc.scale.is_pinned()
@@ -408,7 +434,11 @@ def _state_item_to_host(
             use_pin_memory=use_pin_memory,
             target_device=target_device,
         )
-        if ref_param is not None and hasattr(ref_param, "device_mesh") and hasattr(ref_param, "placements"):
+        if (
+            ref_param is not None
+            and hasattr(ref_param, "device_mesh")
+            and hasattr(ref_param, "placements")
+        ):
             return wrap_host_tensor_for_dtensor(cpu_t, ref_param, global_shape=global_shape)
         return cpu_t
     return val
@@ -421,7 +451,9 @@ def _dtensor_global_shape_for_key(
     *,
     is_moe_st: bool = False,
 ) -> tuple[int, ...] | None:
-    if ref_param is None or not (hasattr(ref_param, "device_mesh") and hasattr(ref_param, "placements")):
+    if ref_param is None or not (
+        hasattr(ref_param, "device_mesh") and hasattr(ref_param, "placements")
+    ):
         return None
     if key in ("step", "ema_grad_norm", "ema_norm_step", "ema_world_size"):
         return None
@@ -564,7 +596,9 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         self.host_state: dict[torch.Tensor, dict[str, Any]] = {}
         self._copy_streams: dict[tuple[str, int], list[Any]] = {}
         self._slab_pool = _AlignedSlabPool(prefetch_depth=max(2, self.prefetch_depth))
-        self._prefetched_params: dict[int, tuple[torch.device, int, dict[str, Any], dict[str, Any], Any]] = {}
+        self._prefetched_params: dict[
+            int, tuple[torch.device, int, dict[str, Any], dict[str, Any], Any]
+        ] = {}
 
         # Offload any pre-existing state on the wrapped optimizer immediately.
         if self.base_optimizer.state:
@@ -634,16 +668,25 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         self.flush_async()
         self._slab_pool.clear()
 
-    def _ensure_host_state(self, p: torch.Tensor, group: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def _ensure_host_state(
+        self, p: torch.Tensor, group: dict[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
         """Ensure host state exists for `p`; preserves CPU-mirror `DTensor` wrapping."""
         host_st = self.host_state.get(p)
-        if host_st is not None and ("step" in host_st or "exp_avg" in host_st or "m_q" in host_st or "expert_steps" in host_st):
+        if host_st is not None and (
+            "step" in host_st
+            or "exp_avg" in host_st
+            or "m_q" in host_st
+            or "expert_steps" in host_st
+        ):
             return host_st, False
         p_local = _unwrap_local(p)
         use_fp32 = self.base_optimizer._should_use_fp32_state(p, group)
         capturable = bool(group.get("capturable", self.base_optimizer.capturable))
         # Materialize directly on CPU host RAM (never allocating persistent GPU state).
-        p_cpu_view = p_local if p_local.device.type == "cpu" else torch.empty_like(p_local, device="cpu")
+        p_cpu_view = (
+            p_local if p_local.device.type == "cpu" else torch.empty_like(p_local, device="cpu")
+        )
         raw_st = self.base_optimizer._init_param_state(
             p_cpu_view, group, use_fp32_state=use_fp32, capturable=capturable
         )
@@ -656,7 +699,11 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         if host_st is not None:
             for ek, ev in host_st.items():
                 if ek not in new_host:
-                    new_host[ek] = _unwrap_local(ev).detach().to(device="cpu").clone() if isinstance(ev, torch.Tensor) else ev
+                    new_host[ek] = (
+                        _unwrap_local(ev).detach().to(device="cpu").clone()
+                        if isinstance(ev, torch.Tensor)
+                        else ev
+                    )
         self.host_state[p] = new_host
         return new_host, True
 
@@ -672,7 +719,16 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         *,
         slot_idx: int | None = None,
         capturable: bool,
-    ) -> tuple[int, _AlignedSlabSlot, _AlignedSlabSlot, dict[str, Any], list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor]]] | None:
+    ) -> (
+        tuple[
+            int,
+            _AlignedSlabSlot,
+            _AlignedSlabSlot,
+            dict[str, Any],
+            list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor]],
+        ]
+        | None
+    ):
         """Pack plain tensor state entries into one 4KB-aligned contiguous slab slot."""
         keys_and_tensors: list[tuple[str, torch.Tensor]] = []
         for k, v in host_st.items():
@@ -715,7 +771,9 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         for k, v in host_st.items():
             if k == "step":
                 if isinstance(v, torch.Tensor):
-                    dev_st[k] = v.to(device=device, dtype=torch.float32, non_blocking=True).reshape(())
+                    dev_st[k] = v.to(device=device, dtype=torch.float32, non_blocking=True).reshape(
+                        ()
+                    )
                 elif capturable:
                     dev_st[k] = torch.tensor(float(v), dtype=torch.float32, device=device)
                 else:
@@ -783,11 +841,20 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
 
     def _step_params_device(
         self,
-        work_items: list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]],
+        work_items: list[
+            tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+        ],
     ) -> None:
         if not work_items:
             return
-        by_device: dict[tuple[str, int | None], list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]]] = {}
+        by_device: dict[
+            tuple[str, int | None],
+            list[
+                tuple[
+                    dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None
+                ]
+            ],
+        ] = {}
         for item in work_items:
             d = _unwrap_local(item[3]).device
             by_device.setdefault((d.type, d.index), []).append(item)
@@ -818,7 +885,10 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
                 if newly_init and not capturable and self._group_lr_is_zero(group):
                     continue
                 packed = self._pack_tensor_state_to_slab(
-                    host_st, p_dev, slot_idx=slot_i if self.double_buffer else 0, capturable=capturable
+                    host_st,
+                    p_dev,
+                    slot_idx=slot_i if self.double_buffer else 0,
+                    capturable=capturable,
                 )
                 if packed is None:
                     # Subclass ZipSRState4Bit fallback (keeps existing DTensor/subclass semantics).
@@ -892,7 +962,11 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
                     for _k, t_host, h_view, _dv in _tr:
                         t_host.copy_(h_view)
                     if _sv is not None:
-                        _hst["step"] = _sv.detach().to(device="cpu").clone() if isinstance(_sv, torch.Tensor) else int(_sv)
+                        _hst["step"] = (
+                            _sv.detach().to(device="cpu").clone()
+                            if isinstance(_sv, torch.Tensor)
+                            else int(_sv)
+                        )
                     for ek, ev in _ex.items():
                         _hst[ek] = (
                             _unwrap_local(ev).detach().to(device="cpu").clone()
@@ -922,15 +996,26 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         if info is None:
             return
         group, local_idx, global_idx = info
-        g = grad_override if grad_override is not None else self._transient_grad_overrides.get(id(param), param.grad)
+        g = (
+            grad_override
+            if grad_override is not None
+            else self._transient_grad_overrides.get(id(param), param.grad)
+        )
         if g is None:
             return
         with torch.no_grad():
             if is_accelerator_tensor(_unwrap_local(param)):
-                self._step_params_device([(group, local_idx, global_idx, param, grad_override, lr_scale)])
+                self._step_params_device(
+                    [(group, local_idx, global_idx, param, grad_override, lr_scale)]
+                )
             else:
                 self._step_param_cpu(
-                    param, group, local_idx, global_idx, grad_override=grad_override, lr_scale=lr_scale
+                    param,
+                    group,
+                    local_idx,
+                    global_idx,
+                    grad_override=grad_override,
+                    lr_scale=lr_scale,
                 )
 
     def step(
@@ -959,7 +1044,9 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
             return loss
 
         cpu_items: list[tuple[dict[str, Any], int, int, torch.Tensor]] = []
-        dev_items: list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
+        dev_items: list[
+            tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+        ] = []
         with torch.no_grad():
             global_idx = 0
             for group in self.base_optimizer.param_groups:
@@ -1087,7 +1174,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         """Analytical device vs host memory estimate for `n_params` (e.g., 7B class)."""
         wt_bytes = float(n_params) * float(weight_bpp)
         st_bytes = float(n_params) * float(state_bpp)
-        gib = 1024.0 ** 3
+        gib = 1024.0**3
         return {
             "n_params": float(n_params),
             "weight_device_gib": wt_bytes / gib,

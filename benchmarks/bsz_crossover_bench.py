@@ -37,9 +37,27 @@ from zipsr_adamw import build_zipsr_adamw
 from zipsr_adamw.losses import chunked_linear_cross_entropy
 
 _PRESETS: dict[str, dict[str, int]] = {
-    "3.5b": {"vocab_size": 32000, "hidden_size": 3072, "intermediate_size": 8192, "num_layers": 28, "num_heads": 24},
-    "6.7b": {"vocab_size": 32000, "hidden_size": 4096, "intermediate_size": 11008, "num_layers": 32, "num_heads": 32},
-    "tiny": {"vocab_size": 2048, "hidden_size": 256, "intermediate_size": 688, "num_layers": 2, "num_heads": 4},
+    "3.5b": {
+        "vocab_size": 32000,
+        "hidden_size": 3072,
+        "intermediate_size": 8192,
+        "num_layers": 28,
+        "num_heads": 24,
+    },
+    "6.7b": {
+        "vocab_size": 32000,
+        "hidden_size": 4096,
+        "intermediate_size": 11008,
+        "num_layers": 32,
+        "num_heads": 32,
+    },
+    "tiny": {
+        "vocab_size": 2048,
+        "hidden_size": 256,
+        "intermediate_size": 688,
+        "num_layers": 2,
+        "num_heads": 4,
+    },
 }
 
 
@@ -51,7 +69,9 @@ class _RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         xf = x.float()
-        return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
+        return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(
+            x.dtype
+        ) * self.weight
 
 
 class _LlamaBlock(nn.Module):
@@ -87,7 +107,10 @@ class _ModernLlamaBench(nn.Module):
         self.grad_ckpt = bool(grad_ckpt)
         self.embed_tokens = nn.Embedding(cfg["vocab_size"], cfg["hidden_size"])
         self.layers = nn.ModuleList(
-            [_LlamaBlock(cfg["hidden_size"], cfg["intermediate_size"], cfg["num_heads"]) for _ in range(cfg["num_layers"])]
+            [
+                _LlamaBlock(cfg["hidden_size"], cfg["intermediate_size"], cfg["num_heads"])
+                for _ in range(cfg["num_layers"])
+            ]
         )
         self.norm = _RMSNorm(cfg["hidden_size"])
         self.lm_head = nn.Linear(cfg["hidden_size"], cfg["vocab_size"], bias=False)
@@ -118,16 +141,18 @@ def _reset_peak(device: torch.device) -> None:
 
 def _peak_gib(device: torch.device) -> float:
     if device.type == "cuda":
-        return float(torch.cuda.max_memory_allocated(device)) / float(1024 ** 3)
+        return float(torch.cuda.max_memory_allocated(device)) / float(1024**3)
     if device.type == "xpu" and hasattr(torch, "xpu"):
-        return float(torch.xpu.max_memory_allocated(device)) / float(1024 ** 3)
+        return float(torch.xpu.max_memory_allocated(device)) / float(1024**3)
     return 0.0
 
 
 def _build_optimizer(kind: str, model: nn.Module, *, lr: float, device: torch.device) -> Any:
     if kind == "adamw_fused":
         use_fused = device.type == "cuda"
-        return torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.1, fused=use_fused)
+        return torch.optim.AdamW(
+            model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.1, fused=use_fused
+        )
     if kind == "zipsr":
         bundle = build_zipsr_adamw(
             model,
@@ -167,7 +192,12 @@ def _run_cell(
         model = _ModernLlamaBench(cfg, grad_ckpt=grad_ckpt).to(device=device, dtype=dtype)
         opt = _build_optimizer(opt_kind, model, lr=lr, device=device)
         if opt is None:
-            return {"status": "SKIPPED_NOT_INSTALLED", "optimizer": opt_kind, "bsz": batch_size, "grad_ckpt": grad_ckpt}
+            return {
+                "status": "SKIPPED_NOT_INSTALLED",
+                "optimizer": opt_kind,
+                "bsz": batch_size,
+                "grad_ckpt": grad_ckpt,
+            }
         n_params = sum(p.numel() for p in model.parameters())
         _sync(device)
         _reset_peak(device)
@@ -181,10 +211,14 @@ def _run_cell(
             if use_ac:
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                     h = model.forward_hidden(x)
-                    loss = chunked_linear_cross_entropy(h, model.lm_head, labels=x, shift_labels=True, chunk_size=chunk_size)
+                    loss = chunked_linear_cross_entropy(
+                        h, model.lm_head, labels=x, shift_labels=True, chunk_size=chunk_size
+                    )
             else:
                 h = model.forward_hidden(x)
-                loss = chunked_linear_cross_entropy(h, model.lm_head, labels=x, shift_labels=True, chunk_size=chunk_size)
+                loss = chunked_linear_cross_entropy(
+                    h, model.lm_head, labels=x, shift_labels=True, chunk_size=chunk_size
+                )
             loss.backward()
             _sync(device)
             to0 = time.perf_counter()
@@ -209,23 +243,48 @@ def _run_cell(
             "opt_step_ms_median": round(med_opt, 3),
             "tok_per_s": round(toks_per_s, 1),
             "peak_gib": round(_peak_gib(device), 3),
-            "loss_last": round(float(loss.detach().float().item()), 6) if math.isfinite(float(loss.detach().float().item())) else "nan",
+            "loss_last": round(float(loss.detach().float().item()), 6)
+            if math.isfinite(float(loss.detach().float().item()))
+            else "nan",
         }
     except torch.OutOfMemoryError:
-        return {"status": "OOM", "optimizer": opt_kind, "bsz": batch_size, "seq_len": seq_len, "grad_ckpt": grad_ckpt}
+        return {
+            "status": "OOM",
+            "optimizer": opt_kind,
+            "bsz": batch_size,
+            "seq_len": seq_len,
+            "grad_ckpt": grad_ckpt,
+        }
     finally:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Small-batch vs. large-batch crossover benchmark for ZipSR-AdamW.")
-    parser.add_argument("--preset", choices=sorted(_PRESETS.keys()), default="3.5b", help="Model size preset (default: 3.5b).")
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu", help="Target device (cuda/xpu/cpu).")
-    parser.add_argument("--batch-sizes", default="1,4,16,64", help="Comma-separated micro-batch sizes.")
+    parser = argparse.ArgumentParser(
+        description="Small-batch vs. large-batch crossover benchmark for ZipSR-AdamW."
+    )
+    parser.add_argument(
+        "--preset",
+        choices=sorted(_PRESETS.keys()),
+        default="3.5b",
+        help="Model size preset (default: 3.5b).",
+    )
+    parser.add_argument(
+        "--device",
+        default="cuda" if torch.cuda.is_available() else "cpu",
+        help="Target device (cuda/xpu/cpu).",
+    )
+    parser.add_argument(
+        "--batch-sizes", default="1,4,16,64", help="Comma-separated micro-batch sizes."
+    )
     parser.add_argument("--seq-len", type=int, default=512, help="Sequence length per sample.")
-    parser.add_argument("--grad-ckpt", default="false,true", help="Comma-separated booleans (false,true).")
-    parser.add_argument("--optimizers", default="adamw_fused,zipsr,torchao_4bit", help="Comma-separated optimizers.")
+    parser.add_argument(
+        "--grad-ckpt", default="false,true", help="Comma-separated booleans (false,true)."
+    )
+    parser.add_argument(
+        "--optimizers", default="adamw_fused,zipsr,torchao_4bit", help="Comma-separated optimizers."
+    )
     parser.add_argument("--warmup", type=int, default=2, help="Warmup steps per cell.")
     parser.add_argument("--steps", type=int, default=5, help="Measured steps per cell.")
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate.")
@@ -236,7 +295,9 @@ def main() -> None:
     cfg = _PRESETS[args.preset]
     device = torch.device(args.device)
     bszs = [int(x.strip()) for x in args.batch_sizes.split(",") if x.strip()]
-    ckpts = [x.strip().lower() in ("1", "true", "yes") for x in args.grad_ckpt.split(",") if x.strip()]
+    ckpts = [
+        x.strip().lower() in ("1", "true", "yes") for x in args.grad_ckpt.split(",") if x.strip()
+    ]
     opts = [x.strip() for x in args.optimizers.split(",") if x.strip()]
 
     results: list[dict[str, Any]] = []

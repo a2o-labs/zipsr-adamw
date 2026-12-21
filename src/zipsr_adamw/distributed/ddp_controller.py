@@ -170,7 +170,9 @@ class DDPTransientFP32GradController:
 
         return _hook
 
-    def _compute_param_offsets(self, bucket: dist.GradBucket) -> list[tuple[nn.Parameter, int, int]]:
+    def _compute_param_offsets(
+        self, bucket: dist.GradBucket
+    ) -> list[tuple[nn.Parameter, int, int]]:
         """Resolve exact parameter slices inside `bucket.buffer()` via `bucket.gradients()`.
 
         Handles `gradient_as_bucket_view=True` alignment padding without assuming unpadded packing.
@@ -231,7 +233,9 @@ class DDPTransientFP32GradController:
             prior = self._fp32_grads.get(pid)
             if prior is not None:
                 fp32_buf[start:end].add_(prior.reshape(-1).to(device=fp32_buf.device))
-            local_active.append(1 if (pid in self._touched_ids or pid in self._sync_active_ids) else 0)
+            local_active.append(
+                1 if (pid in self._touched_ids or pid in self._sync_active_ids) else 0
+            )
 
         if world_size > 1:
             fp32_buf.div_(float(world_size))
@@ -240,7 +244,9 @@ class DDPTransientFP32GradController:
                 # during no_sync() are stepped identically on ALL ranks, while truly unused params
                 # (flag=0 everywhere) remain grad=None with zero state and zero decay (P1-03).
                 flags = torch.tensor(local_active, dtype=torch.int32, device=fp32_buf.device)
-                dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.process_group, async_op=False)
+                dist.all_reduce(
+                    flags, op=dist.ReduceOp.MAX, group=self.process_group, async_op=False
+                )
                 active_mask = [bool(v) for v in flags.tolist()]
             else:
                 active_mask = []
@@ -251,7 +257,9 @@ class DDPTransientFP32GradController:
         dev_mod = get_device_module(fp32_buf.device) if is_acc else None
         launch_stream = dev_mod.current_stream(fp32_buf.device) if dev_mod is not None else None
 
-        def _store_and_return(reduced_tensor: torch.Tensor, *, record_event: bool = False) -> torch.Tensor:
+        def _store_and_return(
+            reduced_tensor: torch.Tensor, *, record_event: bool = False
+        ) -> torch.Tensor:
             if record_event and is_accelerator_tensor(reduced_tensor) and launch_stream is not None:
                 r_mod = get_device_module(reduced_tensor.device)
                 with r_mod.stream(launch_stream):
@@ -279,9 +287,7 @@ class DDPTransientFP32GradController:
             return raw_buf
 
         if _is_compiling() and world_size > 1 and hasattr(dist, "_functional_collectives"):
-            reduced = dist._functional_collectives.all_reduce(
-                fp32_buf, "sum", self.process_group
-            )
+            reduced = dist._functional_collectives.all_reduce(fp32_buf, "sum", self.process_group)
             fut: torch.futures.Future = torch.futures.Future()
             fut.set_result(_store_and_return(reduced))
             return fut
@@ -305,7 +311,11 @@ class DDPTransientFP32GradController:
 
     def sync_into_params(self) -> int:
         """Install accumulated FP32 gradients without violating BF16 `p.grad` dtype checks."""
-        overrides = getattr(self.optimizer, "_transient_grad_overrides", None) if self.optimizer is not None else None
+        overrides = (
+            getattr(self.optimizer, "_transient_grad_overrides", None)
+            if self.optimizer is not None
+            else None
+        )
         count = 0
         for pid in sorted(self._touched_ids):
             p = self._params_by_id.get(pid)
@@ -326,9 +336,7 @@ class DDPTransientFP32GradController:
         if norm_cap is None:
             return None
         touched_grads = [
-            self._fp32_grads[pid]
-            for pid in self._touched_ids
-            if pid in self._fp32_grads
+            self._fp32_grads[pid] for pid in self._touched_ids if pid in self._fp32_grads
         ]
         if not touched_grads:
             return None
@@ -347,7 +355,11 @@ class DDPTransientFP32GradController:
         self._sync_active_ids.clear()
         self._synced_param_ids.clear()
         self._pending_events.clear()
-        overrides = getattr(self.optimizer, "_transient_grad_overrides", None) if self.optimizer is not None else None
+        overrides = (
+            getattr(self.optimizer, "_transient_grad_overrides", None)
+            if self.optimizer is not None
+            else None
+        )
         if isinstance(overrides, dict):
             overrides.clear()
         if clear_native_grads:

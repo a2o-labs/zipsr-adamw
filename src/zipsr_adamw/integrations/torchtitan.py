@@ -162,6 +162,35 @@ class ZipSRTitanOptimizer(ZipSRAdamW):
                         p, g, use_fp32_state=use_fp32, capturable=cap
                     )
 
+    def clip_grad_norm_4d(
+        self,
+        max_norm: float,
+        *,
+        norm_type: float = 2.0,
+        pp_mesh: Any | None = None,
+        foreach: bool | None = True,
+        error_if_nonfinite: bool = False,
+    ) -> torch.Tensor:
+        """Clip gradients across `HSDP + TP + EP + PP` meshes without replica double-counting."""
+        from ..distributed.mesh4d import clip_grad_norm_4d_mesh
+
+        params = [p for g in self.param_groups for p in g["params"]]
+        return clip_grad_norm_4d_mesh(
+            params,
+            max_norm,
+            norm_type=norm_type,
+            pp_mesh=pp_mesh,
+            foreach=foreach,
+            error_if_nonfinite=error_if_nonfinite,
+        )
+
+
+def clip_grad_norm_4d_mesh(*args: Any, **kwargs: Any) -> torch.Tensor:
+    """Lazy forwarding helper exposing `distributed.mesh4d.clip_grad_norm_4d_mesh`."""
+    from ..distributed.mesh4d import clip_grad_norm_4d_mesh as _impl
+
+    return _impl(*args, **kwargs)
+
 
 def match_titan_param_group(
     model: torch.nn.Module,
@@ -174,9 +203,7 @@ def match_titan_param_group(
     """
     regex = re.compile(config.pattern)
     matched_ids = {
-        id(p)
-        for name, p in model.named_parameters()
-        if p.requires_grad and regex.search(name)
+        id(p) for name, p in model.named_parameters() if p.requires_grad and regex.search(name)
     }
     if not matched_ids:
         raise ValueError(f"ZipSRTitanConfig pattern {config.pattern!r} matched 0 parameters.")

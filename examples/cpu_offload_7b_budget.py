@@ -36,7 +36,9 @@ def main() -> None:
         nn.SiLU(),
         nn.Linear(128, 128, bias=False),
     )
-    bundle = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=1e-3, use_triton=False, create_step_controller=False)
+    bundle = build_zipsr_adamw(
+        model, mode="bf16_sr_noeco", lr=1e-3, use_triton=False, create_step_controller=False
+    )
     offload_opt = CPUOffloadZipSR(bundle.optimizer, pin_memory=True, double_buffer=True)
 
     losses: list[float] = []

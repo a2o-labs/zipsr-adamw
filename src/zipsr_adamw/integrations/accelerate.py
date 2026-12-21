@@ -99,9 +99,7 @@ class AccelerateZipSRBridge:
         """Fold native grads into transient FP32 buffer on every microstep (incl. sync step)."""
         if self.controller is not None and self.controller.use_transient_fp32_grad:
             self._guard_multiprocess_transient()
-            self.controller.accumulate_from_native_grads(
-                clear_native_grads=not self.sync_gradients
-            )
+            self.controller.accumulate_from_native_grads(clear_native_grads=not self.sync_gradients)
 
     def step(self, *, max_norm: float | None = None, set_to_none: bool = True) -> bool:
         """Clip and step optimizer strictly on `sync_gradients=True` boundaries."""

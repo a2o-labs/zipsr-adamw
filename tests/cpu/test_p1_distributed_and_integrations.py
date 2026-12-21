@@ -138,9 +138,18 @@ def test_hsdp_seed_replicas_identical_shards_distinct_and_strided_shard() -> Non
         def get_local_rank(self, dim: int) -> int:
             return self.ranks[dim]
 
-    p_r0 = SimpleNamespace(device_mesh=_FakeMesh([0, 2]), placements=[_FakePlacement("rep"), _FakePlacement("strided_shard")])
-    p_r1 = SimpleNamespace(device_mesh=_FakeMesh([1, 2]), placements=[_FakePlacement("rep"), _FakePlacement("strided_shard")])
-    p_s3 = SimpleNamespace(device_mesh=_FakeMesh([0, 3]), placements=[_FakePlacement("rep"), _FakePlacement("strided_shard")])
+    p_r0 = SimpleNamespace(
+        device_mesh=_FakeMesh([0, 2]),
+        placements=[_FakePlacement("rep"), _FakePlacement("strided_shard")],
+    )
+    p_r1 = SimpleNamespace(
+        device_mesh=_FakeMesh([1, 2]),
+        placements=[_FakePlacement("rep"), _FakePlacement("strided_shard")],
+    )
+    p_s3 = SimpleNamespace(
+        device_mesh=_FakeMesh([0, 3]),
+        placements=[_FakePlacement("rep"), _FakePlacement("strided_shard")],
+    )
     assert extract_dtensor_shard_coord(p_r0) == (0, 2)
     assert extract_dtensor_shard_coord(p_r1) == (0, 2)
     assert extract_dtensor_shard_coord(p_s3) == (0, 3)
@@ -210,7 +219,12 @@ def test_torchtitan_accelerate_hf_and_axolotl_adapters() -> None:
     cls, kw = make_zipsr_factory(lr=2e-5)  # type: ignore[misc]
     assert cls is ZipSRAdamW and kw["lr"] == pytest.approx(2e-5)
     t_args = SimpleNamespace(
-        learning_rate=3e-5, weight_decay=0.02, gradient_accumulation_steps=2, adam_beta1=0.9, adam_beta2=0.95, adam_epsilon=1e-8
+        learning_rate=3e-5,
+        weight_decay=0.02,
+        gradient_accumulation_steps=2,
+        adam_beta1=0.9,
+        adam_beta2=0.95,
+        adam_epsilon=1e-8,
     )
     opt_axo = ZipSROptimizerFactory(use_triton=False)(m2, t_args)
     n_groups = len(opt_axo.param_groups)
@@ -236,6 +250,7 @@ def _ddp_worker(rank: int, world_size: int, port: int, result_q: mp.Queue) -> No
     )
     try:
         torch.manual_seed(1234)
+
         class _FrozenDDPNet(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -249,7 +264,9 @@ def _ddp_worker(rank: int, world_size: int, port: int, result_q: mp.Queue) -> No
 
         base = _FrozenDDPNet()
         ddp_m = DDP(base, find_unused_parameters=True)
-        opt = ZipSRAdamW([p for p in ddp_m.parameters() if p.requires_grad], lr=1e-3, use_triton=False)
+        opt = ZipSRAdamW(
+            [p for p in ddp_m.parameters() if p.requires_grad], lr=1e-3, use_triton=False
+        )
         ctl = DDPTransientFP32GradController(
             ddp_m,
             opt,

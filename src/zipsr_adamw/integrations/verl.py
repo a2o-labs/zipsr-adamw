@@ -54,21 +54,36 @@ def build_verl_tier0_config(
     lr: float = 1.0e-6,
     weight_decay: float = 0.01,
     betas: tuple[float, float] = (0.9, 0.999),
-    mode: str = "bf16_sr_noeco",
+    mode: str | None = None,
+    emb_state_mode: str | None = None,
+    preset: str | None = None,
     state_format: str = "auto",
 ) -> dict[str, Any]:
     """Return a zero-code `verl` `FSDPOptimizerConfig` dict safe for unnamed iterators."""
+    from ..kernels.triton_emb_rowv import resolve_preset
+
+    mode_res, _caut_unused, emb_mode_res = resolve_preset(
+        preset,
+        mode=mode,
+        use_cautious=False,
+        emb_state_mode=emb_state_mode,
+    )
+    override: dict[str, Any] = {
+        "state_format": state_format,
+        "mode": mode_res,
+        "use_cautious": False,
+    }
+    if emb_mode_res is not None:
+        override["emb_state_mode"] = emb_mode_res
+    if preset is not None:
+        override["preset"] = str(preset).strip().lower()
     return {
         "optimizer": "ZipSRAdamW",
         "optimizer_impl": "zipsr_adamw",
         "lr": float(lr),
         "weight_decay": float(weight_decay),
         "betas": [float(betas[0]), float(betas[1])],
-        "override_optimizer_config": {
-            "state_format": state_format,
-            "mode": mode,
-            "use_cautious": False,
-        },
+        "override_optimizer_config": override,
     }
 
 
@@ -90,16 +105,20 @@ def tag_verl_model_for_zipsr(module: nn.Module) -> int:
         parent_name = name.rsplit(".", 1)[0] if "." in name else ""
         parent_mod = modules_by_name.get(parent_name)
         is_emb = (
-            (parent_mod is not None and is_embedding_module(parent_mod, parent_name))
-            or _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS)
-        )
+            parent_mod is not None and is_embedding_module(parent_mod, parent_name)
+        ) or _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS)
         is_norm = (parent_mod is not None and is_1d_norm_module(parent_mod)) or (
             p.ndim <= 1 and _is_norm_param_name(name)
         )
-        is_conv = (parent_mod is not None and isinstance(parent_mod, _CONV_MODULES)) or _is_conv_param_name(
-            name, p
+        is_conv = (
+            parent_mod is not None and isinstance(parent_mod, _CONV_MODULES)
+        ) or _is_conv_param_name(name, p)
+        is_moe = (
+            (not is_emb)
+            and (not is_norm)
+            and (not is_conv)
+            and is_moe_grouped_tensor(name, p, parent_mod)
         )
-        is_moe = (not is_emb) and (not is_norm) and (not is_conv) and is_moe_grouped_tensor(name, p, parent_mod)
         setattr(p, _PARAM_NAME_ATTR, name)
         setattr(p, _PARAM_IS_EMB_ATTR, bool(is_emb))
         setattr(p, _PARAM_IS_NORM_ATTR, bool(is_norm))
@@ -127,18 +146,33 @@ class ZipSRVerlAdamW(ZipSRAdamW):
         eps: float = 1e-8,
         weight_decay: float = 0.01,
         *,
-        use_cautious: bool = True,
+        use_cautious: bool | None = None,
         cautious_2d_only: bool = True,
         exempt_cautious_patterns: Sequence[str] = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
         promote_embeddings: bool = True,
         promote_norms: bool = True,
         emb_state_fp32: bool = False,
+        emb_state_mode: str | None = None,
+        preset: str | None = None,
         cast_2d_to_bf16: bool = True,
-        mode: str = "bf16_sr_noeco",
+        mode: str | None = None,
         state_format: str = "auto",
         require_param_names_for_cautious: bool = True,
         **kwargs: Any,
     ) -> None:
+        from ..kernels.triton_emb_rowv import normalize_emb_state_mode, resolve_preset
+
+        mode_res, use_cautious_res, emb_mode_raw = resolve_preset(
+            preset,
+            mode=mode,
+            use_cautious=use_cautious,
+            emb_state_mode=emb_state_mode,
+        )
+        canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(
+            emb_mode_raw, emb_state_fp32=emb_state_fp32
+        )
+        mode = mode_res
+        use_cautious = use_cautious_res
         raw_items = list(params)
         already_grouped = bool(raw_items) and isinstance(raw_items[0], dict)
         eff_use_cautious = bool(use_cautious)
@@ -213,7 +247,8 @@ class ZipSRVerlAdamW(ZipSRAdamW):
                     weight_decay=weight_decay,
                     betas=betas,
                     eps=eps,
-                    emb_state_fp32=emb_state_fp32,
+                    emb_state_fp32=eff_emb_fp32,
+                    emb_state_mode=canon_emb_mode,
                     pats=pats,
                     no_decay_1d=True,
                     conv_ids=conv_ids,
@@ -244,7 +279,8 @@ class ZipSRVerlAdamW(ZipSRAdamW):
             eps=eps,
             weight_decay=weight_decay,
             mode=mode,
-            emb_state_fp32=emb_state_fp32,
+            emb_state_fp32=eff_emb_fp32,
+            emb_state_mode=canon_emb_mode,
             use_cautious=eff_use_cautious,
             cautious_2d_only=cautious_2d_only,
             exempt_cautious_param_ids=exempt_ids,

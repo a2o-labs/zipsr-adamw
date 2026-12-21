@@ -84,7 +84,9 @@ def _run_gloo_script(code: str, *, world_size: int = 2, timeout: int = 60) -> st
             timeout=timeout,
             check=False,
         )
-        assert proc.returncode == 0, f"gloo script failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        assert proc.returncode == 0, (
+            f"gloo script failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
         return proc.stdout
     finally:
         Path(script).unlink(missing_ok=True)
@@ -92,7 +94,9 @@ def _run_gloo_script(code: str, *, world_size: int = 2, timeout: int = 60) -> st
 
 def test_fix1_aligned_slab_pool_and_ema_defaults() -> None:
     pool = _AlignedSlabPool(prefetch_depth=2)
-    idx0, h0, d0 = pool.acquire_slot(torch.device("cpu"), 8192, need_device=False, use_pin_memory=False)
+    idx0, h0, d0 = pool.acquire_slot(
+        torch.device("cpu"), 8192, need_device=False, use_pin_memory=False
+    )
     assert d0 is None
     assert h0.buf.data_ptr() % SLAB_ALIGNMENT_BYTES == 0
     v1 = h0.view(torch.uint8, (512,))
@@ -101,7 +105,9 @@ def test_fix1_aligned_slab_pool_and_ema_defaults() -> None:
     assert v2.data_ptr() % 256 == 0
     assert h0.used_slice().numel() > 0
     assert pool.host_bytes() >= 2 * 8192
-    idx1, h1, _ = pool.acquire_slot(torch.device("cpu"), 8192, need_device=False, use_pin_memory=False)
+    idx1, h1, _ = pool.acquire_slot(
+        torch.device("cpu"), 8192, need_device=False, use_pin_memory=False
+    )
     assert idx0 != idx1 and h1.buf.data_ptr() % SLAB_ALIGNMENT_BYTES == 0
     pool.clear()
     assert pool.host_bytes() == 0 and pool.device_bytes() == 0
@@ -366,7 +372,14 @@ def test_rt13_07_optim_and_moe3d_contracts() -> None:
 
     # 1D MoE kahan_i8 rejected in load_state_dict
     moe = nn.Parameter(torch.randn(2, 64, 64, dtype=torch.bfloat16))
-    opt_m = ZipSRAdamW([moe], mode="bf16_int8_kahan", expert_chunked_3d=True, lr=1e-3, use_triton=False, warn_untagged_params=False)
+    opt_m = ZipSRAdamW(
+        [moe],
+        mode="bf16_int8_kahan",
+        expert_chunked_3d=True,
+        lr=1e-3,
+        use_triton=False,
+        warn_untagged_params=False,
+    )
     moe.grad = torch.ones_like(moe)
     opt_m.step()
     sd_m = opt_m.state_dict()
@@ -378,8 +391,17 @@ def test_rt13_07_optim_and_moe3d_contracts() -> None:
     # lr=0.0, wd=0.0 Kahan exact 0-diff (even with |k_prev| == 127 on odd-LSB BF16 weight)
     pk = nn.Parameter(torch.tensor([1.0 + 2.0**-7] * (64 * 64), dtype=torch.bfloat16).view(64, 64))
     pk_orig = pk.detach().clone()
-    opt_k = ZipSRAdamW([pk], mode="bf16_int8_kahan", lr=0.0, weight_decay=0.0, use_triton=False, warn_untagged_params=False)
-    opt_k.state[pk] = opt_k._init_param_state(pk, opt_k.param_groups[0], use_fp32_state=False, capturable=False)
+    opt_k = ZipSRAdamW(
+        [pk],
+        mode="bf16_int8_kahan",
+        lr=0.0,
+        weight_decay=0.0,
+        use_triton=False,
+        warn_untagged_params=False,
+    )
+    opt_k.state[pk] = opt_k._init_param_state(
+        pk, opt_k.param_groups[0], use_fp32_state=False, capturable=False
+    )
     opt_k.state[pk]["kahan_i8"].fill_(127)
     pk.grad = torch.ones_like(pk)
     opt_k.step()
@@ -397,7 +419,9 @@ def test_rt13_07_optim_and_moe3d_contracts() -> None:
     stm = init_moe3d_expert_state(pm, weight_mode=WEIGHT_MODE_BF16_INT8_KAHAN)
     step_moe3d_cpu_ref(pm, gm, stm, lr=1e-3, weight_mode=WEIGHT_MODE_BF16_INT8_KAHAN, lr_scale=0.0)
     assert stm["step"] == 1 and stm["expert_steps"].tolist() == [0, 0]
-    step_moe3d_cpu_ref(pm, gm, stm, lr=1e-3, weight_mode=WEIGHT_MODE_BF16_INT8_KAHAN, lr_scale=float("inf"))
+    step_moe3d_cpu_ref(
+        pm, gm, stm, lr=1e-3, weight_mode=WEIGHT_MODE_BF16_INT8_KAHAN, lr_scale=float("inf")
+    )
     assert stm["step"] == 2 and stm["expert_steps"].tolist() == [0, 0]
 
 
@@ -410,7 +434,9 @@ def test_rt13_08_09_10_expert_pager_optimizer_and_ema_survival() -> None:
             self.moe.w1 = nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))
 
     tm = _TinyMoE()
-    ep = ExpertPagedZipSR(tm, lr=1e-3, page_mode="states_only", lazy_expert_step=True, use_triton=False)
+    ep = ExpertPagedZipSR(
+        tm, lr=1e-3, page_mode="states_only", lazy_expert_step=True, use_triton=False
+    )
     assert isinstance(ep, torch.optim.Optimizer)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(ep, T_max=10)
     g0 = torch.zeros_like(tm.experts_gate_up)
@@ -494,7 +520,9 @@ def test_rt13_11_lmhead_unsharded_context_multi_and_post_exit() -> None:
 def test_rt13_12_13_controllers_double_rescale_and_hybrid_grouping() -> None:
     # validate_or_rescale_ema_norm_for_world_size guards
     with pytest.raises(ValueError, match="source_world_size"):
-        validate_or_rescale_ema_norm_for_world_size({"state": {}}, target_world_size=1, source_world_size=0)
+        validate_or_rescale_ema_norm_for_world_size(
+            {"state": {}}, target_world_size=1, source_world_size=0
+        )
     sd_ema = {
         "zipsr_meta": {"ema_world_size": 4},
         "state": {0: {"ema_grad_norm": torch.tensor(2.0), "ema_world_size": 4}},
@@ -537,27 +565,32 @@ def test_rt13_12_13_controllers_double_rescale_and_hybrid_grouping() -> None:
     for g in qg + fg:
         for p, n in zip(g["params"], g["param_names"], strict=True):
             assert getattr(p, "_zipsr_name", "") == n
-            by_name[n] = {"dtype": p.dtype, "wd": g["weight_decay"], "fp32_st": g["fp32_state"], "ex": g["cautious_exempt"]}
+            by_name[n] = {
+                "dtype": p.dtype,
+                "wd": g["weight_decay"],
+                "fp32_st": g["fp32_state"],
+                "ex": g["cautious_exempt"],
+            }
     assert by_name["conv.conv.weight"]["fp32_st"] and by_name["conv.conv.weight"]["ex"]
-    assert not by_name["conv.in_proj.weight"]["fp32_st"] and not by_name["conv.in_proj.weight"]["ex"]
-    assert not by_name["conv.out_proj.weight"]["fp32_st"] and not by_name["conv.out_proj.weight"]["ex"]
+    assert (
+        not by_name["conv.in_proj.weight"]["fp32_st"] and not by_name["conv.in_proj.weight"]["ex"]
+    )
+    assert (
+        not by_name["conv.out_proj.weight"]["fp32_st"] and not by_name["conv.out_proj.weight"]["ex"]
+    )
     assert by_name["q_conv1d.weight"]["fp32_st"] and by_name["q_conv1d.weight"]["ex"]
     assert by_name["A_log"] == {"dtype": torch.float32, "wd": 0.0, "fp32_st": True, "ex": True}
     ex_names = match_exempt_cautious_param_names(hyb)
     assert "conv.conv.weight" in ex_names and "conv.in_proj.weight" not in ex_names
 
     # patch_embed.proj matches between model and named_parameters()
-    n_by_name = {
-        n: g["fp32_state"]
-        for g in nqg + nfg
-        for n in g["param_names"]
-    }
+    n_by_name = {n: g["fp32_state"] for g in nqg + nfg for n in g["param_names"]}
     assert n_by_name["patch_embed.proj.weight"] is True
     assert by_name["patch_embed.proj.weight"]["fp32_st"] is True
 
 
 def test_rt13_14_15_16_integrations_and_exports() -> None:
-    assert zipsr_adamw.__version__ == "0.2.0"
+    assert zipsr_adamw.__version__ == "0.2.2"
     assert "split_zipsr_named_params" in zipsr_adamw.__all__
     assert "is_moe_grouped_tensor" in zipsr_adamw.__all__
     assert is_moe_grouped_tensor is zipsr_adamw.is_moe_grouped_tensor
@@ -621,7 +654,12 @@ def test_rt13_14_15_16_integrations_and_exports() -> None:
     plugin = ZipSRAxolotlPlugin()
     trainer = type("_T", (), {"model": nn.Linear(64, 64), "args": None, "optimizer": None})()
     built = plugin.create_optimizer(
-        {"optimizer": "zipsr_adamw", "zipsr_cpu_offload": True, "zipsr_expert_chunked_3d": True, "lr": 1e-3},
+        {
+            "optimizer": "zipsr_adamw",
+            "zipsr_cpu_offload": True,
+            "zipsr_expert_chunked_3d": True,
+            "lr": 1e-3,
+        },
         trainer,
     )
     assert isinstance(built, ExpertPagedZipSR)
@@ -634,7 +672,9 @@ def test_rt13_14_15_16_integrations_and_exports() -> None:
         ZipSRVerlAdamW(vm.parameters(), lr=1e-3, use_triton=False)
     assert any("promoted" in str(w.message).lower() for w in caught_v)
     assert isinstance(CPUOffloadZipSR(nn.Linear(8, 8)), torch.optim.Optimizer)
-    with patch("torch.accelerator.current_accelerator", return_value=type("_A", (), {"type": "xpu"})()):
+    with patch(
+        "torch.accelerator.current_accelerator", return_value=type("_A", (), {"type": "xpu"})()
+    ):
         from zipsr_adamw.integrations.torchtitan import _check_supported_accelerator
 
         _check_supported_accelerator()

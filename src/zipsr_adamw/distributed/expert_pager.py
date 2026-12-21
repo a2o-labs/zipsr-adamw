@@ -34,13 +34,14 @@ from typing import Any, Literal
 import torch
 
 from .._device import get_device_module, is_accelerator_tensor
+from .._dtensor import unwrap_local as _unwrap_local
 from ..kernels.triton_moe3d import (
     detect_active_expert_mask,
     init_moe3d_expert_state,
     launch_zipsr_moe3d_step,
     moe_expert_state_geometry,
 )
-from ..optim import ZipSRAdamW, _unwrap_local
+from ..optim import ZipSRAdamW
 from .cpu_offload import CPUOffloadZipSR, _state_dict_to_host
 from .moe_weight_hooks import ExpertLRUCache, attach_dual_paged_moe_hooks
 
@@ -166,13 +167,16 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
             norm_cold_dtype = "bf16"
         if norm_cold_dtype != "bf16":
             raise NotImplementedError(
-                f"cold_weight_dtype={cold_weight_dtype!r} is disabled; BF16 cold weights preserve "
-                "exact theta_t == q_t masterless SR (MiniCPM5-15B ~44.1-45.9 GB, "
-                "Qwen3-30B-A3B ~91.9-93.5 GB inside 128 GB RAM)."
+                f"cold_weight_dtype={cold_weight_dtype!r} is intentionally blocked as a masterless-SR "
+                "safety guardrail: BF16 cold weights preserve exact theta_t == q_t updates "
+                "(MiniCPM5-15B ~44.1-45.9 GB, Qwen3-30B-A3B ~91.9-93.5 GB inside 128 GB RAM). "
+                "For FP8/MXFP8 GEMM acceleration, use the M3.1 single-pass read-only epilogue cache "
+                "(zipsr_adamw.integrations.fp8_cache) instead."
             )
         if nvme_spill_dir is not None:
             raise NotImplementedError(
-                "ExpertPagedZipSR nvme_spill_dir offloading is not yet implemented; "
+                "ExpertPagedZipSR nvme_spill_dir offloading is an explicit low-priority non-goal "
+                "(3.0625 B/p already fits 50B models in 143.8 GiB RAM and Qwen3-30B-A3B in 93.5 GB); "
                 "pass nvme_spill_dir=None."
             )
         if float(host_ram_budget_gb) <= 0.0:
@@ -181,6 +185,17 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
             raise ValueError(f"prefetch_depth must be >= 1, got {prefetch_depth}")
         if int(grad_accum) < 1:
             raise ValueError(f"grad_accum must be >= 1, got {grad_accum}")
+        if bool(optimizer_kwargs.get("capturable", False)) or (
+            isinstance(params_or_optimizer, ZipSRAdamW)
+            and (
+                bool(params_or_optimizer.capturable)
+                or any(bool(g.get("capturable", False)) for g in params_or_optimizer.param_groups)
+            )
+        ):
+            raise ValueError(
+                "capturable=True is not supported on ExpertPagedZipSR while host paging is active; "
+                "pass capturable=False."
+            )
 
         if model is None and isinstance(params_or_optimizer, torch.nn.Module):
             model = params_or_optimizer
@@ -224,7 +239,9 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         self._grad_accum_bufs: dict[int, dict[int, torch.Tensor]] = {}
         self._pending_sparse_grads: dict[torch.Tensor, dict[int, torch.Tensor]] = {}
         self._pending_sparse_meta: dict[torch.Tensor, tuple[int, int]] = {}
-        self._staged_sparse_grads: dict[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor, int, int]]] = {}
+        self._staged_sparse_grads: dict[
+            torch.Tensor, list[tuple[torch.Tensor, torch.Tensor, int, int]]
+        ] = {}
         self.max_pinned_layers_seen: int = 0
         self.bwd_pin_hits: int = 0
         self.weight_bytes_transferred: int = 0
@@ -267,6 +284,24 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
 
         if self.page_mode == "weights_and_states" and model is not None:
             self.moe_hook_handle = attach_dual_paged_moe_hooks(model, self)
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        """Register a param group while rejecting `capturable=True` and enforcing RAM budget."""
+        if bool(param_group.get("capturable", False)):
+            raise ValueError(
+                "capturable=True is not supported on ExpertPagedZipSR while host paging is active; "
+                "pass capturable=False."
+            )
+        super().add_param_group(param_group)
+        if self.strict_ram_budget:
+            try:
+                self._check_host_ram_budget()
+            except MemoryError:
+                self.base_optimizer.param_groups.pop()
+                self.base_optimizer._rebuild_param_index_cache()
+                self.base_optimizer._fp32_state_decision_cache.clear()
+                self.base_optimizer._mt_cache.clear()
+                raise
 
     def _param_logical_shape(self, p: torch.Tensor) -> tuple[int, ...]:
         if p in self.host_weights:
@@ -320,15 +355,25 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
                 numel = math.prod(sh) if sh else 0
                 if self.base_optimizer._should_use_fp32_state(p, g):
                     bpp = 8.0
-                    if self.base_optimizer.mode == "bf16_int8_kahan" and p_loc.dtype == torch.bfloat16:
+                    if (
+                        self.base_optimizer.mode == "bf16_int8_kahan"
+                        and p_loc.dtype == torch.bfloat16
+                    ):
                         bpp += 1.0
                 else:
                     bpp = 1.0625
-                    if self.base_optimizer.mode == "bf16_int8_kahan" and p_loc.dtype == torch.bfloat16:
+                    if (
+                        self.base_optimizer.mode == "bf16_int8_kahan"
+                        and p_loc.dtype == torch.bfloat16
+                    ):
                         bpp += 1.0
                 total_state_bytes += int(math.ceil(numel * bpp))
                 if self.page_mode == "weights_and_states" and self._is_moe_grouped_param(p, g):
-                    elem_sz = int(self.host_weights[p].element_size()) if p in self.host_weights else int(p_loc.element_size())
+                    elem_sz = (
+                        int(self.host_weights[p].element_size())
+                        if p in self.host_weights
+                        else int(p_loc.element_size())
+                    )
                     total_weight_bytes += int(numel * elem_sz)
         # Account for already-attached dual-paged weights even if frozen / outside param_groups.
         for hp, hw in self.host_weights.items():
@@ -338,8 +383,8 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         if est_gb > self.host_ram_budget_gb:
             raise MemoryError(
                 f"ExpertPagedZipSR persistent host footprint ({est_gb:.4f} GB: "
-                f"weights={float(total_weight_bytes)/1e9:.4f} GB, "
-                f"states+slabs={float(total_state_bytes)/1e9:.4f} GB) "
+                f"weights={float(total_weight_bytes) / 1e9:.4f} GB, "
+                f"states+slabs={float(total_state_bytes) / 1e9:.4f} GB) "
                 f"exceeds host_ram_budget_gb={self.host_ram_budget_gb:.4f} GB and nvme_spill_dir is None."
             )
 
@@ -348,9 +393,7 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         rep = super().report_device_vs_host_bytes()
         host_wt_bytes = sum(int(t.numel() * t.element_size()) for t in self.host_weights.values())
         host_wt_pinned = sum(
-            int(t.numel() * t.element_size())
-            for t in self.host_weights.values()
-            if t.is_pinned()
+            int(t.numel() * t.element_size()) for t in self.host_weights.values() if t.is_pinned()
         )
         lru_dev_bytes = int(self._lru_cache.cur_bytes)
         rep["host_weight_bytes"] = int(host_wt_bytes)
@@ -404,7 +447,11 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         active_idx_cpu: torch.Tensor | None = None,
         slot_idx: int = 0,
     ) -> None:
-        g = grad_override if grad_override is not None else self._transient_grad_overrides.get(id(p), p.grad)
+        g = (
+            grad_override
+            if grad_override is not None
+            else self._transient_grad_overrides.get(id(p), p.grad)
+        )
         if g is None:
             return
         p_loc = _unwrap_local(p)
@@ -425,7 +472,9 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
                 else torch.ones(num_experts, dtype=torch.uint8, device=g_loc.device)
             )
         else:
-            eff_mask = active_expert_mask.to(device=g_loc.device, dtype=torch.uint8).reshape(num_experts)
+            eff_mask = active_expert_mask.to(device=g_loc.device, dtype=torch.uint8).reshape(
+                num_experts
+            )
 
         if active_idx_cpu is not None:
             idx_cpu = active_idx_cpu.to(device="cpu", dtype=torch.int64).reshape(-1)
@@ -434,7 +483,11 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         else:
             active_idx_t = torch.nonzero(eff_mask > 0, as_tuple=False).reshape(-1)
             n_active = int(active_idx_t.numel())
-            idx_cpu = active_idx_t.to(device="cpu", dtype=torch.int64) if is_accelerator_tensor(p_loc) else active_idx_t
+            idx_cpu = (
+                active_idx_t.to(device="cpu", dtype=torch.int64)
+                if is_accelerator_tensor(p_loc)
+                else active_idx_t
+            )
 
         n_cold = num_experts - n_active
         has_kahan = "kahan_i8" in host_st
@@ -505,7 +558,9 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         streams = self._get_copy_streams(dev)
         cur_stream = mod.current_stream(dev)
         q_bytes = max(1, (self.base_optimizer.block_size // 2))
-        keys = ("m_q", "m_scale", "v_q", "v_scale", "expert_steps") + (("kahan_i8",) if has_kahan else ())
+        keys = ("m_q", "m_scale", "v_q", "v_scale", "expert_steps") + (
+            ("kahan_i8",) if has_kahan else ()
+        )
         specs: list[tuple[torch.dtype, tuple[int, ...]]] = [
             (torch.uint8, (n_active, blocks_per_expert, q_bytes)),
             (torch.float32, (n_active, blocks_per_expert)),
@@ -612,7 +667,11 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         if info is None:
             return
         group, local_idx, global_idx = info
-        g = grad_override if grad_override is not None else self._transient_grad_overrides.get(id(param), param.grad)
+        g = (
+            grad_override
+            if grad_override is not None
+            else self._transient_grad_overrides.get(id(param), param.grad)
+        )
         if g is None and param not in self._pending_sparse_grads:
             return
         with torch.no_grad():
@@ -636,10 +695,17 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
                     slot_idx=s_idx,
                 )
             elif is_accelerator_tensor(_unwrap_local(param)):
-                self._step_params_device([(group, local_idx, global_idx, param, grad_override, lr_scale)])
+                self._step_params_device(
+                    [(group, local_idx, global_idx, param, grad_override, lr_scale)]
+                )
             else:
                 self._step_param_cpu(
-                    param, group, local_idx, global_idx, grad_override=grad_override, lr_scale=lr_scale
+                    param,
+                    group,
+                    local_idx,
+                    global_idx,
+                    grad_override=grad_override,
+                    lr_scale=lr_scale,
                 )
 
     def clip_grad_norm_(self, max_norm: float) -> torch.Tensor:
@@ -707,7 +773,9 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
             return loss
 
         cpu_items: list[tuple[dict[str, Any], int, int, torch.Tensor]] = []
-        dev_items: list[tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
+        dev_items: list[
+            tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+        ] = []
         moe_items: list[tuple[dict[str, Any], int, int, torch.Tensor]] = []
         with torch.no_grad():
             global_idx = 0
@@ -792,7 +860,9 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
             "experts_total_seen": self.experts_total_seen,
             "experts_active_transferred": self.experts_active_transferred,
             "experts_cold_skipped": self.experts_cold_skipped,
-            "cold_skip_fraction": float(self.experts_cold_skipped) / float(total) if self.experts_total_seen else 0.0,
+            "cold_skip_fraction": float(self.experts_cold_skipped) / float(total)
+            if self.experts_total_seen
+            else 0.0,
             "bytes_transferred_estimate": self.bytes_transferred_estimate,
             "bytes_skipped_estimate": self.bytes_skipped_estimate,
             "device_slab_bytes": int(self._slab_pool.device_bytes()),

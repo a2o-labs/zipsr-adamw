@@ -224,7 +224,9 @@ def test_find12_verl_linear_bias_bf16_and_conv_not_moe() -> None:
         def __init__(self) -> None:
             super().__init__()
             self.q_proj = nn.Linear(64, 64, bias=True, dtype=torch.bfloat16)
-            self.patch_embed = nn.Conv2d(3, 32, kernel_size=8, stride=8, bias=False, dtype=torch.bfloat16)
+            self.patch_embed = nn.Conv2d(
+                3, 32, kernel_size=8, stride=8, bias=False, dtype=torch.bfloat16
+            )
 
     vm = _MiniVerl()
     tag_verl_model_for_zipsr(vm)
@@ -500,7 +502,12 @@ def test_find07_mt_flushes_before_bf16_fp32_state_and_batched_sr_parity() -> Non
         # Run reference sequentially via single-param path.
         with torch.no_grad():
             for li, pr in enumerate((r1, r2)):
-                st = opt_r.state.setdefault(pr, opt_r._init_param_state(pr, opt_r.param_groups[0], use_fp32_state=True, capturable=False))
+                st = opt_r.state.setdefault(
+                    pr,
+                    opt_r._init_param_state(
+                        pr, opt_r.param_groups[0], use_fp32_state=True, capturable=False
+                    ),
+                )
                 opt_r._step_fp32_state_param(
                     pr,
                     pr.grad,

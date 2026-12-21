@@ -38,14 +38,17 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from ..kernels.triton_v3 import (
+from .._dtensor import unwrap_local as _unwrap_local
+from ..kernels.backend import (
     TRITON_ZIPSR_AVAILABLE,
-    _fp32_to_bf16_sr_u16_triton,
-    _philox4x32_scalar_hi,
     _triton_jit,
     tl,
     triton,
     triton_launch_kwargs,
+)
+from ..kernels.philox_sr import (
+    _fp32_to_bf16_sr_u16_triton,
+    _philox4x32_scalar_hi,
 )
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from ..seed import derive_hsdp_sr_seed, to_signed_i64
@@ -60,7 +63,9 @@ _VALID_TRANSPORTS: tuple[str, ...] = ("auto", "colocate_ipc", "nccl_bucketed")
 _VALID_CAST_MODES: tuple[str, ...] = ("sr", "rtn")
 _SR_CAST_BLOCK: int = 1024
 
-_MOE_GATE_UP_RE = re.compile(r"^(?P<prefix>.*?)(?:\.experts)?\.(?:gate_up_proj|w13(?:_weight|\.weight)?)$")
+_MOE_GATE_UP_RE = re.compile(
+    r"^(?P<prefix>.*?)(?:\.experts)?\.(?:gate_up_proj|w13(?:_weight|\.weight)?)$"
+)
 _MOE_DOWN_RE = re.compile(r"^(?P<prefix>.*?)(?:\.experts)?\.(?:down_proj|w2(?:_weight|\.weight)?)$")
 
 
@@ -160,9 +165,7 @@ def default_moe_weight_mapper(
 ) -> list[tuple[str, torch.Tensor]]:
     """Map 3D (`[E, 2F, D]` / `[E, D, F]`) or 4D (`[E, 2, F, D]`) grouped MoE tensors."""
     if target_layout not in ("fused", "per_expert"):
-        raise ValueError(
-            f"target_layout must be 'fused' or 'per_expert', got {target_layout!r}"
-        )
+        raise ValueError(f"target_layout must be 'fused' or 'per_expert', got {target_layout!r}")
     if tensor.ndim not in (3, 4):
         return [(name, tensor)]
 
@@ -170,19 +173,22 @@ def default_moe_weight_mapper(
     if m_gu is not None:
         prefix = m_gu.group("prefix")
         base = f"{prefix}.experts" if prefix else "experts"
-        if target_layout == "fused":
-            return [(f"{base}.w13_weight", tensor)]
-        num_e = tensor.shape[0]
         if tensor.ndim == 4:
             if tensor.shape[1] != 2:
                 raise ValueError(
                     f"Expected 4D gate_up dim 1 == 2 for {name!r}, got shape {tuple(tensor.shape)}"
                 )
+            if target_layout == "fused":
+                flat_gu = tensor.reshape(tensor.shape[0], 2 * tensor.shape[2], tensor.shape[3])
+                return [(f"{base}.w13_weight", flat_gu)]
             out4: list[tuple[str, torch.Tensor]] = []
-            for e in range(num_e):
+            for e in range(tensor.shape[0]):
                 out4.append((f"{base}.{e}.gate_proj.weight", tensor[e, 0]))
                 out4.append((f"{base}.{e}.up_proj.weight", tensor[e, 1]))
             return out4
+        if target_layout == "fused":
+            return [(f"{base}.w13_weight", tensor)]
+        num_e = tensor.shape[0]
         two_f = tensor.shape[1]
         if two_f % 2 != 0:
             raise ValueError(
@@ -196,7 +202,11 @@ def default_moe_weight_mapper(
         return out
 
     m_dn = _MOE_DOWN_RE.match(name)
-    if m_dn is not None and tensor.ndim == 3:
+    if m_dn is not None:
+        if tensor.ndim == 4:
+            raise ValueError(
+                f"Expected 3D down_proj/w2 tensor for {name!r}, got invalid 4D shape {tuple(tensor.shape)}"
+            )
         prefix = m_dn.group("prefix")
         base = f"{prefix}.experts" if prefix else "experts"
         if target_layout == "fused":
@@ -221,10 +231,6 @@ def _maybe_unshard_module(module: nn.Module) -> Iterator[None]:
         yield
 
 
-def _unwrap_local(t: torch.Tensor) -> torch.Tensor:
-    return t.to_local() if hasattr(t, "to_local") else t
-
-
 def _storage_ptr(t: torch.Tensor) -> int:
     tl = _unwrap_local(t)
     return int(tl.untyped_storage().data_ptr()) + int(tl.storage_offset() * tl.element_size())
@@ -243,7 +249,9 @@ def _unwrap_global(t: torch.Tensor) -> torch.Tensor:
 def _sync_accelerator_stream() -> None:
     if torch.cuda.is_available():
         torch.cuda.current_stream().synchronize()
-    elif hasattr(torch, "accelerator") and callable(getattr(torch.accelerator, "is_available", None)):
+    elif hasattr(torch, "accelerator") and callable(
+        getattr(torch.accelerator, "is_available", None)
+    ):
         try:
             if torch.accelerator.is_available():
                 torch.accelerator.synchronize()
@@ -270,9 +278,7 @@ def _iter_fsdp_scopes(
     for m_name, mod in model.named_modules():
         if not _is_fsdp_duck(mod):
             continue
-        has_fsdp_child = any(
-            child is not mod and _is_fsdp_duck(child) for child in mod.modules()
-        )
+        has_fsdp_child = any(child is not mod and _is_fsdp_duck(child) for child in mod.modules())
         if not has_fsdp_child:
             fsdp_layers.append((m_name, mod))
 
@@ -291,7 +297,11 @@ def _iter_fsdp_scopes(
             yield True, scope_items
 
     # Emit remaining root / non-FSDP parameters strictly excluding already-pushed leaf FQNs.
-    rem = [(full_name, p) for full_name, p in model.named_parameters() if full_name not in covered_names]
+    rem = [
+        (full_name, p)
+        for full_name, p in model.named_parameters()
+        if full_name not in covered_names
+    ]
     if rem:
         yield False, rem
 
@@ -310,7 +320,8 @@ class ZipSRWeightSync:
         target_dtype: torch.dtype = torch.bfloat16,
         fsdp2_layerwise_unshard: bool = True,
         fp32_cast_mode: Literal["sr", "rtn"] = "sr",
-        moe_name_mapper: Callable[[str, torch.Tensor], Iterable[tuple[str, torch.Tensor]]] | None = None,
+        moe_name_mapper: Callable[[str, torch.Tensor], Iterable[tuple[str, torch.Tensor]]]
+        | None = None,
         verify_finite: bool = False,
         seed: int = 0,
         shard_index: int = 0,
@@ -321,7 +332,9 @@ class ZipSRWeightSync:
         if backend not in _VALID_BACKENDS:
             raise ValueError(f"Unsupported backend={backend!r}; expected one of {_VALID_BACKENDS}")
         if transport not in _VALID_TRANSPORTS:
-            raise ValueError(f"Unsupported transport={transport!r}; expected one of {_VALID_TRANSPORTS}")
+            raise ValueError(
+                f"Unsupported transport={transport!r}; expected one of {_VALID_TRANSPORTS}"
+            )
         if fp32_cast_mode not in _VALID_CAST_MODES:
             raise ValueError(
                 f"Unsupported fp32_cast_mode={fp32_cast_mode!r}; expected one of {_VALID_CAST_MODES}"
@@ -378,7 +391,9 @@ class ZipSRWeightSync:
         self._group_name = str(group_name)
         eng = self._unwrap_engine()
         if self.backend == "vllm_v1":
-            rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(eng, "collective_rpc", None)
+            rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(
+                eng, "collective_rpc", None
+            )
             if callable(rpc_fn):
                 rpc_fn(
                     "init_weight_update_group",
@@ -499,14 +514,20 @@ class ZipSRWeightSync:
                 exec_obj = getattr(eng, "model_executor", None) if eng is not None else None
                 drv = getattr(exec_obj, "driver_worker", None) if exec_obj is not None else None
                 runner = getattr(drv, "model_runner", None) if drv is not None else None
-            if runner is not None and hasattr(runner, "model") and hasattr(runner.model, "load_weights"):
+            if (
+                runner is not None
+                and hasattr(runner, "model")
+                and hasattr(runner.model, "load_weights")
+            ):
                 runner.model.load_weights(named_tensors)
                 return False, False
             eng_model = getattr(self.engine, "model", None) or getattr(eng, "model", None)
             if eng_model is not None and hasattr(eng_model, "load_weights"):
                 eng_model.load_weights(named_tensors)
                 return False, False
-            rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(eng, "collective_rpc", None)
+            rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(
+                eng, "collective_rpc", None
+            )
             if callable(rpc_fn):
                 if self.use_flattened_bucket and (
                     getattr(self.engine, "supports_flattened_bucket", False)
@@ -579,7 +600,9 @@ class ZipSRWeightSync:
         if self.backend == "vllm_v1":
             if self._group is not None and hasattr(self._group, "broadcast"):
                 self._group.broadcast(payload, src=0)
-            rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(eng, "collective_rpc", None)
+            rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(
+                eng, "collective_rpc", None
+            )
             if callable(rpc_fn):
                 rpc_fn("update_weights_bucket", args=(meta, payload))
         else:
@@ -738,7 +761,14 @@ class ZipSRWeightSync:
                                 self._flush_bucket(
                                     flat,
                                     n_el,
-                                    [{"name": name, "offset": 0, "shape": tuple(out_t.shape), "dtype": str(self.target_dtype)}],
+                                    [
+                                        {
+                                            "name": name,
+                                            "offset": 0,
+                                            "shape": tuple(out_t.shape),
+                                            "dtype": str(self.target_dtype),
+                                        }
+                                    ],
                                 )
                                 n_buckets += 1
                                 continue

@@ -36,6 +36,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from .._dtensor import unwrap_local as _unwrap_local
 from ..distributed.state_subclass import ZipSRState4Bit
 from ..grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
@@ -91,7 +92,9 @@ def _parse_size_bytes(spec: str | int) -> int:
         return spec
     m = _SIZE_RE.match(str(spec))
     if not m:
-        raise ValueError(f"Cannot parse --max-shard-size={spec!r} (e.g. '5GB', '512MiB', '1048576')")
+        raise ValueError(
+            f"Cannot parse --max-shard-size={spec!r} (e.g. '5GB', '512MiB', '1048576')"
+        )
     val = float(m.group(1))
     unit = (m.group(2) or "B").upper()
     out = int(val * _UNIT_MULT[unit])
@@ -100,16 +103,16 @@ def _parse_size_bytes(spec: str | int) -> int:
     return out
 
 
-def _unwrap_local(t: torch.Tensor) -> torch.Tensor:
-    return t.to_local() if hasattr(t, "to_local") else t
-
-
 def _extract_step_int(val: Any) -> int:
     if val is None:
         return 0
     if isinstance(val, torch.Tensor):
         v_loc = _unwrap_local(val).detach().cpu()
-        return int(v_loc.reshape(()).item()) if v_loc.numel() == 1 else int(v_loc.reshape(-1)[0].item())
+        return (
+            int(v_loc.reshape(()).item())
+            if v_loc.numel() == 1
+            else int(v_loc.reshape(-1)[0].item())
+        )
     return int(val)
 
 
@@ -170,7 +173,9 @@ def _merge_dcp_sidecar(loaded: dict[str, Any], sidecar: dict[str, Any]) -> dict[
             if isinstance(entry, dict) and isinstance(sv, dict):
                 for ek, ev in sv.items():
                     if ek not in entry:
-                        entry[ek] = tuple(ev) if (ek == "param_shape" and isinstance(ev, list)) else ev
+                        entry[ek] = (
+                            tuple(ev) if (ek == "param_shape" and isinstance(ev, list)) else ev
+                        )
     return out
 
 
@@ -283,7 +288,11 @@ def _save_obj(obj: Any, path: str | Path, *, fmt: str = "pt") -> None:
 
 def _strip_tensors_for_json(obj: Any) -> Any:
     if isinstance(obj, dict):
-        return {str(k): _strip_tensors_for_json(v) for k, v in obj.items() if not isinstance(v, torch.Tensor)}
+        return {
+            str(k): _strip_tensors_for_json(v)
+            for k, v in obj.items()
+            if not isinstance(v, torch.Tensor)
+        }
     if isinstance(obj, (list, tuple)):
         return [_strip_tensors_for_json(v) for v in obj]
     if isinstance(obj, (str, int, float, bool)) or obj is None:
@@ -382,7 +391,11 @@ def _dequantize_torchao_tensor(obj: Any, *, nibble_order: str = "high_first") ->
 
     Handles zero-omitting qmaps (e.g. `torch.linspace(0, 1, 17)[1:]`) cleanly.
     """
-    if isinstance(obj, torch.Tensor) and not hasattr(obj, "codes") and not hasattr(obj, "_tensor_data"):
+    if (
+        isinstance(obj, torch.Tensor)
+        and not hasattr(obj, "codes")
+        and not hasattr(obj, "_tensor_data")
+    ):
         if callable(getattr(obj, "dequantize", None)):
             return obj.dequantize().to(dtype=torch.float32)
         return obj.to(dtype=torch.float32)
@@ -447,13 +460,23 @@ def _dequantize_zipsr_state_entry(
     """Dequantize one ZipSR optimizer state dict entry to `(m_f32, v_f32, step, kahan_i8)`."""
     step = _extract_step_int(st.get("step", 0))
     kahan_raw = st.get("kahan_i8")
-    kahan_i8 = _unwrap_local(kahan_raw).detach().cpu() if isinstance(kahan_raw, torch.Tensor) else None
+    kahan_i8 = (
+        _unwrap_local(kahan_raw).detach().cpu() if isinstance(kahan_raw, torch.Tensor) else None
+    )
 
     if "exp_avg" in st and "exp_avg_sq" in st:
         ea = _unwrap_local(st["exp_avg"])
         es = _unwrap_local(st["exp_avg_sq"])
-        m_f32 = ea.dequantize().to(dtype=torch.float32) if isinstance(ea, ZipSRState4Bit) else ea.to(dtype=torch.float32)
-        v_f32 = es.dequantize().to(dtype=torch.float32) if isinstance(es, ZipSRState4Bit) else es.to(dtype=torch.float32)
+        m_f32 = (
+            ea.dequantize().to(dtype=torch.float32)
+            if isinstance(ea, ZipSRState4Bit)
+            else ea.to(dtype=torch.float32)
+        )
+        v_f32 = (
+            es.dequantize().to(dtype=torch.float32)
+            if isinstance(es, ZipSRState4Bit)
+            else es.to(dtype=torch.float32)
+        )
         return m_f32.detach().cpu(), torch.clamp(v_f32.detach().cpu(), min=0.0), step, kahan_i8
 
     if "m_q" not in st or "v_q" not in st:
@@ -490,11 +513,15 @@ def _dequantize_zipsr_state_entry(
             e_steps = _unwrap_local(st["expert_steps"]).detach().cpu()
             step = int(e_steps.reshape(-1)[0].item()) if step == 0 and e_steps.numel() > 0 else step
         m_list = [
-            dequantize_table_block128(m_q[e], m_scale[e], nf4_cb, expert_numel, block_size=block_size)
+            dequantize_table_block128(
+                m_q[e], m_scale[e], nf4_cb, expert_numel, block_size=block_size
+            )
             for e in range(num_e)
         ]
         v_list = [
-            dequantize_table_block128(v_q[e], v_scale[e], dyn4_cb, expert_numel, block_size=block_size)
+            dequantize_table_block128(
+                v_q[e], v_scale[e], dyn4_cb, expert_numel, block_size=block_size
+            )
             for e in range(num_e)
         ]
         m_f32 = torch.stack(m_list, dim=0)
@@ -758,8 +785,12 @@ def _convert_pair_to_zipsr(
     if state_format == "subclass":
         entry = {
             "step": int(step),
-            "exp_avg": ZipSRState4Bit(m_q, m_s, kind="nf4", shape=shape, block_size=block_size, dtype=torch.float32),
-            "exp_avg_sq": ZipSRState4Bit(v_q, v_s, kind="dyn4", shape=shape, block_size=block_size, dtype=torch.float32),
+            "exp_avg": ZipSRState4Bit(
+                m_q, m_s, kind="nf4", shape=shape, block_size=block_size, dtype=torch.float32
+            ),
+            "exp_avg_sq": ZipSRState4Bit(
+                v_q, v_s, kind="dyn4", shape=shape, block_size=block_size, dtype=torch.float32
+            ),
         }
     else:
         entry = {
@@ -777,7 +808,10 @@ def _convert_pair_to_zipsr(
 
 def _tensor_nbytes(obj: Any) -> int:
     if isinstance(obj, ZipSRState4Bit):
-        return int(obj.codes.numel() * obj.codes.element_size() + obj.scale.numel() * obj.scale.element_size())
+        return int(
+            obj.codes.numel() * obj.codes.element_size()
+            + obj.scale.numel() * obj.scale.element_size()
+        )
     if isinstance(obj, torch.Tensor):
         return int(obj.numel() * obj.element_size())
     return 0
@@ -853,7 +887,9 @@ def _convert_to_zipsr_cmd(args: argparse.Namespace, source: str) -> int:
             step = _extract_step_int(st_in.get("step", 0))
             order = str(args.nibble_order)
             m_f32 = _dequantize_torchao_tensor(st_in["exp_avg"], nibble_order=order)
-            v_f32 = torch.clamp(_dequantize_torchao_tensor(st_in["exp_avg_sq"], nibble_order=order), min=0.0)
+            v_f32 = torch.clamp(
+                _dequantize_torchao_tensor(st_in["exp_avg_sq"], nibble_order=order), min=0.0
+            )
         else:
             raise ValueError(f"Unknown source={source!r}")
 
@@ -943,7 +979,13 @@ def _convert_to_zipsr_cmd(args: argparse.Namespace, source: str) -> int:
                 # (never stamp first_pid's flags onto heterogeneous multi-param groups).
                 known = [pinfo[pid] for pid in g_pids if pid in pinfo]
                 if len(known) == len(g_pids):
-                    for flag in ("fp32_state", "is_moe_grouped", "cautious_exempt", "zipsr_emb", "zipsr_norm"):
+                    for flag in (
+                        "fp32_state",
+                        "is_moe_grouped",
+                        "cautious_exempt",
+                        "zipsr_emb",
+                        "zipsr_norm",
+                    ):
                         vals = {bool(m[flag]) for m in known}
                         if len(vals) == 1:
                             gc_out.setdefault(flag, next(iter(vals)))
@@ -1008,7 +1050,11 @@ def _to_adamw_cmd(args: argparse.Namespace) -> int:
     pid_to_name: dict[Any, str] = {}
     if args.model_state:
         loaded_m = _load_obj(args.model_state, fmt="auto")
-        if isinstance(loaded_m, dict) and "model" in loaded_m and isinstance(loaded_m["model"], dict):
+        if (
+            isinstance(loaded_m, dict)
+            and "model" in loaded_m
+            and isinstance(loaded_m["model"], dict)
+        ):
             loaded_m = loaded_m["model"]
         if isinstance(loaded_m, dict):
             model_sd = loaded_m
@@ -1078,7 +1124,10 @@ def _to_adamw_cmd(args: argparse.Namespace) -> int:
     if args.verify:
         chk = _load_obj(args.out, fmt=args.format)
         for pid, st in chk["state"].items():
-            if not torch.isfinite(st["exp_avg"]).all() or not torch.isfinite(st["exp_avg_sq"]).all():
+            if (
+                not torch.isfinite(st["exp_avg"]).all()
+                or not torch.isfinite(st["exp_avg_sq"]).all()
+            ):
                 raise RuntimeError(f"Non-finite dequantized AdamW state at pid={pid}")
             if (st["exp_avg_sq"] < 0).any():
                 raise RuntimeError(f"Negative exp_avg_sq at pid={pid}")
@@ -1182,12 +1231,18 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
                 shadows = ema_sd.get("shadows_fp32")
             if not isinstance(shadows, dict) and isinstance(ema_sd.get("ema"), dict):
                 inner = ema_sd["ema"]
-                shadows = inner.get("shadows") if isinstance(inner.get("shadows"), dict) else inner.get("shadows_fp32")
+                shadows = (
+                    inner.get("shadows")
+                    if isinstance(inner.get("shadows"), dict)
+                    else inner.get("shadows_fp32")
+                )
         if isinstance(shadows, dict):
             for k, sh in shadows.items():
                 tgt_k = k if k in deduped else tied_to_owner.get(k)
                 if tgt_k is not None and tgt_k in deduped and isinstance(sh, torch.Tensor):
-                    deduped[tgt_k] = sh.detach().cpu().to(dtype=torch.float32).reshape(deduped[tgt_k].shape)
+                    deduped[tgt_k] = (
+                        sh.detach().cpu().to(dtype=torch.float32).reshape(deduped[tgt_k].shape)
+                    )
                     ema_folded += 1
         if ema_folded == 0:
             raise ValueError(
@@ -1218,9 +1273,15 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
                 if not isinstance(st, dict) or "kahan_i8" not in st:
                     continue
                 nm = pid_to_name.get(pid)
-                tgt_k = nm if (nm is not None and nm in deduped) else (tied_to_owner.get(nm) if nm is not None else None)
+                tgt_k = (
+                    nm
+                    if (nm is not None and nm in deduped)
+                    else (tied_to_owner.get(nm) if nm is not None else None)
+                )
                 if tgt_k is not None and tgt_k in deduped:
-                    deduped[tgt_k] = _fold_kahan_residual(deduped[tgt_k], _unwrap_local(st["kahan_i8"]))
+                    deduped[tgt_k] = _fold_kahan_residual(
+                        deduped[tgt_k], _unwrap_local(st["kahan_i8"])
+                    )
                     kahan_folded += 1
         if kahan_folded == 0:
             raise ValueError(
@@ -1323,13 +1384,23 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
 
 
 def _add_target_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--in", dest="inp", required=True, help="Input checkpoint path (.pt or DCP dir).")
+    p.add_argument(
+        "--in", dest="inp", required=True, help="Input checkpoint path (.pt or DCP dir)."
+    )
     p.add_argument("--out", required=True, help="Output checkpoint path (.pt or DCP dir).")
-    p.add_argument("--model-state", default=None, help="Optional model state_dict for Emb32/LN32 & MoE grouping.")
+    p.add_argument(
+        "--model-state",
+        default=None,
+        help="Optional model state_dict for Emb32/LN32 & MoE grouping.",
+    )
     p.add_argument("--mode", default="bf16_sr_noeco", choices=list(SUPPORTED_MODES))
     p.add_argument("--state-format", default="packed", choices=["packed", "subclass"])
     p.add_argument("--emb-state-fp32", action="store_true")
-    p.add_argument("--regroup-zipsr", action="store_true", help="Regroup converted param_groups using split_zipsr_named_params (requires --model-state).")
+    p.add_argument(
+        "--regroup-zipsr",
+        action="store_true",
+        help="Regroup converted param_groups using split_zipsr_named_params (requires --model-state).",
+    )
     p.add_argument("--expert-chunked-3d", action="store_true")
     p.add_argument("--block-size", type=int, default=ADAMW4BIT_BLOCK_SIZE)
     p.add_argument("--min-numel", type=int, default=ADAMW4BIT_MIN_NUMEL)
@@ -1372,11 +1443,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_to.add_argument("--dry-run", action="store_true")
     p_to.add_argument("--verify", action="store_true")
 
-    p_hf = sub.add_parser("export-hf", help="Export HF sharded safetensors (or .pt) with zero ZipSR keys.")
+    p_hf = sub.add_parser(
+        "export-hf", help="Export HF sharded safetensors (or .pt) with zero ZipSR keys."
+    )
     p_hf.add_argument("--in", dest="inp", required=True)
     p_hf.add_argument("--out", required=True)
     p_hf.add_argument("--ema", default=None, help="Optional HostPolyakEMA checkpoint to fold.")
-    p_hf.add_argument("--kahan-opt", default=None, help="Optional bf16_int8_kahan optimizer checkpoint to fold.")
+    p_hf.add_argument(
+        "--kahan-opt", default=None, help="Optional bf16_int8_kahan optimizer checkpoint to fold."
+    )
     p_hf.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"])
     p_hf.add_argument("--max-shard-size", default="5GB")
     p_hf.add_argument("--tie-word-embeddings", default="auto", choices=["auto", "true", "false"])

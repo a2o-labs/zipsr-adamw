@@ -50,10 +50,14 @@ def test_cpu_offload_isolation_parity_step_in_backward_and_state_dict() -> None:
     m_off.load_state_dict(m_ref.state_dict())
 
     opt_ref = ZipSRAdamW(m_ref.parameters(), lr=1e-2, weight_decay=0.05, use_triton=False)
-    opt_off = CPUOffloadZipSR(m_off.parameters(), lr=1e-2, weight_decay=0.05, use_triton=False, pin_memory=True)
+    opt_off = CPUOffloadZipSR(
+        m_off.parameters(), lr=1e-2, weight_decay=0.05, use_triton=False, pin_memory=True
+    )
 
     for s in range(10):
-        x = torch.randn(4, 64, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(500 + s))
+        x = torch.randn(
+            4, 64, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(500 + s)
+        )
         m_ref(x).float().pow(2).mean().backward()
         opt_ref.step()
         opt_ref.zero_grad(set_to_none=True)
@@ -174,10 +178,18 @@ def test_muon_with_zipsr_aux_grouping_convergence_lr_and_resume() -> None:
     init_aux_lr = opt.aux_optimizer.param_groups[0]["lr"]
 
     m_clone = _MiniTransformerMoE()
-    for mod in (m_clone.mlp.gate_proj, m_clone.mlp.up_proj, m_clone.mlp.down_proj, m_clone.mlp.gate, m_clone.lm_head):
+    for mod in (
+        m_clone.mlp.gate_proj,
+        m_clone.mlp.up_proj,
+        m_clone.mlp.down_proj,
+        m_clone.mlp.gate,
+        m_clone.lm_head,
+    ):
         mod.weight.data = mod.weight.data.to(dtype=torch.bfloat16)
     m_clone.load_state_dict(m.state_dict())
-    opt_clone = MuonWithZipSRAux(m_clone, muon_lr=0.05, aux_lr=5e-3, weight_decay=0.01, use_triton=False)
+    opt_clone = MuonWithZipSRAux(
+        m_clone, muon_lr=0.05, aux_lr=5e-3, weight_decay=0.01, use_triton=False
+    )
 
     idx = torch.randint(0, 128, (2, 8))
     loss_first = None
@@ -206,7 +218,9 @@ def test_muon_with_zipsr_aux_grouping_convergence_lr_and_resume() -> None:
     # Post-resume parity check after aligning both model weights and optimizer state at step 10
     assert saved_sd is not None
     m_clone.load_state_dict(m.state_dict())
-    opt_c2 = MuonWithZipSRAux(m_clone, muon_lr=0.05, aux_lr=5e-3, weight_decay=0.01, use_triton=False)
+    opt_c2 = MuonWithZipSRAux(
+        m_clone, muon_lr=0.05, aux_lr=5e-3, weight_decay=0.01, use_triton=False
+    )
     opt_c2.load_state_dict(opt.state_dict())
     x2 = torch.randint(0, 128, (2, 8))
     m(x2).pow(2).mean().backward()

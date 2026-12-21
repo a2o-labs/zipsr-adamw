@@ -21,15 +21,12 @@ from typing import Any
 
 import torch.nn as nn
 
+from .._dtensor import is_dtensor as _is_dtensor
 from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
 from ..losses.chunked_ce import _is_plain_linear, chunked_linear_cross_entropy
 from ..optim import ZipSRAdamW, build_zipsr_adamw
 
 _WARNED_SOFTCAP_FALLBACK: set[int] = set()
-
-
-def _is_dtensor(t: Any) -> bool:
-    return hasattr(t, "device_mesh") and hasattr(t, "placements")
 
 
 def resolve_base_and_lm_head(model: nn.Module) -> tuple[nn.Module, nn.Linear] | None:
@@ -58,9 +55,8 @@ def resolve_base_and_lm_head(model: nn.Module) -> tuple[nn.Module, nn.Linear] | 
     softcap = getattr(cfg, "final_logit_softcapping", None)
     logit_scale = getattr(cfg, "logit_scale", None)
     logits_scaling = getattr(cfg, "logits_scaling", None)
-    bad_scale = (
-        (logit_scale is not None and float(logit_scale) != 1.0)
-        or (logits_scaling is not None and float(logits_scaling) != 1.0)
+    bad_scale = (logit_scale is not None and float(logit_scale) != 1.0) or (
+        logits_scaling is not None and float(logits_scaling) != 1.0
     )
     if softcap is not None or bad_scale:
         mid = id(inner)
@@ -270,9 +266,7 @@ class ZipSROptimizerFactory:
         cfg.update(kwargs)
         lr = cfg.pop("lr", getattr(training_args, "learning_rate", 2e-5))
         weight_decay = cfg.pop("weight_decay", getattr(training_args, "weight_decay", 0.01))
-        grad_accum = cfg.pop(
-            "grad_accum", getattr(training_args, "gradient_accumulation_steps", 1)
-        )
+        grad_accum = cfg.pop("grad_accum", getattr(training_args, "gradient_accumulation_steps", 1))
         betas = cfg.pop(
             "betas",
             (

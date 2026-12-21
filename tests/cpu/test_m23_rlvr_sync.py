@@ -112,7 +112,9 @@ def test_zero_eager_vllm_sglang_import() -> None:
         "assert 'vllm' not in sys.modules and 'sglang' not in sys.modules; "
         "print('OK')"
     )
-    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
     assert proc.stdout.strip() == "OK"
 
 
@@ -152,7 +154,9 @@ def test_colocate_ipc_missing_entrypoint_and_direct_model_load_weights() -> None
     with pytest.raises(RuntimeError, match="weights were NOT delivered"):
         sync_strict.push_weights()
 
-    sync_sg_warn = ZipSRWeightSync(model, _EmptyEngine(), backend="sglang", transport="colocate_ipc")
+    sync_sg_warn = ZipSRWeightSync(
+        model, _EmptyEngine(), backend="sglang", transport="colocate_ipc"
+    )
     with pytest.warns(RuntimeWarning, match="weights were NOT delivered"):
         sync_sg_warn.push_weights()
 
@@ -161,10 +165,17 @@ def test_colocate_ipc_missing_entrypoint_and_direct_model_load_weights() -> None
 
     class _SimpleEngine:
         def __init__(self) -> None:
-            self.model = type("_M", (), {"load_weights": lambda _self, items: received.extend(items)})()
+            self.model = type(
+                "_M", (), {"load_weights": lambda _self, items: received.extend(items)}
+            )()
 
     sync_simple = ZipSRWeightSync(
-        model, _SimpleEngine(), backend="vllm_v1", transport="colocate_ipc", shard_index=3, use_fused_triton=True
+        model,
+        _SimpleEngine(),
+        backend="vllm_v1",
+        transport="colocate_ipc",
+        shard_index=3,
+        use_fused_triton=True,
     )
     stats = sync_simple.push_weights()
     assert len(received) == 1
@@ -176,6 +187,7 @@ def test_large_vocab_fp32_emb_telemetry_and_tied_dedup() -> None:
     # emb: 152064 * 8 = 1,216,512 params; trunk: 7,059,456 params -> emb share = 14.70%.
     emb_w = nn.Parameter(torch.randn(152064, 8, dtype=torch.float32))
     trunk = nn.Parameter(torch.randn(2656, 2658, dtype=torch.bfloat16))  # 7,059,648 elems
+
     class _Stub(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -188,7 +200,9 @@ def test_large_vocab_fp32_emb_telemetry_and_tied_dedup() -> None:
 
     m = _Stub()
     eng = _MockVLLM(colocate=True)
-    sync = ZipSRWeightSync(m, eng, backend="vllm_v1", transport="colocate_ipc", fp32_cast_mode="sr", verify_finite=True)
+    sync = ZipSRWeightSync(
+        m, eng, backend="vllm_v1", transport="colocate_ipc", fp32_cast_mode="sr", verify_finite=True
+    )
     stats = sync.push_weights(wake_tags=["weights"])
 
     assert eng.woken == [["weights"]]
@@ -248,21 +262,29 @@ def test_default_moe_weight_mapper_fused_and_per_expert() -> None:
     gu = torch.randn(4, 16, 8, dtype=torch.bfloat16)
     dn = torch.randn(4, 8, 8, dtype=torch.bfloat16)
 
-    fused_gu = default_moe_weight_mapper("model.layers.0.mlp.experts.gate_up_proj", gu, target_layout="fused")
+    fused_gu = default_moe_weight_mapper(
+        "model.layers.0.mlp.experts.gate_up_proj", gu, target_layout="fused"
+    )
     assert len(fused_gu) == 1 and fused_gu[0][0] == "model.layers.0.mlp.experts.w13_weight"
     assert fused_gu[0][1].data_ptr() == gu.data_ptr()  # zero-copy view!
 
-    fused_dn = default_moe_weight_mapper("model.layers.0.mlp.experts.down_proj", dn, target_layout="fused")
+    fused_dn = default_moe_weight_mapper(
+        "model.layers.0.mlp.experts.down_proj", dn, target_layout="fused"
+    )
     assert len(fused_dn) == 1 and fused_dn[0][0] == "model.layers.0.mlp.experts.w2_weight"
 
-    per_gu = default_moe_weight_mapper("model.layers.0.mlp.experts.gate_up_proj", gu, target_layout="per_expert")
+    per_gu = default_moe_weight_mapper(
+        "model.layers.0.mlp.experts.gate_up_proj", gu, target_layout="per_expert"
+    )
     assert len(per_gu) == 8
     assert per_gu[0][0] == "model.layers.0.mlp.experts.0.gate_proj.weight"
     assert per_gu[1][0] == "model.layers.0.mlp.experts.0.up_proj.weight"
     assert torch.equal(per_gu[0][1], gu[0, :8])
     assert torch.equal(per_gu[1][1], gu[0, 8:])
 
-    per_dn = default_moe_weight_mapper("model.layers.0.mlp.experts.down_proj", dn, target_layout="per_expert")
+    per_dn = default_moe_weight_mapper(
+        "model.layers.0.mlp.experts.down_proj", dn, target_layout="per_expert"
+    )
     assert len(per_dn) == 4
     assert per_dn[3][0] == "model.layers.0.mlp.experts.3.down_proj.weight"
 
@@ -272,7 +294,9 @@ def test_default_moe_weight_mapper_fused_and_per_expert() -> None:
     ]
 
     with pytest.raises(ValueError, match="even fused gate_up dim 1"):
-        default_moe_weight_mapper("layers.0.experts.gate_up_proj", torch.randn(2, 5, 4), target_layout="per_expert")
+        default_moe_weight_mapper(
+            "layers.0.experts.gate_up_proj", torch.randn(2, 5, 4), target_layout="per_expert"
+        )
 
 
 def test_fsdp2_layerwise_unshard_reshard() -> None:

@@ -54,6 +54,11 @@ _FORBIDDEN_TOPLEVEL_OPTIONAL_DEPS = (
     "torchao",
     "infinity",
     "megatrain",
+    "wandb",
+    "opentelemetry",
+    "prometheus_client",
+    "transformer_engine",
+    "torchtitan",
 )
 
 
@@ -110,11 +115,15 @@ def test_core_ast_zero_eager_optional_framework_imports() -> None:
                     for alias in node.names:
                         top = alias.name.split(".")[0]
                         if top in _FORBIDDEN_TOPLEVEL_OPTIONAL_DEPS:
-                            violations.append(f"{path}:{node.lineno}: eager top-level import {alias.name}")
+                            violations.append(
+                                f"{path}:{node.lineno}: eager top-level import {alias.name}"
+                            )
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     top = node.module.split(".")[0]
                     if top in _FORBIDDEN_TOPLEVEL_OPTIONAL_DEPS:
-                        violations.append(f"{path}:{node.lineno}: eager top-level from {node.module}")
+                        violations.append(
+                            f"{path}:{node.lineno}: eager top-level from {node.module}"
+                        )
     assert not violations, f"Forbidden eager optional framework imports: {violations}"
 
 

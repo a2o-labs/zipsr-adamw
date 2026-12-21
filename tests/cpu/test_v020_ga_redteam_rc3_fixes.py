@@ -76,8 +76,12 @@ class _MiniLM(nn.Module):
 class _MiniMoEModule(nn.Module):
     def __init__(self, num_e: int = 4, d_model: int = 64, ffn_dim: int = 64) -> None:
         super().__init__()
-        self.gate_up_proj = nn.Parameter(torch.randn(num_e, ffn_dim * 2, d_model, dtype=torch.bfloat16) * 0.02)
-        self.down_proj = nn.Parameter(torch.randn(num_e, d_model, ffn_dim, dtype=torch.bfloat16) * 0.02)
+        self.gate_up_proj = nn.Parameter(
+            torch.randn(num_e, ffn_dim * 2, d_model, dtype=torch.bfloat16) * 0.02
+        )
+        self.down_proj = nn.Parameter(
+            torch.randn(num_e, d_model, ffn_dim, dtype=torch.bfloat16) * 0.02
+        )
 
     def forward(
         self,
@@ -139,13 +143,19 @@ def test_rt20rc3_01_sentinel_param_shape_roundtrip_and_convert(tmp_path: Path) -
     model_pt = tmp_path / "model_sd.pt"
     torch.save(opt_sd, opt_pt)
     torch.save(model.state_dict(), model_pt)
-    rc = convert_main(["to-adamw", "--in", str(opt_pt), "--out", str(out_pt), "--model-state", str(model_pt)])
+    rc = convert_main(
+        ["to-adamw", "--in", str(opt_pt), "--out", str(out_pt), "--model-state", str(model_pt)]
+    )
     assert rc == 0
     adamw_sd = torch.load(out_pt, weights_only=False)
     model_live = _MiniLM(vocab=64, d_model=64, n_layers=2)
     named_live = dict(model_live.named_parameters())
     live_groups = [
-        {"params": [named_live[nm] for nm in g["param_names"]], "lr": g["lr"], "weight_decay": g["weight_decay"]}
+        {
+            "params": [named_live[nm] for nm in g["param_names"]],
+            "lr": g["lr"],
+            "weight_decay": g["weight_decay"],
+        }
         for g in adamw_sd["param_groups"]
     ]
     adamw = torch.optim.AdamW(live_groups, lr=1e-3)
@@ -157,7 +167,12 @@ def test_rt20rc3_01_sentinel_param_shape_roundtrip_and_convert(tmp_path: Path) -
     # 4. ExpertPagedZipSR(weights_and_states) state_dict() / load_state_dict() roundtrip.
     moe = _MiniMoEModel()
     bundle = build_zipsr_adamw(
-        moe, lr=1e-3, expert_chunked_3d=True, lazy_expert_step=True, use_triton=False, create_step_controller=False
+        moe,
+        lr=1e-3,
+        expert_chunked_3d=True,
+        lazy_expert_step=True,
+        use_triton=False,
+        create_step_controller=False,
     )
     ep = ExpertPagedZipSR(
         bundle.optimizer, model=moe, page_mode="weights_and_states", pin_memory=False
@@ -228,7 +243,11 @@ def test_rt20rc3_03_megatrain_protection_unnamed_guard_shared_storage_and_kahan(
         "weight_decay": 0.1,
         "lr": 2e-3,
     }
-    nodecay_group = {"params": [model.norm.weight, model.norm.bias], "weight_decay": 0.0, "lr": 1e-3}
+    nodecay_group = {
+        "params": [model.norm.weight, model.norm.bias],
+        "weight_decay": 0.0,
+        "lr": 1e-3,
+    }
     opt = ZipSRHostOptimizer(
         [decay_group, nodecay_group], model=model, pin_memory=False, use_triton=False
     )
@@ -257,7 +276,9 @@ def test_rt20rc3_03_megatrain_protection_unnamed_guard_shared_storage_and_kahan(
     flat = torch.randn(64 * 128, dtype=torch.float32)
     view_p = nn.Parameter(flat[: 64 * 64].view(64, 64))
     with pytest.warns(UserWarning, match="shared|storage"):
-        opt_shared = ZipSRHostOptimizer([("layers.0.q_proj.weight", view_p)], pin_memory=False, use_triton=False)
+        opt_shared = ZipSRHostOptimizer(
+            [("layers.0.q_proj.weight", view_p)], pin_memory=False, use_triton=False
+        )
     assert view_p.dtype == torch.float32
     assert view_p.untyped_storage().data_ptr() == flat.untyped_storage().data_ptr()
     assert len(opt_shared._demoted_ids) == 0
@@ -307,14 +328,24 @@ def test_rt20rc3_03_megatrain_protection_unnamed_guard_shared_storage_and_kahan(
         def estimate_packed_bytes(self, specs: list[tuple[torch.dtype, torch.Size]]) -> int:
             return orig_pool.estimate_packed_bytes(specs)
 
-        def acquire_slot(self, _d: object, need_bytes: int, **_kw: object) -> tuple[int, _AlignedSlabSlot, _AlignedSlabSlot]:
-            return 0, _AlignedSlabSlot(need_bytes, torch.device("cpu")), _AlignedSlabSlot(need_bytes, torch.device("cpu"))
+        def acquire_slot(
+            self, _d: object, need_bytes: int, **_kw: object
+        ) -> tuple[int, _AlignedSlabSlot, _AlignedSlabSlot]:
+            return (
+                0,
+                _AlignedSlabSlot(need_bytes, torch.device("cpu")),
+                _AlignedSlabSlot(need_bytes, torch.device("cpu")),
+            )
 
     orig_step_one = opt_k.base_optimizer._step_one_param
 
-    def _inject_kahan(d_w: torch.Tensor, grp: dict[str, object], li: int, gi: int, **kw: object) -> None:
+    def _inject_kahan(
+        d_w: torch.Tensor, grp: dict[str, object], li: int, gi: int, **kw: object
+    ) -> None:
         orig_step_one(d_w, grp, li, gi, **kw)  # type: ignore[arg-type]
-        opt_k.base_optimizer.state[d_w]["kahan_i8"] = torch.full((d_w.numel(),), 7, dtype=torch.int8)
+        opt_k.base_optimizer.state[d_w]["kahan_i8"] = torch.full(
+            (d_w.numel(),), 7, dtype=torch.int8
+        )
 
     # Seed state without `kahan_i8` so it is strictly newly created inside `_step_one_param`.
     use_fp32_k = opt_k.base_optimizer._should_use_fp32_state(pk, opt_k.param_groups[0])
@@ -349,7 +380,9 @@ def test_rt20rc3_05_auto_checkpoint_grad_accum_and_shared_layer_detach() -> None
     torch.manual_seed(3)
     # 1. auto_checkpoint=True retains <= 1 layer weight bytes in saved_tensors_hooks.
     model = _MiniLM(vocab=64, d_model=64, n_layers=3)
-    pager = LayerPagedZipSR(model, lr=1e-3, auto_checkpoint=True, pin_memory=False, use_triton=False)
+    pager = LayerPagedZipSR(
+        model, lr=1e-3, auto_checkpoint=True, pin_memory=False, use_triton=False
+    )
     one_layer_bytes = sum(
         int(pager.host_weights[p].numel() * pager.host_weights[p].element_size())
         for p in pager.host_weights
@@ -358,7 +391,7 @@ def test_rt20rc3_05_auto_checkpoint_grad_accum_and_shared_layer_detach() -> None
     # Inspect saved weight tensors via saved_tensors_hooks across 3 auto-checkpointed layers.
     saved_tensors: list[torch.Tensor] = []
     with torch.autograd.graph.saved_tensors_hooks(
-        lambda t: (saved_tensors.append(t.detach()) or len(saved_tensors) - 1),
+        lambda t: saved_tensors.append(t.detach()) or len(saved_tensors) - 1,
         lambda idx: saved_tensors[idx],
     ):
         loss = model(torch.randint(0, 64, (2, 4))).sum()
@@ -375,7 +408,9 @@ def test_rt20rc3_05_auto_checkpoint_grad_accum_and_shared_layer_detach() -> None
     # 2. grad_accum=2 WITHOUT checkpointing produces bwd_pin_hits == 0 (plus warns once).
     model_nc = _MiniLM(vocab=64, d_model=64, n_layers=2)
     with pytest.warns(UserWarning, match="without activation checkpointing"):
-        pager_nc = LayerPagedZipSR(model_nc, lr=1e-3, auto_checkpoint=False, pin_memory=False, use_triton=False)
+        pager_nc = LayerPagedZipSR(
+            model_nc, lr=1e-3, auto_checkpoint=False, pin_memory=False, use_triton=False
+        )
         for _ in range(2):
             model_nc(torch.randint(0, 64, (2, 4))).sum().backward()
     assert pager_nc.bwd_pin_hits == 0
@@ -448,8 +483,12 @@ def test_rt20rc3_07_08_clip_grad_norm_lr_scale_and_byte_accounting() -> None:
     norm_before = pager.clip_grad_norm_(1.0)
     assert float(norm_before.item()) > 10.0
     sq = sum(float(g.norm(2).item()) ** 2 for g in pager._pending_grads.values())
-    sq += sum(float(p.grad.norm(2).item()) ** 2 for p in model.parameters() if p.grad is not None and p not in pager._pending_grads)
-    assert (sq ** 0.5) == pytest.approx(1.0, rel=1e-4)
+    sq += sum(
+        float(p.grad.norm(2).item()) ** 2
+        for p in model.parameters()
+        if p.grad is not None and p not in pager._pending_grads
+    )
+    assert (sq**0.5) == pytest.approx(1.0, rel=1e-4)
 
     # Inject NaN into staged host grad -> controller must skip step with finite weights.
     p0 = next(iter(pager._pending_grads.keys()))
@@ -473,7 +512,8 @@ def test_rt20rc3_07_08_clip_grad_norm_lr_scale_and_byte_accounting() -> None:
         int(v.numel() * v.element_size())
         for st in pager.host_state.values()
         for k, v in st.items()
-        if k not in ("step", "ema_grad_norm", "ema_norm_step", "ema_world_size") and isinstance(v, torch.Tensor)
+        if k not in ("step", "ema_grad_norm", "ema_norm_step", "ema_world_size")
+        and isinstance(v, torch.Tensor)
     )
     assert rep2["host_state_bytes"] == expected_state_bytes
     pager.detach_layer_hooks()
@@ -481,9 +521,16 @@ def test_rt20rc3_07_08_clip_grad_norm_lr_scale_and_byte_accounting() -> None:
     # 2. ExpertPagedZipSR clip_grad_norm_ + lr_scale=0.0.
     moe = _MiniMoEModel()
     b_moe = build_zipsr_adamw(
-        moe, lr=1e-2, expert_chunked_3d=True, lazy_expert_step=True, use_triton=False, create_step_controller=False
+        moe,
+        lr=1e-2,
+        expert_chunked_3d=True,
+        lazy_expert_step=True,
+        use_triton=False,
+        create_step_controller=False,
     )
-    ep = ExpertPagedZipSR(b_moe.optimizer, model=moe, page_mode="weights_and_states", pin_memory=False)
+    ep = ExpertPagedZipSR(
+        b_moe.optimizer, model=moe, page_mode="weights_and_states", pin_memory=False
+    )
     gu_p = moe.layers[0].gate_up_proj
     ep._pending_sparse_grads[gu_p] = {0: torch.full((128, 64), 5.0, dtype=torch.float32)}
     n_sp = ep.clip_grad_norm_(1.0)
@@ -502,7 +549,9 @@ def test_rt20rc3_07_08_clip_grad_norm_lr_scale_and_byte_accounting() -> None:
     assert torch.equal(p_c.data, w_c)
 
     p_h = nn.Parameter(torch.randn(64, 64))
-    ho = ZipSRHostOptimizer([("layers.0.q_proj.weight", p_h)], lr=1e-2, pin_memory=False, use_triton=False)
+    ho = ZipSRHostOptimizer(
+        [("layers.0.q_proj.weight", p_h)], lr=1e-2, pin_memory=False, use_triton=False
+    )
     w_h = p_h.data.clone()
     p_h.grad = torch.ones_like(p_h)
     ho.step(lr_scale=0.0)
@@ -534,7 +583,14 @@ def test_rt20rc3_09_trl_axolotl_calc_dual_page_wiring(capsys: pytest.CaptureFixt
     trainer1 = SimpleNamespace(
         model=moe1,
         optimizer=None,
-        args=SimpleNamespace(learning_rate=1e-4, weight_decay=0.01, adam_beta1=0.9, adam_beta2=0.95, adam_epsilon=1e-8, gradient_accumulation_steps=1),
+        args=SimpleNamespace(
+            learning_rate=1e-4,
+            weight_decay=0.01,
+            adam_beta1=0.9,
+            adam_beta2=0.95,
+            adam_epsilon=1e-8,
+            gradient_accumulation_steps=1,
+        ),
     )
     opt1 = _create_zipsr_optimizer_for_trainer(trainer1, zcfg)
     assert isinstance(opt1, ExpertPagedZipSR)
@@ -557,7 +613,14 @@ def test_rt20rc3_09_trl_axolotl_calc_dual_page_wiring(capsys: pytest.CaptureFixt
     trainer2 = SimpleNamespace(
         model=moe2,
         optimizer=None,
-        args=SimpleNamespace(learning_rate=1e-4, weight_decay=0.01, adam_beta1=0.9, adam_beta2=0.95, adam_epsilon=1e-8, gradient_accumulation_steps=1),
+        args=SimpleNamespace(
+            learning_rate=1e-4,
+            weight_decay=0.01,
+            adam_beta1=0.9,
+            adam_beta2=0.95,
+            adam_epsilon=1e-8,
+            gradient_accumulation_steps=1,
+        ),
     )
     opt2 = plugin.create_optimizer(cfg2, trainer2)
     assert isinstance(opt2, ExpertPagedZipSR)
@@ -567,7 +630,7 @@ def test_rt20rc3_09_trl_axolotl_calc_dual_page_wiring(capsys: pytest.CaptureFixt
 
 
 def test_rt20rc3_10_ga_version_and_zero_stale_markers() -> None:
-    assert zipsr_adamw.__version__ == "0.2.0"
+    assert zipsr_adamw.__version__ == "0.2.2"
     pat = re.compile(r"0\.2\.0rc|PENDING LIVE G4 JSON|zipsr-adamw==0\.1\.3")
     scan_targets = [
         REPO_ROOT / "pyproject.toml",
@@ -641,4 +704,3 @@ def test_fp32_state_decision_cache_ignores_temporary_views() -> None:
     zopt.state.pop(tmp_f, None)
     assert zopt._should_use_fp32_state(p_quant, zopt.param_groups[0]) is False
     assert id(p_quant) in zopt._fp32_state_decision_cache
-

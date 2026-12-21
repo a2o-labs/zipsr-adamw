@@ -97,10 +97,18 @@ def test_neg_mm_01_rejects_4bit_muon_momentum() -> None:
 
 def test_muon_trunk_bytes_per_param_exact() -> None:
     bpp_fp32_sc = compute_muon_trunk_bytes_per_param(
-        4096, 4096, muon_momentum_mode="int8_block128", muon_weight_mode="bf16_sr", muon_scale_dtype="fp32"
+        4096,
+        4096,
+        muon_momentum_mode="int8_block128",
+        muon_weight_mode="bf16_sr",
+        muon_scale_dtype="fp32",
     )
     bpp_e8m0_sc = compute_muon_trunk_bytes_per_param(
-        4096, 4096, muon_momentum_mode="int8_block128", muon_weight_mode="bf16_sr", muon_scale_dtype="e8m0"
+        4096,
+        4096,
+        muon_momentum_mode="int8_block128",
+        muon_weight_mode="bf16_sr",
+        muon_scale_dtype="e8m0",
     )
     assert math.isclose(bpp_fp32_sc, 3.03125, rel_tol=0.0, abs_tol=1e-9)
     assert bpp_fp32_sc <= 3.04
@@ -119,7 +127,9 @@ def test_int8_prepare_bit_exact_step1_zero_and_tail_cols() -> None:
     m_s = torch.full((rows, n_blk), 9.0, dtype=torch.float32)
     out = torch.empty((rows, cols), dtype=torch.bfloat16)
 
-    _muon_int8_prepare_ref(g, m_q, m_s, out, beta=0.95, nesterov=True, is_first=True, scale_dtype="fp32")
+    _muon_int8_prepare_ref(
+        g, m_q, m_s, out, beta=0.95, nesterov=True, is_first=True, scale_dtype="fp32"
+    )
     # Row 1 (all zeros): s_new == 1.0, q == 0.
     assert float(m_s[1, 0].item()) == 1.0
     assert float(m_s[1, 1].item()) == 1.0
@@ -132,12 +142,16 @@ def test_int8_prepare_bit_exact_step1_zero_and_tail_cols() -> None:
     # Exact formula check for row 0 block 0 and tail block 1.
     m_new_0 = 0.05 * g[0].float()
     s0 = max(float(m_new_0[:128].abs().max().item()) / 127.0, 1e-30)
-    q0_exp = torch.clamp(torch.floor(torch.clamp(m_new_0[:128] / s0, -127.0, 127.0) + 0.5), -127.0, 127.0).to(torch.int8)
+    q0_exp = torch.clamp(
+        torch.floor(torch.clamp(m_new_0[:128] / s0, -127.0, 127.0) + 0.5), -127.0, 127.0
+    ).to(torch.int8)
     assert math.isclose(float(m_s[0, 0].item()), s0, rel_tol=1e-6, abs_tol=1e-12)
     assert torch.equal(m_q[0, :128], q0_exp)
 
     s1 = max(float(m_new_0[128:].abs().max().item()) / 127.0, 1e-30)
-    q1_exp = torch.clamp(torch.floor(torch.clamp(m_new_0[128:] / s1, -127.0, 127.0) + 0.5), -127.0, 127.0).to(torch.int8)
+    q1_exp = torch.clamp(
+        torch.floor(torch.clamp(m_new_0[128:] / s1, -127.0, 127.0) + 0.5), -127.0, 127.0
+    ).to(torch.int8)
     assert math.isclose(float(m_s[0, 1].item()), s1, rel_tol=1e-6, abs_tol=1e-12)
     assert torch.equal(m_q[0, 128:], q1_exp)
 
@@ -145,7 +159,9 @@ def test_int8_prepare_bit_exact_step1_zero_and_tail_cols() -> None:
     m_q_e = torch.zeros((rows, cols), dtype=torch.int8)
     m_s_e = torch.full((rows, n_blk), 127, dtype=torch.uint8)
     out_e = torch.empty((rows, cols), dtype=torch.bfloat16)
-    _muon_int8_prepare_ref(g, m_q_e, m_s_e, out_e, beta=0.95, nesterov=False, is_first=True, scale_dtype="e8m0")
+    _muon_int8_prepare_ref(
+        g, m_q_e, m_s_e, out_e, beta=0.95, nesterov=False, is_first=True, scale_dtype="e8m0"
+    )
     decoded = decode_e8m0_to_f32(m_s_e)
     assert torch.isfinite(decoded).all() and (decoded > 0).all()
     assert int(m_s_e[1, 0].item()) == 127  # amax==0 -> 2^0 == 1.0
@@ -160,7 +176,14 @@ def test_philox7_bf16_sr_writeback_unbiasedness() -> None:
     eff_lr = 0.0005  # << 0.5 * ULP_bf16(1.0) = 0.00390625!
     expected = 1.0 - eff_lr
     _muon_bf16_sr_writeback_ref(
-        p, ortho, lr=lr, eff_lr=eff_lr, weight_decay=0.0, base_seed=123456789, step_counter=1, philox_rounds=7
+        p,
+        ortho,
+        lr=lr,
+        eff_lr=eff_lr,
+        weight_decay=0.0,
+        base_seed=123456789,
+        step_counter=1,
+        philox_rounds=7,
     )
     sr_mean = float(p.float().mean().item())
     # Pure RTN would stay stuck at 1.0 (error = 5e-4); SR should be unbiased within ~3e-5.
@@ -189,7 +212,9 @@ def test_muon_int8_bf16_casting_moonlight_and_meta_mismatch() -> None:
     assert m.fc.weight.dtype == torch.bfloat16
     assert m.embed_tokens.weight.dtype == torch.float32
     assert m.ln.weight.dtype == torch.float32
-    assert math.isclose(opt._compute_eff_lr(0.01, 256, 128), 0.01 * 0.2 * math.sqrt(256.0), rel_tol=1e-9)
+    assert math.isclose(
+        opt._compute_eff_lr(0.01, 256, 128), 0.01 * 0.2 * math.sqrt(256.0), rel_tol=1e-9
+    )
 
     ids = torch.randint(0, 32, (2, 8))
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
@@ -214,7 +239,9 @@ def test_muon_int8_bf16_casting_moonlight_and_meta_mismatch() -> None:
 
     # Mismatched meta fails closed!
     m2 = _Model()
-    opt_fp32 = MuonWithZipSRAux(m2, muon_momentum_mode="fp32", muon_weight_mode="fp32", use_triton=False)
+    opt_fp32 = MuonWithZipSRAux(
+        m2, muon_momentum_mode="fp32", muon_weight_mode="fp32", use_triton=False
+    )
     with pytest.raises(ValueError, match="zipsr_muon_meta mismatch"):
         opt_fp32.load_state_dict(sd, strict_meta=True)
 

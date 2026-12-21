@@ -1,0 +1,139 @@
+name: CI (CPU)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: "ci-cpu-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-type:
+    name: lint-and-type
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install lint and type tools (zero torch download)
+        run: |
+          uv venv .venv-lint
+          uv pip install --python .venv-lint/bin/python "ruff==0.17.8" "mypy>=1.11"
+
+      - name: Ruff isolated undefined-name and tab check
+        run: .venv-lint/bin/ruff check --isolated --select F821,F823,W191 src tests examples benchmarks scripts fuzz
+
+      - name: Ruff lint
+        run: .venv-lint/bin/ruff check src tests examples benchmarks scripts fuzz
+
+      - name: Ruff format check
+        run: .venv-lint/bin/ruff format --check src tests examples benchmarks scripts fuzz
+
+      - name: Mypy type check
+        run: .venv-lint/bin/mypy src/zipsr_adamw fuzz
+
+      - name: Zero-torch calculator HTML sync check
+        run: PYTHONPATH=src .venv-lint/bin/python -B -m zipsr_adamw.cli.calc --check-html-sync
+
+      - name: Verify GitHub Actions SHA pinning
+        run: .venv-lint/bin/python -B scripts/check_github_actions_pins.py .github/workflows/*.yml
+
+  cpu-tests:
+    name: cpu-tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      HIP_VISIBLE_DEVICES: ""
+      PYTHONHASHSEED: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: py310-torch24
+            python: "3.10"
+            torch_spec: "torch==2.4.1+cpu"
+            coverage: false
+          - name: py313-torch25
+            python: "3.13"
+            torch_spec: "torch==2.5.1+cpu"
+            coverage: false
+          - name: py311-latest
+            python: "3.11"
+            torch_spec: "torch"
+            coverage: true
+          - name: py313-latest
+            python: "3.13"
+            torch_spec: "torch"
+            coverage: false
+    steps:
+      - name: Checkout repository (full history for PR diff-cover)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ (matrix.coverage && github.event_name == 'pull_request') && 0 || 1 }}
+          persist-credentials: false
+
+      - name: Set up uv and Python ${{ matrix.python }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+
+      - name: Create venv and install CPU PyTorch + package
+        env:
+          TORCH_SPEC: ${{ matrix.torch_spec }}
+          WANT_COV: ${{ matrix.coverage }}
+        run: |
+          uv venv .venv-cpu
+          uv pip install --python .venv-cpu/bin/python --index-url https://download.pytorch.org/whl/cpu "${TORCH_SPEC}"
+          uv pip install --python .venv-cpu/bin/python -e ".[dev]"
+          if [ "${WANT_COV}" = "true" ]; then
+            uv pip install --python .venv-cpu/bin/python "pytest-cov>=5.0" "diff-cover>=9.0"
+          fi
+
+      - name: Run CPU test suite (with coverage)
+        if: matrix.coverage
+        run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20 --cov=zipsr_adamw --cov-report=xml:coverage.xml --cov-report=term-missing
+
+      - name: Run CPU test suite
+        if: ${{ !matrix.coverage }}
+        run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20
+
+      - name: Enforce PR diff coverage (>= 80%)
+        if: matrix.coverage && github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          .venv-cpu/bin/diff-cover coverage.xml --compare-branch="origin/${BASE_REF}" --fail-under=80
+
+      - name: Run CPU quickstart synthetic benchmark
+        run: |
+          .venv-cpu/bin/python benchmarks/quickstart_synthetic.py --device cpu > quickstart_cpu.json
+          .venv-cpu/bin/python -c '
+          import json
+          data = json.loads(open("quickstart_cpu.json", encoding="utf-8").read())
+          assert data.get("state_bpp_actual", 0) > 0, data
+          print("quickstart_cpu OK", data["state_bpp_actual"])
+          '

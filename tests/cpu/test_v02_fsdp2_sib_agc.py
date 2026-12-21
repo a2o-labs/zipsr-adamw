@@ -82,7 +82,9 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_agc_row_shard0_invariance_even_and_uneven_zero_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_agc_row_shard0_invariance_even_and_uneven_zero_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     clipper = ZeroSyncInBackwardClipper(clip_mode="agc_row", agc_clip_factor=0.02, agc_eps=1e-3)
 
     # Forbid `.item()` during clipping to prove zero host sync.
@@ -103,7 +105,11 @@ def test_agc_row_shard0_invariance_even_and_uneven_zero_sync(monkeypatch: pytest
             s1_c, fin1 = clipper.clip(w[split:], g[split:])
             cat_c = torch.cat([s0_c, s1_c], dim=0)
             assert torch.equal(full_c, cat_c), f"max_diff={(full_c - cat_c).abs().max()}"
-            assert fin_full.dtype == torch.bool and fin0.dtype == torch.bool and fin1.dtype == torch.bool
+            assert (
+                fin_full.dtype == torch.bool
+                and fin0.dtype == torch.bool
+                and fin1.dtype == torch.bool
+            )
     finally:
         monkeypatch.setattr(torch.Tensor, "item", orig_item)
 
@@ -143,7 +149,10 @@ def test_ema_norm_warmup_spike_clamp_and_nan_fuse(monkeypatch: pytest.MonkeyPatc
         monkeypatch.setattr(torch.Tensor, "item", orig_item)
 
     assert bool(fin_spike.item()) is True
-    assert float(torch.linalg.vector_norm(clipped_spike.float()).item()) <= 3.0 * float(ema_before_spike.item()) + 1e-2
+    assert (
+        float(torch.linalg.vector_norm(clipped_spike.float()).item())
+        <= 3.0 * float(ema_before_spike.item()) + 1e-2
+    )
     assert float(ema_after_spike.item()) < 1.5 * float(ema_before_spike.item())
     assert bool(fin_nan.item()) is False
     assert torch.count_nonzero(clipped_nan) == 0
@@ -220,9 +229,13 @@ def test_all_10_fail_closed_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     dtm1 = _FakeFSDP2Module(_DTModel((_FakeShard("Shard", 1),)))
     opt_dt1 = ZipSRAdamW(dtm1.parameters(), lr=1e-3, use_triton=False, state_format="subclass")
     with pytest.raises(ValueError, match="Shard\\(1\\)"):
-        FSDP2StepInBackwardController(dtm1, opt_dt1, clip_mode="agc_row", strict_shard_invariant=True)
+        FSDP2StepInBackwardController(
+            dtm1, opt_dt1, clip_mode="agc_row", strict_shard_invariant=True
+        )
     with pytest.warns(UserWarning, match="ema_norm"):
-        ctl_fb = FSDP2StepInBackwardController(dtm1, opt_dt1, clip_mode="agc_row", strict_shard_invariant=False)
+        ctl_fb = FSDP2StepInBackwardController(
+            dtm1, opt_dt1, clip_mode="agc_row", strict_shard_invariant=False
+        )
     assert ctl_fb._param_clip_mode[id(dtm1.inner.w)] == "ema_norm"
 
     # Guard 9: Tied weights auto-deferred to finish_step()
@@ -316,10 +329,7 @@ def test_fsdp2_gloo_2rank_cross_rank_nonfinite_detection() -> None:
     port = _find_free_port()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    procs = [
-        ctx.Process(target=_gloo_worker, args=(r, 2, port, q))
-        for r in range(2)
-    ]
+    procs = [ctx.Process(target=_gloo_worker, args=(r, 2, port, q)) for r in range(2)]
     for p in procs:
         p.start()
     for p in procs:

@@ -1,0 +1,211 @@
+name: Security (CodeQL, Bandit, zizmor, DCO, License)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  merge_group:
+  schedule:
+    - cron: "30 18 * * 1"
+
+permissions: {}
+
+concurrency:
+  group: "security-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  codeql:
+    name: codeql (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    if: github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, actions]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+
+  bandit:
+    name: bandit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule'
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Run Bandit SAST (SARIF + fail on medium+)
+        run: |
+          uv venv .venv-bandit
+          uv pip install --python .venv-bandit/bin/python "bandit[sarif]==1.9.4"
+          .venv-bandit/bin/bandit -r src/zipsr_adamw scripts fuzz -ll -ii --severity-level medium --confidence-level medium -f sarif -o bandit.sarif
+
+      - name: Upload Bandit SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: bandit.sarif
+          category: bandit
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Audit workflows with zizmor (SARIF upload)
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          inputs: .github/workflows/
+          advanced-security: true
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Enforce PR-blocking zizmor gate
+        run: |
+          python -m pip install --no-cache-dir "zizmor==1.33.1"
+          zizmor --pedantic .github/workflows/
+
+      - name: Verify strict 40-char SHA pinning on all workflows
+        run: python -B scripts/check_github_actions_pins.py .github/workflows/*.yml
+
+  dco-check:
+    name: dco-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR / merge_group history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify Signed-off-by trailer on all non-merge commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          revs = subprocess.check_output(
+              ["git", "rev-list", "--no-merges", f"{base_sha}..{head_sha}"], text=True
+          ).split()
+          if not revs:
+              print("DCO_OK: no non-merge commits in range")
+              raise SystemExit(0)
+          pat = re.compile(r"^Signed-off-by:\s+.+<[^<>\s]+@[^<>\s]+>\s*$", re.MULTILINE)
+          bad = []
+          for sha in revs:
+              msg = subprocess.check_output(["git", "log", "-1", "--format=%B", sha], text=True)
+              author = subprocess.check_output(["git", "log", "-1", "--format=%an", sha], text=True).strip()
+              if author == "dependabot[bot]":
+                  continue
+              if not pat.search(msg):
+                  bad.append(sha[:12])
+          if bad:
+              print(f"DCO_FAIL: missing Signed-off-by trailer on commits: {bad}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"DCO_OK: {len(revs)} commit(s) signed off")
+          PY
+
+  license-audit:
+    name: license-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Audit runtime dependency licenses and Apache-2.0 source headers
+        run: |
+          uv venv .venv-lic
+          uv pip install --python .venv-lic/bin/python --index-url https://download.pytorch.org/whl/cpu "torch"
+          uv pip install --python .venv-lic/bin/python . "pip-licenses==6.0.2"
+          .venv-lic/bin/pip-licenses --format=json > licenses.json
+          .venv-lic/bin/python - <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path("licenses.json").read_text(encoding="utf-8"))
+          banned = ("GPL", "AGPL", "LGPL", "SSPL", "BUSL", "EUPL", "CPAL", "GNU GENERAL PUBLIC", "AFFERO")
+          bad = []
+          found_self = False
+          for entry in data:
+              name = entry.get("Name", "")
+              lic = str(entry.get("License", ""))
+              lic_u = lic.upper()
+              if name.lower().replace("_", "-") == "zipsr-adamw":
+                  found_self = True
+                  assert "APACHE" in lic_u, f"Unexpected self license: {lic!r}"
+              if any(tok in lic_u for tok in banned):
+                  bad.append((name, lic))
+          assert found_self, "zipsr-adamw missing from pip-licenses output"
+          if bad:
+              print(f"LICENSE_FAIL: forbidden copyleft deps: {bad}", file=sys.stderr)
+              raise SystemExit(1)
+          missing_hdr = []
+          for p in sorted(pathlib.Path("src/zipsr_adamw").rglob("*.py")):
+              head = p.read_text(encoding="utf-8")[:600]
+              if "Apache License, Version 2.0" not in head:
+                  missing_hdr.append(str(p))
+          if missing_hdr:
+              print(f"HEADER_FAIL: missing Apache-2.0 header: {missing_hdr}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"LICENSE_AUDIT_OK: {len(data)} package(s) clean, all src headers Apache-2.0")
+          PY

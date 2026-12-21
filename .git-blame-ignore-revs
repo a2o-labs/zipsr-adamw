@@ -1,0 +1,8 @@
+# Commits ignored by `git blame` (configure locally via:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+# GitHub automatically honors this file once committed on `main`).
+#
+# Isolated mechanical formatting baseline (`style: apply ruff format across repository`):
+# Replace the placeholder line below with the full 40-char commit SHA after committing
+# the isolated `P0-a` formatting PR.
+# <REPLACE_WITH_40_CHAR_P0A_RUFF_FORMAT_COMMIT_SHA>

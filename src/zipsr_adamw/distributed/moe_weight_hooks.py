@@ -43,8 +43,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .._device import get_device_module, is_accelerator_tensor
+from .._dtensor import unwrap_local as _unwrap_local
 from ..kernels.triton_moe3d import launch_zipsr_moe3d_step, moe_expert_state_geometry
-from ..optim import _unwrap_local
 from .cpu_offload import SLAB_ALIGNMENT_BYTES, safe_pin_memory
 
 
@@ -65,7 +65,9 @@ def allocate_aligned_host_weight(
     raw = torch.empty(alloc_bytes, dtype=torch.uint8, device="cpu")
     if pin_memory and target_device is not None and target_device.type != "cpu":
         raw = safe_pin_memory(raw, device=target_device, enabled=True)
-    off = (SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)) % SLAB_ALIGNMENT_BYTES
+    off = (
+        SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)
+    ) % SLAB_ALIGNMENT_BYTES
     aligned_view = raw[off : off + nbytes].view(p_cpu.dtype).view(p_cpu.shape)
     aligned_view.copy_(p_cpu)
     return aligned_view, raw
@@ -122,6 +124,14 @@ class ExpertLRUCache:
             old.copy_(new_slice.detach().to(device=old.device, dtype=old.dtype))
             self._entries.move_to_end(key)
 
+    def evict_param(self, layer_id: int, param_idx: int) -> int:
+        """Evict all cached expert slices belonging to `(layer_id, param_idx, *)` (`RT021-03`)."""
+        keys = [k for k in self._entries if k[0] == layer_id and k[1] == param_idx]
+        for k in keys:
+            ev = self._entries.pop(k)
+            self.cur_bytes -= int(ev.numel() * ev.element_size())
+        return len(keys)
+
     def clear(self) -> None:
         self._entries.clear()
         self.cur_bytes = 0
@@ -132,14 +142,24 @@ def _detect_expert_pair(module: nn.Module) -> tuple[str, str, bool] | None:
     if hasattr(module, "gate_up_proj") and hasattr(module, "down_proj"):
         gu = module.gate_up_proj
         dn = module.down_proj
-        if isinstance(gu, nn.Parameter) and isinstance(dn, nn.Parameter) and gu.ndim in (3, 4) and dn.ndim == 3:
+        if (
+            isinstance(gu, nn.Parameter)
+            and isinstance(dn, nn.Parameter)
+            and gu.ndim in (3, 4)
+            and dn.ndim == 3
+        ):
             return "gate_up_proj", "down_proj", False
     if hasattr(module, "w13") and hasattr(module, "w2"):
         w13_m = module.w13
         w2_m = module.w2
         gu = getattr(w13_m, "weight", None)
         dn = getattr(w2_m, "weight", None)
-        if isinstance(gu, nn.Parameter) and isinstance(dn, nn.Parameter) and gu.ndim in (3, 4) and dn.ndim == 3:
+        if (
+            isinstance(gu, nn.Parameter)
+            and isinstance(dn, nn.Parameter)
+            and gu.ndim in (3, 4)
+            and dn.ndim == 3
+        ):
             return "w13.weight", "w2.weight", True
     return None
 
@@ -232,16 +252,24 @@ def _fetch_active_weight_slice(
         pager.weight_bytes_transferred += n_active * inner_numel * elem_sz
         if not is_accelerator_tensor(torch.empty(0, device=target_device)):
             return torch.index_select(host_w, 0, active_idx_cpu).contiguous()
-        need_bytes = pager._slab_pool.estimate_packed_bytes([(host_w.dtype, (n_active, *inner_shape))])
+        need_bytes = pager._slab_pool.estimate_packed_bytes(
+            [(host_w.dtype, (n_active, *inner_shape))]
+        )
         s_idx, h_slot, d_slot = pager._slab_pool.acquire_slot(
-            target_device, need_bytes, slot_idx=slot_idx, need_device=True, use_pin_memory=pager.use_pin_memory
+            target_device,
+            need_bytes,
+            slot_idx=slot_idx,
+            need_device=True,
+            use_pin_memory=pager.use_pin_memory,
         )
         assert d_slot is not None
         h_v = h_slot.view(host_w.dtype, (n_active, *inner_shape))
         d_v = d_slot.view(host_w.dtype, (n_active, *inner_shape))
         torch.index_select(host_w, 0, active_idx_cpu, out=h_v)
         mod = get_device_module(target_device)
-        st_stream = pager._get_copy_streams(target_device)[s_idx % len(pager._get_copy_streams(target_device))]
+        st_stream = pager._get_copy_streams(target_device)[
+            s_idx % len(pager._get_copy_streams(target_device))
+        ]
         cur_stream = mod.current_stream(target_device)
         with mod.stream(st_stream):
             d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
@@ -265,16 +293,24 @@ def _fetch_active_weight_slice(
     if miss_eids:
         miss_idx_cpu = torch.tensor(miss_eids, dtype=torch.int64, device="cpu")
         if is_accelerator_tensor(torch.empty(0, device=target_device)):
-            need_bytes = pager._slab_pool.estimate_packed_bytes([(host_w.dtype, (len(miss_eids), *inner_shape))])
+            need_bytes = pager._slab_pool.estimate_packed_bytes(
+                [(host_w.dtype, (len(miss_eids), *inner_shape))]
+            )
             s_idx, h_slot, d_slot = pager._slab_pool.acquire_slot(
-                target_device, need_bytes, slot_idx=slot_idx, need_device=True, use_pin_memory=pager.use_pin_memory
+                target_device,
+                need_bytes,
+                slot_idx=slot_idx,
+                need_device=True,
+                use_pin_memory=pager.use_pin_memory,
             )
             assert d_slot is not None
             h_v = h_slot.view(host_w.dtype, (len(miss_eids), *inner_shape))
             d_v = d_slot.view(host_w.dtype, (len(miss_eids), *inner_shape))
             torch.index_select(host_w, 0, miss_idx_cpu, out=h_v)
             mod = get_device_module(target_device)
-            st_stream = pager._get_copy_streams(target_device)[s_idx % len(pager._get_copy_streams(target_device))]
+            st_stream = pager._get_copy_streams(target_device)[
+                s_idx % len(pager._get_copy_streams(target_device))
+            ]
             cur_stream = mod.current_stream(target_device)
             with mod.stream(st_stream):
                 d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
@@ -392,7 +428,9 @@ def commit_pending_sparse_grad(
     pager.bytes_skipped_estimate += 2 * n_cold * bytes_per_expert_state
 
     w_active = torch.index_select(host_w, 0, eff_idx_cpu).to(device=dev)
-    keys = ("m_q", "m_scale", "v_q", "v_scale", "expert_steps") + (("kahan_i8",) if has_kahan else ())
+    keys = ("m_q", "m_scale", "v_q", "v_scale", "expert_steps") + (
+        ("kahan_i8",) if has_kahan else ()
+    )
     sub_st: dict[str, Any] = {"step": int(host_st.get("step", 0))}
     for mk in keys:
         sub_st[mk] = torch.index_select(_unwrap_local(host_st[mk]), 0, eff_idx_cpu).to(device=dev)
@@ -550,14 +588,24 @@ class _PagedMoEExpertsFn(torch.autograd.Function):
         tk_idx = top_k_index.detach().reshape(-1, top_k_index.shape[-1])
         tk_w = top_k_weights.detach().reshape(-1, top_k_weights.shape[-1])
 
-        raw_unique = torch.unique(tk_idx.to(device="cpu", dtype=torch.int64), sorted=True).reshape(-1)
+        raw_unique = torch.unique(tk_idx.to(device="cpu", dtype=torch.int64), sorted=True).reshape(
+            -1
+        )
         active_idx_cpu = raw_unique[raw_unique >= 0]
         dev = hidden_states.device
-        gu_active_raw = _fetch_active_weight_slice(pager, layer_id, 0, gu_param, active_idx_cpu, dev, slot_idx=0)
-        dn_active_raw = _fetch_active_weight_slice(pager, layer_id, 1, dn_param, active_idx_cpu, dev, slot_idx=1)
+        gu_active_raw = _fetch_active_weight_slice(
+            pager, layer_id, 0, gu_param, active_idx_cpu, dev, slot_idx=0
+        )
+        dn_active_raw = _fetch_active_weight_slice(
+            pager, layer_id, 1, dn_param, active_idx_cpu, dev, slot_idx=1
+        )
 
         gu_logical = pager.host_weights[gu_param].shape
-        gu_2d_view = gu_active_raw.view(active_idx_cpu.numel(), -1, gu_logical[-1]) if gu_active_raw.ndim == 4 else gu_active_raw
+        gu_2d_view = (
+            gu_active_raw.view(active_idx_cpu.numel(), -1, gu_logical[-1])
+            if gu_active_raw.ndim == 4
+            else gu_active_raw
+        )
 
         out_2d = _routed_swiglu_fwd(h_2d, tk_idx, tk_w, gu_2d_view, dn_active_raw, active_idx_cpu)
 
@@ -569,7 +617,9 @@ class _PagedMoEExpertsFn(torch.autograd.Function):
         elif layer_id in pager._ckpt_layers or layer_id in pager._fwd_seen_layers:
             pager._bwd_weight_pin.clear()
             pager._bwd_weight_pin[layer_id] = (gu_active_raw, dn_active_raw)
-            pager.max_pinned_layers_seen = max(pager.max_pinned_layers_seen, len(pager._bwd_weight_pin))
+            pager.max_pinned_layers_seen = max(
+                pager.max_pinned_layers_seen, len(pager._bwd_weight_pin)
+            )
         else:
             pager._fwd_seen_layers.add(layer_id)
 
@@ -612,11 +662,19 @@ class _PagedMoEExpertsFn(torch.autograd.Function):
             gu_active_raw, dn_active_raw = pinned
             pager.bwd_pin_hits += 1
         else:
-            gu_active_raw = _fetch_active_weight_slice(pager, layer_id, 0, gu_param, active_idx_cpu, dev, slot_idx=0)
-            dn_active_raw = _fetch_active_weight_slice(pager, layer_id, 1, dn_param, active_idx_cpu, dev, slot_idx=1)
+            gu_active_raw = _fetch_active_weight_slice(
+                pager, layer_id, 0, gu_param, active_idx_cpu, dev, slot_idx=0
+            )
+            dn_active_raw = _fetch_active_weight_slice(
+                pager, layer_id, 1, dn_param, active_idx_cpu, dev, slot_idx=1
+            )
 
         gu_logical = pager.host_weights[gu_param].shape
-        gu_2d_view = gu_active_raw.view(active_idx_cpu.numel(), -1, gu_logical[-1]) if gu_active_raw.ndim == 4 else gu_active_raw
+        gu_2d_view = (
+            gu_active_raw.view(active_idx_cpu.numel(), -1, gu_logical[-1])
+            if gu_active_raw.ndim == 4
+            else gu_active_raw
+        )
         go_2d = grad_output.detach().reshape(-1, ctx.orig_shape[-1])
 
         grad_h, grad_w, d_gu_2d, d_dn = _routed_swiglu_bwd(
@@ -637,12 +695,22 @@ class _PagedMoEExpertsFn(torch.autograd.Function):
         dn_tok: torch.Tensor | None = None
         if need_gu:
             pager._staged_sparse_grads.setdefault(gu_param, []).append(
-                (active_idx_cpu, d_gu.detach().to(device="cpu", dtype=torch.float32), int(layer_id), 0)
+                (
+                    active_idx_cpu,
+                    d_gu.detach().to(device="cpu", dtype=torch.float32),
+                    int(layer_id),
+                    0,
+                )
             )
             gu_tok = torch.empty_like(gu_sent)
         if need_dn:
             pager._staged_sparse_grads.setdefault(dn_param, []).append(
-                (active_idx_cpu, d_dn.detach().to(device="cpu", dtype=torch.float32), int(layer_id), 1)
+                (
+                    active_idx_cpu,
+                    d_dn.detach().to(device="cpu", dtype=torch.float32),
+                    int(layer_id),
+                    1,
+                )
             )
             dn_tok = torch.empty_like(dn_sent)
 
@@ -664,8 +732,14 @@ def _offsets_to_topk_index_weights(
     num_tokens: int,
     offsets: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Adapt TorchTitan cumulative `offsets[E]` into `(top_k_index[T,1], top_k_weights[T,1])`."""
-    off_cpu = offsets.detach().to(device="cpu", dtype=torch.int64).reshape(-1)
+    """Adapt TorchTitan cumulative `offsets[E]` into `(top_k_index[T,1], top_k_weights[T,1])`.
+
+    Validates monotonic non-decreasing cumulative offsets (`>= 0`) and explicitly leaves
+    dropped tail tokens `>= offsets[-1]` unassigned (`idx=-1`, `weight=0.0`, closing `RT20-04`).
+    """
+    if offsets.ndim != 1:
+        raise ValueError(f"offsets_E must be a 1D tensor [E], got shape {tuple(offsets.shape)}")
+    off_cpu = offsets.detach().to(device="cpu", dtype=torch.int64)
     idx = torch.full((num_tokens, 1), -1, dtype=torch.int64, device=offsets.device)
     weights = torch.zeros((num_tokens, 1), dtype=torch.float32, device=offsets.device)
     prev = 0
@@ -680,6 +754,9 @@ def _offsets_to_topk_index_weights(
             idx[prev:end_clamped, 0] = e_id
             weights[prev:end_clamped, 0] = 1.0
         prev = end_clamped
+    if prev < num_tokens:
+        idx[prev:, 0] = -1
+        weights[prev:, 0] = 0.0
     return idx, weights
 
 
@@ -721,7 +798,10 @@ class DualPagedMoEHandle:
         self.pager._pending_sparse_grads.clear()
         self.pager._pending_sparse_meta.clear()
         self.pager._staged_sparse_grads.clear()
-        if self.model is not None and getattr(self.model, "_zipsr_expert_pager", None) is self.pager:
+        if (
+            self.model is not None
+            and getattr(self.model, "_zipsr_expert_pager", None) is self.pager
+        ):
             delattr(self.model, "_zipsr_expert_pager")
         for rec in self.records:
             rec.module.forward = rec.orig_forward  # type: ignore[method-assign]
@@ -791,7 +871,9 @@ def attach_dual_paged_moe_hooks(model: nn.Module, pager: Any) -> DualPagedMoEHan
                 if top_k_weights is None:
                     # TorchTitan RoutedExperts signature: (hidden_states, offsets)
                     h_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
-                    tk_idx, tk_w = _offsets_to_topk_index_weights(h_2d.shape[0], top_k_index_or_offsets)
+                    tk_idx, tk_w = _offsets_to_topk_index_weights(
+                        h_2d.shape[0], top_k_index_or_offsets
+                    )
                 else:
                     tk_idx = top_k_index_or_offsets
                     tk_w = top_k_weights
@@ -890,7 +972,12 @@ def attach_dual_paged_moe_hooks(model: nn.Module, pager: Any) -> DualPagedMoEHan
             if staged:
                 for act_idx, d_act, l_id, p_idx in staged:
                     _accumulate_pending_sparse_grad(
-                        pager, p_sent, act_idx, d_act, layer_id=l_id, param_idx=p_idx  # type: ignore[arg-type]
+                        pager,
+                        p_sent,
+                        act_idx,
+                        d_act,
+                        layer_id=l_id,
+                        param_idx=p_idx,  # type: ignore[arg-type]
                     )
             p_sent.grad = None
 

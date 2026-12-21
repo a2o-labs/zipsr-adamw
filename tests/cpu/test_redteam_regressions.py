@@ -152,7 +152,9 @@ def test_p0_03_controller_auto_hooks_bf16_override_and_moe_flush() -> None:
 
     # ga=5 auto-installs hooks and allocates transient FP32 buffer
     m2 = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
-    b2 = build_zipsr_adamw(m2, lr=1e-2, grad_accum=5, use_transient_fp32_grad="auto", use_triton=False)
+    b2 = build_zipsr_adamw(
+        m2, lr=1e-2, grad_accum=5, use_transient_fp32_grad="auto", use_triton=False
+    )
     assert b2.controller is not None
     for idx in range(5):
         with b2.controller.microstep_context(idx):
@@ -163,7 +165,12 @@ def test_p0_03_controller_auto_hooks_bf16_override_and_moe_flush() -> None:
     m3 = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
     w3_init = m3.weight.detach().clone()
     b3 = build_zipsr_adamw(
-        m3, lr=1e-2, grad_accum=5, use_transient_fp32_grad="auto", step_in_backward=True, use_triton=False
+        m3,
+        lr=1e-2,
+        grad_accum=5,
+        use_transient_fp32_grad="auto",
+        step_in_backward=True,
+        use_triton=False,
     )
     assert b3.controller is not None
     for idx in range(5):
@@ -198,7 +205,12 @@ def test_p0_04_fp32_mantissa_preserved_and_cast_2d_option() -> None:
     with torch.no_grad():
         lin.weight.fill_(1.0 + 1e-5)
     b = build_zipsr_adamw(
-        lin, mode="bf16_sr_noeco", lr=1e-6, weight_decay=0.0, cast_2d_to_bf16=False, use_triton=False
+        lin,
+        mode="bf16_sr_noeco",
+        lr=1e-6,
+        weight_decay=0.0,
+        cast_2d_to_bf16=False,
+        use_triton=False,
     )
     lin(torch.ones(2, 64)).sum().backward()
     b.optimizer.step()
@@ -223,10 +235,18 @@ def test_p0_04_fp32_mantissa_preserved_and_cast_2d_option() -> None:
 def test_p0_05_accelerate_bridge_sync_step_clip_and_multiproc_guard() -> None:
     m = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
     b = build_zipsr_adamw(
-        m, lr=1e-2, weight_decay=0.0, use_cautious=False, grad_accum=5, use_transient_fp32_grad="auto", use_triton=False
+        m,
+        lr=1e-2,
+        weight_decay=0.0,
+        use_cautious=False,
+        grad_accum=5,
+        use_transient_fp32_grad="auto",
+        use_triton=False,
     )
     assert b.controller is not None
-    acc = SimpleNamespace(sync_gradients=False, num_processes=1, clip_grad_norm_=torch.nn.utils.clip_grad_norm_)
+    acc = SimpleNamespace(
+        sync_gradients=False, num_processes=1, clip_grad_norm_=torch.nn.utils.clip_grad_norm_
+    )
     bridge = AccelerateZipSRBridge(acc, m, b.optimizer, b.controller, max_grad_norm=0.1)
     for _ in range(4):
         acc.sync_gradients = False
@@ -243,10 +263,18 @@ def test_p0_05_accelerate_bridge_sync_step_clip_and_multiproc_guard() -> None:
     # Clipping must clip BF16 _transient_grad_overrides in-place
     m2 = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
     b2 = build_zipsr_adamw(
-        m2, lr=1.0, weight_decay=0.0, use_cautious=False, grad_accum=5, use_transient_fp32_grad="auto", use_triton=False
+        m2,
+        lr=1.0,
+        weight_decay=0.0,
+        use_cautious=False,
+        grad_accum=5,
+        use_transient_fp32_grad="auto",
+        use_triton=False,
     )
     assert b2.controller is not None
-    acc2 = SimpleNamespace(sync_gradients=False, num_processes=1, clip_grad_norm_=torch.nn.utils.clip_grad_norm_)
+    acc2 = SimpleNamespace(
+        sync_gradients=False, num_processes=1, clip_grad_norm_=torch.nn.utils.clip_grad_norm_
+    )
     bridge2 = AccelerateZipSRBridge(acc2, m2, b2.optimizer, b2.controller, max_grad_norm=0.1)
     for _ in range(4):
         m2.weight.grad = torch.full_like(m2.weight, 100.0)
@@ -255,11 +283,15 @@ def test_p0_05_accelerate_bridge_sync_step_clip_and_multiproc_guard() -> None:
     m2.weight.grad = torch.full_like(m2.weight, 1e-4)
     b2.controller.sync_transient_to_params()
     bridge2.clip_grad_norm_(max_norm=0.1)
-    ov_norm = float(torch.linalg.vector_norm(b2.optimizer._transient_grad_overrides[id(m2.weight)]).item())
+    ov_norm = float(
+        torch.linalg.vector_norm(b2.optimizer._transient_grad_overrides[id(m2.weight)]).item()
+    )
     assert ov_norm == pytest.approx(0.1, rel=1e-3)
 
     # Multi-process without DDPTransientFP32GradController must fail closed
-    acc_mp = SimpleNamespace(sync_gradients=False, num_processes=2, clip_grad_norm_=torch.nn.utils.clip_grad_norm_)
+    acc_mp = SimpleNamespace(
+        sync_gradients=False, num_processes=2, clip_grad_norm_=torch.nn.utils.clip_grad_norm_
+    )
     bridge_mp = AccelerateZipSRBridge(acc_mp, m2, b2.optimizer, b2.controller)
     with pytest.raises(RuntimeError, match="num_processes > 1"):
         bridge_mp.after_backward()
@@ -300,8 +332,12 @@ def test_p0_06_hf_titan_protection_and_1d_bf16_sr() -> None:
     groups = match_titan_param_group(m_tt, cfg)
     assert isinstance(groups, list) and len(groups) >= 3
     opt_tt = cfg.build(params=groups)
-    norm_grp = next(g for g in opt_tt.param_groups if any(p is m_tt.norm.weight for p in g["params"]))
-    head_grp = next(g for g in opt_tt.param_groups if any(p is m_tt.lm_head.weight for p in g["params"]))
+    norm_grp = next(
+        g for g in opt_tt.param_groups if any(p is m_tt.norm.weight for p in g["params"])
+    )
+    head_grp = next(
+        g for g in opt_tt.param_groups if any(p is m_tt.lm_head.weight for p in g["params"])
+    )
     assert norm_grp["weight_decay"] == 0.0
     assert head_grp["cautious_exempt"] is True
     assert opt_tt._should_apply_cautious(m_tt.lm_head.weight, head_grp) is False
@@ -328,7 +364,10 @@ def test_p1_01_chunked_ce_legacy_signature_and_mt_foreach_wiring() -> None:
         patch("zipsr_adamw.optim.TRITON_ZIPSR_AVAILABLE", True),
         patch("zipsr_adamw.optim.is_triton_device", return_value=True),
         patch.object(torch.Tensor, "is_cuda", new=True),
-        patch("zipsr_adamw.optim.launch_zipsr_multitensor_step", side_effect=lambda b, **kw: mt_calls.append(b["n_tensors"])),
+        patch(
+            "zipsr_adamw.optim.launch_zipsr_multitensor_step",
+            side_effect=lambda b, **kw: mt_calls.append(b["n_tensors"]),
+        ),
         patch.object(torch, "_foreach_addcdiv_", wraps=torch._foreach_addcdiv_) as spy_fe,
     ):
         opt.step()
@@ -350,9 +389,9 @@ def test_p1_02_chunked_ce_zero_graph_breaks_zero_item_and_wrapped_head() -> None
 
     # Zero Dynamo graph breaks + fullgraph=True compile
     torch._dynamo.reset()
-    exp = torch._dynamo.explain(lambda a, b: chunked_linear_cross_entropy(a, head, b, chunk_size=4))(
-        h.detach(), targets
-    )
+    exp = torch._dynamo.explain(
+        lambda a, b: chunked_linear_cross_entropy(a, head, b, chunk_size=4)
+    )(h.detach(), targets)
     assert exp.graph_break_count == 0
     torch._dynamo.reset()
     fn_comp = torch.compile(
@@ -389,7 +428,9 @@ def test_p1_02_chunked_ce_zero_graph_breaks_zero_item_and_wrapped_head() -> None
 def _ddp_p1_03_worker(rank: int, world_size: int, port: int, q: mp.Queue) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["HIP_VISIBLE_DEVICES"] = ""
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size)
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
+    )
     try:
         torch.manual_seed(123)
 
@@ -459,7 +500,9 @@ def test_p1_03_ddp_unused_no_decay_and_missing_bucket_fail_closed() -> None:
 def _dtensor_p1_04_worker(rank: int, world_size: int, port: int, q: mp.Queue) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["HIP_VISIBLE_DEVICES"] = ""
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size)
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
+    )
     try:
         mesh = init_device_mesh("cpu", (world_size,))
         full_w = torch.randn(190, 128, dtype=torch.bfloat16)
@@ -473,7 +516,15 @@ def _dtensor_p1_04_worker(rank: int, world_size: int, port: int, q: mp.Queue) ->
         st = opt_u.state[dt_uneven]
         local_type = type(st["exp_avg"].to_local()).__name__
         bpp = probe["state_bytes"] / float(dt_uneven.to_local().numel())
-        q.put((rank, local_type, probe["num_quantized_params"], probe["num_fp32_params"], round(bpp, 4)))
+        q.put(
+            (
+                rank,
+                local_type,
+                probe["num_quantized_params"],
+                probe["num_fp32_params"],
+                round(bpp, 4),
+            )
+        )
     finally:
         dist.destroy_process_group()
 
@@ -508,7 +559,12 @@ def test_p1_05_fallback_bf16_non_multiple_no_rtn_stagnation(mode: str) -> None:
     with torch.no_grad():
         conv.weight.fill_(1.0)
     opt = ZipSRAdamW(
-        conv.parameters(), lr=1e-3, weight_decay=0.0, mode=mode, use_cautious=False, use_triton=False
+        conv.parameters(),
+        lr=1e-3,
+        weight_decay=0.0,
+        mode=mode,
+        use_cautious=False,
+        use_triton=False,
     )
     for _ in range(100):
         conv.weight.grad = torch.full_like(conv.weight, 0.1)
@@ -539,11 +595,17 @@ def test_p1_06_grouping_segments_pos_embed_3d_moe_and_eco_guard() -> None:
     b = build_zipsr_adamw(moe, use_triton=False)
     assert b.optimizer.eco_ef_cap == pytest.approx(0.15)
     assert b.optimizer._should_apply_cautious(moe.experts_w1, b.optimizer.param_groups[0]) is True
-    assert b.optimizer._should_apply_cautious(moe.router.weight, b.optimizer.param_groups[0]) is False
+    assert (
+        b.optimizer._should_apply_cautious(moe.router.weight, b.optimizer.param_groups[0]) is False
+    )
 
     # DIFF-1 guard
     with pytest.raises(ValueError, match="bf16_sr_noeco"):
-        ZipSRAdamW([nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))], mode="bf16_sr_noeco", eco_ef_gain=0.5)
+        ZipSRAdamW(
+            [nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))],
+            mode="bf16_sr_noeco",
+            eco_ef_gain=0.5,
+        )
 
 
 def test_p1_07_and_p1_08_defaults_mixin_and_packaging() -> None:
@@ -614,10 +676,24 @@ def test_p2_01_p2_02_p2_03_p2_04_p2_05_p2_06() -> None:
         inv_den = 1.0 / (sqrt_v_bc2 + 1e-8)
         scale_sqrt_bc2 = torch.sqrt(v_sc) * inv_sbc2
         q_lo, p_left = dyn4_sr_prob_and_quant_nodiv(
-            v_pos, sqrt_v_bc2, inv_den, inv_v_sc, scale_sqrt_bc2, 1.0 / scale_sqrt_bc2, 1e-8, torch.zeros_like(v_pos)
+            v_pos,
+            sqrt_v_bc2,
+            inv_den,
+            inv_v_sc,
+            scale_sqrt_bc2,
+            1.0 / scale_sqrt_bc2,
+            1e-8,
+            torch.zeros_like(v_pos),
         )
         q_hi, _ = dyn4_sr_prob_and_quant_nodiv(
-            v_pos, sqrt_v_bc2, inv_den, inv_v_sc, scale_sqrt_bc2, 1.0 / scale_sqrt_bc2, 1e-8, torch.full_like(v_pos, 1.0 - 1e-7)
+            v_pos,
+            sqrt_v_bc2,
+            inv_den,
+            inv_v_sc,
+            scale_sqrt_bc2,
+            1.0 / scale_sqrt_bc2,
+            1e-8,
+            torch.full_like(v_pos, 1.0 - 1e-7),
         )
         expected_codes = torch.arange(1, 15, dtype=torch.uint8)
         assert torch.equal(q_lo, expected_codes)
@@ -636,13 +712,17 @@ def test_p2_01_p2_02_p2_03_p2_04_p2_05_p2_06() -> None:
     p_g.grad = torch.randn_like(p_g)
     opt_save.step()
     sd = opt_save.state_dict()
-    opt_load = ZipSRAdamW([{"params": [p_g], "capturable": True}], capturable=False, use_triton=False)
+    opt_load = ZipSRAdamW(
+        [{"params": [p_g], "capturable": True}], capturable=False, use_triton=False
+    )
     opt_load.load_state_dict(sd, load_hparams=False)
     assert isinstance(opt_load.state[p_g]["step"], torch.Tensor)
 
     v1_sd = {
         "state": {0: {"step": 3, "m": torch.zeros(16), "v": torch.ones(16)}},
-        "param_groups": [{"params": [0], "lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.0}],
+        "param_groups": [
+            {"params": [0], "lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.0}
+        ],
         "zipsr_meta": {"schema_version": 1, "mode": "bf16_sr_noeco", "block_size": 128},
     }
     v2_sd = migrate_v1_state_dict(v1_sd)
@@ -664,7 +744,11 @@ def test_p2_01_p2_02_p2_03_p2_04_p2_05_p2_06() -> None:
     with (
         patch.object(triton_v3, "TRITON_ZIPSR_AVAILABLE", True),
         patch.object(triton_v3, "_TRITON_OP_MODE", "triton_op"),
-        patch.object(triton_v3, "triton_launch_kwargs", return_value={"num_warps": 1, "num_stages": 2, "maxnreg": 64}),
+        patch.object(
+            triton_v3,
+            "triton_launch_kwargs",
+            return_value={"num_warps": 1, "num_stages": 2, "maxnreg": 64},
+        ),
         patch.object(torch.ops.zipsr_adamw, "step_single") as spy_op,
     ):
         triton_v3.launch_zipsr_single_step(

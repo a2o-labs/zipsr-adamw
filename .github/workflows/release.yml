@@ -1,0 +1,188 @@
+name: Release (OIDC PyPI + Attest + SBOM)
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify only without publishing"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: "release-${{ github.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Verify tag matches pyproject.toml version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          tag = os.environ["TAG_NAME"]
+          expected = tag[1:] if tag.startswith("v") else tag
+          with open("pyproject.toml", "rb") as fh:
+              proj_ver = tomllib.load(fh)["project"]["version"]
+          assert proj_ver == expected, f"Tag {tag!r} != pyproject version {proj_ver!r}"
+          print("TAG_MATCH_OK", proj_ver)
+          PY
+
+      - name: Build wheel and sdist
+        run: uv build --wheel --sdist --out-dir dist/
+
+      - name: Twine check, clean-venv smoke, golden checkpoints, SBOM, and SHA256SUMS
+        run: |
+          set -euo pipefail
+          uv venv "${RUNNER_TEMP}/venv-rel"
+          uv pip install --python "${RUNNER_TEMP}/venv-rel/bin/python" --index-url https://download.pytorch.org/whl/cpu "torch"
+          uv pip install --python "${RUNNER_TEMP}/venv-rel/bin/python" "twine>=6.0" "cyclonedx-bom>=7.0" "pytest>=8.0"
+          "${RUNNER_TEMP}/venv-rel/bin/twine" check --strict dist/*
+
+          for ART in dist/zipsr_adamw-*.whl dist/zipsr_adamw-*.tar.gz; do
+            VENV="${RUNNER_TEMP}/smoke-$(basename "${ART}" | tr -c 'a-zA-Z0-9' '_')"
+            uv venv "${VENV}"
+            uv pip install --python "${VENV}/bin/python" --index-url https://download.pytorch.org/whl/cpu "torch"
+            uv pip install --python "${VENV}/bin/python" --no-deps "${ART}"
+            (
+              cd "${RUNNER_TEMP}"
+              "${VENV}/bin/python" -I -B -c 'import zipsr_adamw; assert len(zipsr_adamw.__all__) == 87; print("OK", zipsr_adamw.__version__)'
+              "${VENV}/bin/zipsr-calc" --model modernllama-3.48b --gpu 24g --format json >/dev/null
+              "${VENV}/bin/zipsr-convert" --help >/dev/null
+            )
+          done
+
+          "${RUNNER_TEMP}/venv-rel/bin/python" -B scripts/generate_golden_checkpoints.py --verify-only
+          CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" "${RUNNER_TEMP}/venv-rel/bin/pytest" tests/cpu/test_golden_checkpoints.py -v
+
+          # Generate CycloneDX SBOM as a release asset for OpenSSF Scorecard SBOM=10/10.
+          uv venv "${RUNNER_TEMP}/venv-sbom"
+          uv pip install --python "${RUNNER_TEMP}/venv-sbom/bin/python" --no-deps dist/zipsr_adamw-*.whl
+          "${RUNNER_TEMP}/venv-rel/bin/cyclonedx-py" environment "${RUNNER_TEMP}/venv-sbom/bin/python" \
+            --of JSON -o dist/zipsr-adamw.cdx.json
+
+          (
+            cd dist
+            sha256sum zipsr_adamw-*.whl zipsr_adamw-*.tar.gz zipsr-adamw.cdx.json > SHA256SUMS
+          )
+
+      - name: Upload release distribution artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dists
+          path: dist/
+          retention-days: 14
+
+  attest-and-github-release:
+    name: attest-and-github-release
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository (for gh release --verify-tag / --generate-notes)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Attest build provenance (Sigstore / SLSA via actions/attest)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/zipsr_adamw-*.whl
+            dist/zipsr_adamw-*.tar.gz
+
+      - name: Export provenance bundles, update SHA256SUMS, and create GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          if [ -n "${BUNDLE_PATH}" ] && [ -f "${BUNDLE_PATH}" ]; then
+            cp "${BUNDLE_PATH}" "dist/zipsr-adamw-${TAG_NAME}.intoto.jsonl"
+            cp "${BUNDLE_PATH}" "dist/zipsr-adamw-${TAG_NAME}.sigstore.json"
+          else
+            echo "ERROR: missing attestation bundle path for Signed-Releases=10/10" >&2
+            exit 1
+          fi
+          (
+            cd dist
+            sha256sum zipsr_adamw-*.whl zipsr_adamw-*.tar.gz zipsr-adamw.cdx.json \
+              "zipsr-adamw-${TAG_NAME}.intoto.jsonl" "zipsr-adamw-${TAG_NAME}.sigstore.json" > SHA256SUMS
+          )
+          PRE_FLAG=""
+          case "${TAG_NAME}" in
+            *a*|*b*|*rc*|*dev*) PRE_FLAG="--prerelease" ;;
+          esac
+          gh release create "${TAG_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            dist/zipsr_adamw-*.whl \
+            dist/zipsr_adamw-*.tar.gz \
+            dist/SHA256SUMS \
+            dist/zipsr-adamw.cdx.json \
+            "dist/zipsr-adamw-${TAG_NAME}.intoto.jsonl" \
+            "dist/zipsr-adamw-${TAG_NAME}.sigstore.json" \
+            --generate-notes --verify-tag ${PRE_FLAG}
+
+  publish-pypi:
+    name: publish-pypi
+    needs: [build-and-verify, attest-and-github-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/zipsr-adamw
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Remove non-distribution metadata before PyPI upload
+        run: rm -f dist/SHA256SUMS dist/*.cdx.json dist/*.intoto.jsonl dist/*.sigstore.json
+
+      - name: Publish to PyPI via OIDC Trusted Publishing (PEP 740 attestations ON)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true

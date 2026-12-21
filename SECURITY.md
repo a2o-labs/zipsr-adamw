@@ -4,7 +4,9 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `0.1.x` | Yes       |
+| `0.2.x` | Yes (Active) |
+| `0.3.x` | Upcoming / Preview |
+| `0.1.x` | No (Upgrade to `0.2.x`) |
 
 ## Reporting a Vulnerability
 
@@ -14,7 +16,12 @@ Instead, report suspected vulnerabilities privately via GitHub Security Advisori
 
 - Affected package version and commit hash;
 - PyTorch, Triton, CUDA/ROCm, and Python versions;
-- Minimal reproduction steps and impact assessment (for example, unsafe deserialization via `torch.load`, out-of-bounds kernel indexing, or distributed memory corruption).
+- Minimal reproducible proof-of-concept (PoC) and impact assessment (for example, unsafe deserialization via `torch.load`, out-of-bounds kernel indexing, workflow privilege escalation, or distributed memory corruption).
+
+### Duplicate & AI-Generated Report Triage
+
+- Security advisories are credited to the first valid reporter only.
+- Automated or AI-assisted reports without a reproducible PoC demonstrating concrete impact against a supported version will be closed without CVE assignment.
 
 ## Checkpoint Deserialization Safety
 

@@ -40,8 +40,9 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from .._device import get_device_module, safe_pin_memory
+from .._dtensor import unwrap_local as _unwrap_local
 from ..grouping import split_zipsr_param_groups
-from ..optim import ZipSRAdamW, _unwrap_local
+from ..optim import ZipSRAdamW
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL
 from .cpu_offload import (
     SLAB_ALIGNMENT_BYTES,
@@ -131,7 +132,9 @@ def _allocate_aligned_host_tensor(
     is_accel = target_device is not None and target_device.type in ("cuda", "xpu")
     if pin_memory and is_accel:
         raw = safe_pin_memory(raw, device=target_device, enabled=True)
-    off = (SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)) % SLAB_ALIGNMENT_BYTES
+    off = (
+        SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)
+    ) % SLAB_ALIGNMENT_BYTES
     aligned_view = raw[off : off + nbytes].view(src_cpu.dtype).view(src_cpu.shape)
     aligned_view.copy_(src_cpu)
     return aligned_view, raw
@@ -237,7 +240,9 @@ def _assert_no_ddp(model: nn.Module) -> None:
                 )
 
 
-def _first_floating_input_dtype(args: tuple[Any, ...], kwargs: dict[str, Any]) -> torch.dtype | None:
+def _first_floating_input_dtype(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> torch.dtype | None:
     for obj in args:
         if isinstance(obj, torch.Tensor) and obj.is_floating_point():
             return obj.dtype
@@ -438,7 +443,12 @@ class LayerPagedZipSR(torch.optim.Optimizer):
 
         eligible_ids: set[int] = set()
         for g in self.base_optimizer.param_groups:
-            if g.get("zipsr_emb") or g.get("zipsr_norm") or g.get("fp32_state") or g.get("cautious_exempt"):
+            if (
+                g.get("zipsr_emb")
+                or g.get("zipsr_norm")
+                or g.get("fp32_state")
+                or g.get("cautious_exempt")
+            ):
                 continue
             for p in g["params"]:
                 pid = id(p)
@@ -483,6 +493,12 @@ class LayerPagedZipSR(torch.optim.Optimizer):
     def state(self, value: dict[torch.Tensor, dict[str, Any]]) -> None:
         self.host_state = value
 
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        """Delegate `add_param_group` to `base_optimizer` while rejecting `capturable=True` (`RT021-05`)."""
+        if bool(param_group.get("capturable", False)):
+            raise ValueError("LayerPagedZipSR does not support capturable=True param groups.")
+        self.base_optimizer.add_param_group(param_group)
+
     def _get_copy_streams(self, device: torch.device) -> list[Any]:
         mod = get_device_module(device)
         idx = int(device.index if device.index is not None else mod.current_device())
@@ -496,7 +512,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
     def _sync_host_weight_pin(self, p: nn.Parameter, target_device: torch.device) -> torch.Tensor:
         hw = self.host_weights[p]
         is_accel = target_device.type in ("cuda", "xpu")
-        need_dtype_sync = (not self.demote_to_bf16) and p.is_floating_point() and hw.dtype != p.dtype
+        need_dtype_sync = (
+            (not self.demote_to_bf16) and p.is_floating_point() and hw.dtype != p.dtype
+        )
         need_pin = (
             self.use_pin_memory
             and is_accel
@@ -557,7 +575,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             d_v = d_slot.view(hw.dtype, hw.shape)
             h_v.copy_(hw)
             mod = get_device_module(target_dev)
-            st_stream = self._get_copy_streams(target_dev)[s_idx % len(self._get_copy_streams(target_dev))]
+            st_stream = self._get_copy_streams(target_dev)[
+                s_idx % len(self._get_copy_streams(target_dev))
+            ]
             cur_stream = mod.current_stream(target_dev)
             with mod.stream(st_stream):
                 d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
@@ -565,7 +585,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 ev.record(st_stream)
             cur_stream.wait_event(ev)
             # Clone out of the ring slot so subsequent layer prefetches never corrupt saved weights.
-            w_out = d_v.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else d_v.clone()
+            w_out = (
+                d_v.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else d_v.clone()
+            )
         if grad_enabled_outer and is_recompute:
             pin_map = self._bwd_weight_pin.setdefault(layer_id, {})
             pin_map[param] = w_out
@@ -574,7 +596,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         return w_out
 
     def _stage_param_grad(self, param: nn.Parameter, grad: torch.Tensor) -> None:
-        self._staged_grads.setdefault(param, []).append(grad.detach().to(device="cpu", dtype=torch.float32))
+        self._staged_grads.setdefault(param, []).append(
+            grad.detach().to(device="cpu", dtype=torch.float32)
+        )
 
     def _attach_layers(self, layer_list: list[nn.Module], eligible_ids: set[int]) -> None:
         paged_seen: set[int] = set()
@@ -678,7 +702,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
 
                     w_map: dict[int, torch.Tensor] = {}
                     for p in _rec.unique_params:
-                        hw_now = self._sync_host_weight_pin(p, p.device if p.device.type != "cpu" else self._orig_meta[p][0])
+                        hw_now = self._sync_host_weight_pin(
+                            p, p.device if p.device.type != "cpu" else self._orig_meta[p][0]
+                        )
                         hw_dt = hw_now.dtype
                         compute_dt = (
                             inp_dt
@@ -731,7 +757,12 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                     grad_enabled = bool(torch.is_grad_enabled())
                     in_ckpt_outer = _is_inside_checkpoint_forward()
                     in_ckpt_recompute = _is_inside_checkpoint_recompute()
-                    if self.auto_checkpoint and grad_enabled and not in_ckpt_outer and not in_ckpt_recompute:
+                    if (
+                        self.auto_checkpoint
+                        and grad_enabled
+                        and not in_ckpt_outer
+                        and not in_ckpt_recompute
+                    ):
                         return _torch_checkpoint(
                             _run_layer_inner, *args, use_reentrant=False, **kwargs
                         )
@@ -877,13 +908,18 @@ class LayerPagedZipSR(torch.optim.Optimizer):
     ) -> dict[str, Any]:
         host_st = self.host_state.get(param_key)
         if host_st is not None and (
-            "step" in host_st or "exp_avg" in host_st or "m_q" in host_st or "expert_steps" in host_st
+            "step" in host_st
+            or "exp_avg" in host_st
+            or "m_q" in host_st
+            or "expert_steps" in host_st
         ):
             return host_st
         p_local = _unwrap_local(shape_ref)
         use_fp32 = self.base_optimizer._should_use_fp32_state(p_local, group)
         capturable = bool(group.get("capturable", self.base_optimizer.capturable))
-        p_cpu_ref = p_local if p_local.device.type == "cpu" else torch.empty_like(p_local, device="cpu")
+        p_cpu_ref = (
+            p_local if p_local.device.type == "cpu" else torch.empty_like(p_local, device="cpu")
+        )
         raw_st = self.base_optimizer._init_param_state(
             p_cpu_ref, group, use_fp32_state=use_fp32, capturable=capturable
         )
@@ -944,7 +980,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                     has_subclass_state = True
                     break
                 state_items.append((k, v_loc))
-        lr_sc_dev = lr_scale.to(device=target_dev) if isinstance(lr_scale, torch.Tensor) else lr_scale
+        lr_sc_dev = (
+            lr_scale.to(device=target_dev) if isinstance(lr_scale, torch.Tensor) else lr_scale
+        )
         if has_subclass_state:
             capturable = bool(group.get("capturable", self.base_optimizer.capturable))
             mod = get_device_module(target_dev)
@@ -982,7 +1020,10 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 self.base_optimizer._fp32_state_decision_cache.pop(id(d_w), None)
                 self.base_optimizer._mt_cache.clear()
             return
-        specs: list[tuple[torch.dtype, torch.Size]] = [(hw.dtype, hw.shape), (torch.float32, g_host.shape)]
+        specs: list[tuple[torch.dtype, torch.Size]] = [
+            (hw.dtype, hw.shape),
+            (torch.float32, g_host.shape),
+        ]
         specs.extend((t.dtype, t.shape) for _k, t in state_items)
         need_bytes = self._slab_pool.estimate_packed_bytes(specs)
         s_idx, h_slot, d_slot = self._slab_pool.acquire_slot(
@@ -1014,7 +1055,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                     dev_st[k] = v
 
         mod = get_device_module(target_dev)
-        st_stream = self._get_copy_streams(target_dev)[s_idx % len(self._get_copy_streams(target_dev))]
+        st_stream = self._get_copy_streams(target_dev)[
+            s_idx % len(self._get_copy_streams(target_dev))
+        ]
         cur_stream = mod.current_stream(target_dev)
         with mod.stream(st_stream):
             d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
@@ -1025,7 +1068,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self.bytes_transferred_h2d += int(h_slot.cursor)
         self.base_optimizer.state[d_w] = dev_st
         try:
-            lr_sc_dev = lr_scale.to(device=target_dev) if isinstance(lr_scale, torch.Tensor) else lr_scale
+            lr_sc_dev = (
+                lr_scale.to(device=target_dev) if isinstance(lr_scale, torch.Tensor) else lr_scale
+            )
             self.base_optimizer._step_one_param(
                 d_w,
                 group,
@@ -1055,7 +1100,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 )
             for k, v in dev_st.items():
                 if k not in ("step",) and k not in {tk for tk, *_ in transfers}:
-                    host_st[k] = v.detach().to(device="cpu").clone() if isinstance(v, torch.Tensor) else v
+                    host_st[k] = (
+                        v.detach().to(device="cpu").clone() if isinstance(v, torch.Tensor) else v
+                    )
         finally:
             self.base_optimizer.state.pop(d_w, None)
             self.base_optimizer._fp32_state_decision_cache.pop(id(d_w), None)
@@ -1136,13 +1183,19 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             global_idx = 0
             for group in self.base_optimizer.param_groups:
                 lr_raw = group["lr"]
-                lr_f = float(lr_raw.item() if isinstance(lr_raw, torch.Tensor) else lr_raw) * scale_val
+                lr_f = (
+                    float(lr_raw.item() if isinstance(lr_raw, torch.Tensor) else lr_raw) * scale_val
+                )
                 wd_f = float(group["weight_decay"])
                 for local_idx, p in enumerate(group["params"]):
                     if p in self.host_weights:
                         g_host = self._pending_grads.pop(p, None)
                         self._staged_grads.pop(p, None)
-                        if g_host is not None and scale_val != 0.0 and not (lr_f == 0.0 and wd_f == 0.0):
+                        if (
+                            g_host is not None
+                            and scale_val != 0.0
+                            and not (lr_f == 0.0 and wd_f == 0.0)
+                        ):
                             self._step_paged_param(
                                 p,
                                 g_host,
@@ -1153,7 +1206,11 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                                 scale_val=scale_val,
                             )
                     else:
-                        if p.grad is not None and scale_val != 0.0 and not (lr_f == 0.0 and wd_f == 0.0):
+                        if (
+                            p.grad is not None
+                            and scale_val != 0.0
+                            and not (lr_f == 0.0 and wd_f == 0.0)
+                        ):
                             self._step_resident_param(
                                 p,
                                 group,
@@ -1225,7 +1282,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
 
     def report_host_vs_device_bytes(self) -> dict[str, Any]:
         """Return honest host vs device memory accounting across all paged and resident parameters."""
-        host_weight_bytes = sum(int(hw.numel() * hw.element_size()) for hw in self.host_weights.values())
+        host_weight_bytes = sum(
+            int(hw.numel() * hw.element_size()) for hw in self.host_weights.values()
+        )
         num_paged_params = sum(int(hw.numel()) for hw in self.host_weights.values())
         host_state_bytes = 0
         paged_host_state_bytes = 0
@@ -1259,7 +1318,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         megatrain_fp32_equiv_bytes = num_paged_params * 12
         paged_total_bytes = host_weight_bytes + paged_host_state_bytes
         total_host_bpp = float(paged_total_bytes) / float(max(num_paged_params, 1))
-        host_compression_ratio = float(megatrain_fp32_equiv_bytes) / float(max(paged_total_bytes, 1))
+        host_compression_ratio = float(megatrain_fp32_equiv_bytes) / float(
+            max(paged_total_bytes, 1)
+        )
         return {
             "host_weight_bytes": int(host_weight_bytes),
             "host_state_bytes": int(host_state_bytes),

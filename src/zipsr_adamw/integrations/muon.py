@@ -37,6 +37,7 @@ import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 
+from .._dtensor import unwrap_local as _unwrap_local
 from ..grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
     _name_matches_exempt_cautious,
@@ -57,10 +58,6 @@ _VALID_MUON_MOMENTUM_MODES: tuple[str, ...] = ("fp32", "int8_block128")
 _VALID_MUON_WEIGHT_MODES: tuple[str, ...] = ("fp32", "bf16_sr")
 _VALID_MUON_SCALE_DTYPES: tuple[str, ...] = ("fp32", "e8m0")
 _VALID_MUON_ADJUST_LR_MODES: tuple[str, ...] = ("match_shape", "moonlight", "none")
-
-
-def _unwrap_local(t: torch.Tensor) -> torch.Tensor:
-    return t.to_local() if hasattr(t, "to_local") else t
 
 
 def _wrap_row_state_dtensor(
@@ -232,6 +229,7 @@ class _MuonLiveStateDict(dict):  # type: ignore[type-arg]
     def __len__(self) -> int:
         return len(self._merged_keys())
 
+
 _MUON_EXCLUDED_EXTRA_PATTERNS: tuple[str, ...] = (
     "lora_a",
     "lora_b",
@@ -315,7 +313,11 @@ def split_muon_and_zipsr_param_groups(
     )
     if promote_dtypes:
         promoted_any = any(
-            (id(p) in before_dtypes and p.dtype == torch.float32 and before_dtypes[id(p)] != torch.float32)
+            (
+                id(p) in before_dtypes
+                and p.dtype == torch.float32
+                and before_dtypes[id(p)] != torch.float32
+            )
             for p in model.parameters()
             if p.requires_grad and p.is_floating_point()
         )
@@ -516,7 +518,9 @@ class MuonWithZipSRAux(Optimizer):
 
         if muon_optimizer is not None:
             self.external_muon = muon_optimizer
-            self._muon_groups: list[dict[str, Any]] = list(getattr(muon_optimizer, "param_groups", []))
+            self._muon_groups: list[dict[str, Any]] = list(
+                getattr(muon_optimizer, "param_groups", [])
+            )
             for g in self._muon_groups:
                 g.setdefault("is_muon", True)
         elif muon_optimizer_factory is not None:
@@ -597,7 +601,9 @@ class MuonWithZipSRAux(Optimizer):
             # Auto-route: 2D non-excluded params -> Muon, else -> aux ZipSRAdamW.
             names = pg.get("param_names") or [str(getattr(p, "_zipsr_name", "")) for p in ps_list]
             route_muon = all(
-                p.is_floating_point() and p.ndim == 2 and not _is_muon_excluded_name(str(n), self._exempt_patterns)
+                p.is_floating_point()
+                and p.ndim == 2
+                and not _is_muon_excluded_name(str(n), self._exempt_patterns)
                 for p, n in zip(ps_list, names, strict=True)
             )
         else:
@@ -708,7 +714,9 @@ class MuonWithZipSRAux(Optimizer):
                         s_dtype = torch.uint8 if self.muon_scale_dtype == "e8m0" else torch.float32
                         s_fill = 127 if self.muon_scale_dtype == "e8m0" else 1.0
                         mq_loc = torch.zeros((rows, cols), dtype=torch.int8, device=g_loc.device)
-                        ms_loc = torch.full((rows, n_blk), s_fill, dtype=s_dtype, device=g_loc.device)
+                        ms_loc = torch.full(
+                            (rows, n_blk), s_fill, dtype=s_dtype, device=g_loc.device
+                        )
                         st = {
                             "step": 0,
                             "m_q": _wrap_row_state_dtensor(mq_loc, p, is_scale=False),
@@ -824,7 +832,11 @@ class MuonWithZipSRAux(Optimizer):
             cloned = t.to(device=p_live.device).clone()
             return _wrap_row_state_dtensor(cloned, p_live, is_scale=is_scale)
 
-        if self.muon_momentum_mode == "int8_block128" and "momentum_buffer" in st_saved and "m_q" not in st_saved:
+        if (
+            self.muon_momentum_mode == "int8_block128"
+            and "momentum_buffer" in st_saved
+            and "m_q" not in st_saved
+        ):
             buf_f32 = _unwrap_local(st_saved["momentum_buffer"]).to(
                 device=p_live.device, dtype=torch.float32
             )
@@ -839,7 +851,9 @@ class MuonWithZipSRAux(Optimizer):
             m_blk = m_pad.view(rows, n_blk, MUON_INT8_BLOCK_SIZE)
             amax = m_blk.abs().amax(dim=-1)
             is_zero = amax == 0.0
-            s_raw = torch.where(is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30))
+            s_raw = torch.where(
+                is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30)
+            )
             if self.muon_scale_dtype == "e8m0":
                 e8_u8, s_eff = encode_f32_to_e8m0(s_raw)
                 s_store = torch.where(is_zero, torch.full_like(e8_u8, 127), e8_u8)
@@ -856,17 +870,27 @@ class MuonWithZipSRAux(Optimizer):
                 "m_scale": _place(s_store.contiguous(), is_scale=True),
             }
 
-        if self.muon_momentum_mode == "fp32" and "m_q" in st_saved and "momentum_buffer" not in st_saved:
+        if (
+            self.muon_momentum_mode == "fp32"
+            and "m_q" in st_saved
+            and "momentum_buffer" not in st_saved
+        ):
             mq_loc = _unwrap_local(st_saved["m_q"]).to(device=p_live.device, dtype=torch.float32)
             ms_raw = _unwrap_local(st_saved["m_scale"]).to(device=p_live.device)
-            s_f32 = decode_e8m0_to_f32(ms_raw) if ms_raw.dtype == torch.uint8 else ms_raw.to(dtype=torch.float32)
+            s_f32 = (
+                decode_e8m0_to_f32(ms_raw)
+                if ms_raw.dtype == torch.uint8
+                else ms_raw.to(dtype=torch.float32)
+            )
             rows, cols = mq_loc.shape
             n_blk = ms_raw.shape[1]
             pad = n_blk * MUON_INT8_BLOCK_SIZE - cols
             mq_pad = torch.nn.functional.pad(mq_loc, (0, pad)) if pad else mq_loc
-            buf_f32 = (mq_pad.view(rows, n_blk, MUON_INT8_BLOCK_SIZE) * s_f32.view(rows, n_blk, 1)).reshape(
-                rows, n_blk * MUON_INT8_BLOCK_SIZE
-            )[:, :cols].contiguous()
+            buf_f32 = (
+                (mq_pad.view(rows, n_blk, MUON_INT8_BLOCK_SIZE) * s_f32.view(rows, n_blk, 1))
+                .reshape(rows, n_blk * MUON_INT8_BLOCK_SIZE)[:, :cols]
+                .contiguous()
+            )
             out_entry: dict[str, Any] = {"momentum_buffer": _place(buf_f32, is_scale=False)}
             if "step" in st_saved:
                 out_entry["step"] = int(st_saved["step"])
@@ -907,7 +931,7 @@ class MuonWithZipSRAux(Optimizer):
             muon_kind = "external"
             muon_sd = self.external_muon.state_dict()
             ext_st = getattr(self.external_muon, "state", {})
-            for p, st in (ext_st.items() if isinstance(ext_st, dict) else ()):
+            for p, st in ext_st.items() if isinstance(ext_st, dict) else ():
                 uid = param_to_uid.get(id(p))
                 if uid is not None:
                     unified_state[uid] = {
@@ -1032,7 +1056,9 @@ class MuonWithZipSRAux(Optimizer):
                     )
                 self._sync_param_groups()
                 return
-            raise ValueError("Invalid MuonWithZipSRAux state_dict: expected 'muon'/'aux' or 'state'/'param_groups'.")
+            raise ValueError(
+                "Invalid MuonWithZipSRAux state_dict: expected 'muon'/'aux' or 'state'/'param_groups'."
+            )
 
         expected_kind = "external" if self.external_muon is not None else "builtin"
         got_kind = state_dict.get("muon_kind")

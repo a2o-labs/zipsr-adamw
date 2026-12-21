@@ -385,7 +385,9 @@ def _resolve_view_shape(orig_numel: int, raw_shape: Sequence[int]) -> torch.Size
                 neg_idx = i
             else:
                 if s < 0:
-                    raise ValueError(f"Invalid negative dimension {s} in view shape {tuple(shape_list)}")
+                    raise ValueError(
+                        f"Invalid negative dimension {s} in view shape {tuple(shape_list)}"
+                    )
                 known *= s
         if known == 0:
             if orig_numel != 0:
@@ -401,13 +403,13 @@ def _resolve_view_shape(orig_numel: int, raw_shape: Sequence[int]) -> torch.Size
         if any(s < 0 for s in shape_list):
             raise ValueError(f"Invalid negative dimension in view shape {tuple(shape_list)}")
         if math.prod(shape_list) != orig_numel:
-            raise ValueError(
-                f"Shape {tuple(shape_list)} is invalid for input of size {orig_numel}"
-            )
+            raise ValueError(f"Shape {tuple(shape_list)} is invalid for input of size {orig_numel}")
     return torch.Size(shape_list)
 
 
-def _op_view(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> ZipSRState4Bit:
+def _op_view(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> ZipSRState4Bit:
     x: ZipSRState4Bit = args[0]
     orig_numel = math.prod(x._shape) if len(x._shape) > 0 else 0
     out_shape = _resolve_view_shape(orig_numel, args[1])
@@ -417,7 +419,9 @@ def _op_view(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any
     return return_and_correct_aliasing(func, args, kwargs, out)
 
 
-def _op_empty_like(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> ZipSRState4Bit:
+def _op_empty_like(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> ZipSRState4Bit:
     x: ZipSRState4Bit = args[0]
     dev = kwargs.get("device", x.codes.device)
     app_dtype = kwargs.get("dtype", x.dtype)
@@ -426,7 +430,9 @@ def _op_empty_like(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[st
     )
 
 
-def _op_new_empty(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> torch.Tensor:
+def _op_new_empty(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> torch.Tensor:
     x: ZipSRState4Bit = args[0]
     size_t = torch.Size(tuple(int(s) for s in args[1]))
     dev = kwargs.get("device", x.codes.device)
@@ -483,7 +489,9 @@ def _op_cat(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
     return torch.cat(unwrapped, dim=dim)
 
 
-def _op_detach_alias(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> ZipSRState4Bit:
+def _op_detach_alias(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> ZipSRState4Bit:
     x: ZipSRState4Bit = args[0]
     out = ZipSRState4Bit(
         x.codes.detach(),
@@ -496,7 +504,9 @@ def _op_detach_alias(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[
     return return_and_correct_aliasing(func, args, kwargs, out)
 
 
-def _op_clone(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> ZipSRState4Bit:
+def _op_clone(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> ZipSRState4Bit:
     x: ZipSRState4Bit = args[0]
     return ZipSRState4Bit(
         x.codes.clone(),
@@ -508,7 +518,9 @@ def _op_clone(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
     )
 
 
-def _op_contiguous(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> ZipSRState4Bit:
+def _op_contiguous(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> ZipSRState4Bit:
     x: ZipSRState4Bit = args[0]
     return ZipSRState4Bit(
         x.codes.contiguous(),
@@ -602,7 +614,9 @@ def _op_slice(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
     return return_and_correct_aliasing(func, args, kwargs, out)
 
 
-def _op_c10d_forward(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> ZipSRState4Bit:
+def _op_c10d_forward(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> ZipSRState4Bit:
     x: ZipSRState4Bit = args[0]
     tail = args[1:]
     codes = func(x.codes, *tail, **kwargs)
@@ -617,7 +631,9 @@ def _op_c10d_forward(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[
     )
 
 
-def _op_constant_pad_nd(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> torch.Tensor:
+def _op_constant_pad_nd(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> torch.Tensor:
     """Pad `ZipSRState4Bit` losslessly on block-128-aligned trailing `dim=0` zero pads.
 
     Enables uneven `DTensor(ZipSRState4Bit).full_tensor()` collectives (e.g., `[191, 128]`
@@ -627,7 +643,9 @@ def _op_constant_pad_nd(func: Any, types: Any, args: tuple[Any, ...], kwargs: di
     """
     x: ZipSRState4Bit = args[0]
     pad = tuple(int(p) for p in args[1])
-    pad_val = float(args[2]) if len(args) > 2 and args[2] is not None else float(kwargs.get("value", 0.0))
+    pad_val = (
+        float(args[2]) if len(args) > 2 and args[2] is not None else float(kwargs.get("value", 0.0))
+    )
     ndim = len(x._shape)
 
     if len(pad) % 2 == 0 and len(pad) <= 2 * ndim and pad_val == 0.0 and ndim >= 1:
@@ -667,7 +685,9 @@ def _op_constant_pad_nd(func: Any, types: Any, args: tuple[Any, ...], kwargs: di
                 dtype=x.dtype,
             )
 
-    padded = torch.nn.functional.pad(x.dequantize(), pad, mode="constant", value=pad_val).contiguous()
+    padded = torch.nn.functional.pad(
+        x.dequantize(), pad, mode="constant", value=pad_val
+    ).contiguous()
     if padded.numel() % x.block_size == 0:
         return ZipSRState4Bit.from_float(
             padded, kind=x.kind, block_size=x.block_size, dtype=x.dtype
@@ -710,7 +730,9 @@ def _register_builtin_ops() -> None:
 _register_builtin_ops()
 
 
-def wrap_local_state_for_dtensor(local_state: ZipSRState4Bit, ref_param: torch.Tensor) -> torch.Tensor:
+def wrap_local_state_for_dtensor(
+    local_state: ZipSRState4Bit, ref_param: torch.Tensor
+) -> torch.Tensor:
     """Wrap a local `ZipSRState4Bit` as a `DTensor` matching `ref_param` (and its CPU/GPU device).
 
     Explicitly moves the constructed `DTensor` back to `ref_param.device` so FSDP2 CPU offload

@@ -68,7 +68,17 @@ def _fsdp2_rlvr_worker(rank: int, world_size: int, port: int, out_q: Any) -> Non
                 self.model_runner = type(
                     "_R",
                     (),
-                    {"model": type("_M", (), {"load_weights": lambda _s, items: loaded.extend((n, tuple(t.shape)) for n, t in items)})()},
+                    {
+                        "model": type(
+                            "_M",
+                            (),
+                            {
+                                "load_weights": lambda _s, items: loaded.extend(
+                                    (n, tuple(t.shape)) for n, t in items
+                                )
+                            },
+                        )()
+                    },
                 )()
 
         sync = ZipSRWeightSync(m, _CapEngine(), backend="vllm_v1", fsdp2_layerwise_unshard=True)
@@ -105,14 +115,18 @@ def test_rt20_11_fsdp2_single_push_full_global_shapes_and_dual_paged() -> None:
     hw1 = torch.full((2, 8, 8), 2.0, dtype=torch.bfloat16)
     dm._zipsr_expert_pager = type("_P", (), {"host_weights": {dm.e0: hw0, dm.e1: hw1}})()  # type: ignore[attr-defined]
     got: list[tuple[str, torch.Tensor]] = []
-    eng = type("_E", (), {"model": type("_M", (), {"load_weights": lambda _s, items: got.extend(items)})()})()
+    eng = type(
+        "_E", (), {"model": type("_M", (), {"load_weights": lambda _s, items: got.extend(items)})()}
+    )()
     ZipSRWeightSync(dm, eng, backend="vllm_v1", transport="colocate_ipc").push_weights()
     assert len(got) == 2
     assert got[0][1].shape == (2, 8, 8) and float(got[0][1].float().mean().item()) == 1.0
     assert got[1][1].shape == (2, 8, 8) and float(got[1][1].float().mean().item()) == 2.0
 
 
-def test_rt20_12_vllm_llm_engine_unwrap_sglang_kwargs_and_4d_mapper(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rt20_12_vllm_llm_engine_unwrap_sglang_kwargs_and_4d_mapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # 1) vllm.LLM.llm_engine unwrap across collective_rpc, sleep, wake_up.
     events: list[tuple[str, Any]] = []
 
@@ -176,7 +190,10 @@ def test_rt20_12_vllm_llm_engine_unwrap_sglang_kwargs_and_4d_mapper(monkeypatch:
         ("sglang", types.ModuleType("sglang")),
         ("sglang.srt", types.ModuleType("sglang.srt")),
         ("sglang.srt.weight_sync", types.ModuleType("sglang.srt.weight_sync")),
-        ("sglang.srt.weight_sync.tensor_bucket", types.ModuleType("sglang.srt.weight_sync.tensor_bucket")),
+        (
+            "sglang.srt.weight_sync.tensor_bucket",
+            types.ModuleType("sglang.srt.weight_sync.tensor_bucket"),
+        ),
         ("sglang.srt.utils", types.ModuleType("sglang.srt.utils")),
     ):
         monkeypatch.setitem(sys.modules, nm, mod)
@@ -184,7 +201,9 @@ def test_rt20_12_vllm_llm_engine_unwrap_sglang_kwargs_and_4d_mapper(monkeypatch:
     sys.modules["sglang.srt.utils"].MultiprocessingSerializer = _FakeSer  # type: ignore[attr-defined]
 
     class _SGSer:
-        def update_weights_from_tensor(self, *, serialized_named_tensors: list[Any], load_format: str = "") -> None:
+        def update_weights_from_tensor(
+            self, *, serialized_named_tensors: list[Any], load_format: str = ""
+        ) -> None:
             assert load_format == "flattened_bucket"
             assert serialized_named_tensors == ["PAYLOAD"]
 
@@ -197,13 +216,33 @@ def test_rt20_12_vllm_llm_engine_unwrap_sglang_kwargs_and_4d_mapper(monkeypatch:
     w13_3d = torch.randn(4, 16, 8)
     w2_3d = torch.randn(4, 8, 8)
     w13_4d = torch.randn(4, 2, 8, 8)
-    assert len(default_moe_weight_mapper("layers.0.moe.experts.w13.weight", w13_3d, target_layout="per_expert")) == 8
-    assert len(default_moe_weight_mapper("layers.0.moe.experts.w2.weight", w2_3d, target_layout="per_expert")) == 4
-    m4 = default_moe_weight_mapper("layers.0.moe.experts.w13.weight", w13_4d, target_layout="per_expert")
+    assert (
+        len(
+            default_moe_weight_mapper(
+                "layers.0.moe.experts.w13.weight", w13_3d, target_layout="per_expert"
+            )
+        )
+        == 8
+    )
+    assert (
+        len(
+            default_moe_weight_mapper(
+                "layers.0.moe.experts.w2.weight", w2_3d, target_layout="per_expert"
+            )
+        )
+        == 4
+    )
+    m4 = default_moe_weight_mapper(
+        "layers.0.moe.experts.w13.weight", w13_4d, target_layout="per_expert"
+    )
     assert len(m4) == 8
     assert torch.equal(m4[0][1], w13_4d[0, 0])
     assert torch.equal(m4[1][1], w13_4d[0, 1])
 
     # 5) Quickstart example uses TrainerCallback.on_step_end calling sync.push_weights().
-    ex_txt = (Path(__file__).resolve().parents[2] / "examples" / "rlvr_single_node_grpo.py").read_text(encoding="utf-8")
-    assert "TrainerCallback" in ex_txt and "on_step_end" in ex_txt and "sync.push_weights()" in ex_txt
+    ex_txt = (
+        Path(__file__).resolve().parents[2] / "examples" / "rlvr_single_node_grpo.py"
+    ).read_text(encoding="utf-8")
+    assert (
+        "TrainerCallback" in ex_txt and "on_step_end" in ex_txt and "sync.push_weights()" in ex_txt
+    )

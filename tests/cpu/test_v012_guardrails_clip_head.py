@@ -65,7 +65,7 @@ def _find_group_for(opt: ZipSRAdamW, target: torch.Tensor) -> dict[str, Any]:
 
 
 def test_version_and_exports_v012_dev0() -> None:
-    assert zipsr_adamw.__version__ == "0.2.0"
+    assert zipsr_adamw.__version__ == "0.2.2"
     assert ZipSRFSDP2LMHead is LossesZipSRFSDP2LMHead
     assert "ZipSRFSDP2LMHead" in zipsr_adamw.__all__
     assert "FSDP2StepInBackwardController" in zipsr_adamw.__all__
@@ -92,8 +92,16 @@ def test_item2_direct_module_and_named_params_autogroup_no_mutation() -> None:
 
     g_norm_w = _find_group_for(opt, m.norm1.weight)
     g_norm_b = _find_group_for(opt, m.norm1.bias)
-    assert g_norm_w["zipsr_norm"] is True and g_norm_w["fp32_state"] is True and g_norm_w["weight_decay"] == 0.0
-    assert g_norm_b["zipsr_norm"] is True and g_norm_b["fp32_state"] is True and g_norm_b["weight_decay"] == 0.0
+    assert (
+        g_norm_w["zipsr_norm"] is True
+        and g_norm_w["fp32_state"] is True
+        and g_norm_w["weight_decay"] == 0.0
+    )
+    assert (
+        g_norm_b["zipsr_norm"] is True
+        and g_norm_b["fp32_state"] is True
+        and g_norm_b["weight_decay"] == 0.0
+    )
 
     g_head = _find_group_for(opt, m.lm_head.weight)
     assert g_head["zipsr_emb"] is False and g_head["cautious_exempt"] is True
@@ -140,7 +148,9 @@ def test_item2_untagged_warning_and_single_tensor_silence() -> None:
 
     with warnings.catch_warnings(record=True) as caught_one:
         warnings.simplefilter("always")
-        ZipSRAdamW([nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))], lr=1e-3, use_triton=False)
+        ZipSRAdamW(
+            [nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))], lr=1e-3, use_triton=False
+        )
     assert not [w for w in caught_one if issubclass(w.category, UserWarning)]
 
     vocab_only = nn.Parameter(torch.randn(16384, 16, dtype=torch.bfloat16))
@@ -169,10 +179,17 @@ def test_item3_lagged_global_clip_guards_zero_sync_spike_nan_ema_and_reset() -> 
     with pytest.raises(ValueError, match="max_grad_norm"):
         ZipsrEmb32StepController(m, opt, step_in_backward=True, lagged_global_clip=True)
     with pytest.raises(ValueError, match="max_grad_norm"):
-        ZipsrEmb32StepController(m, opt, step_in_backward=True, max_grad_norm=0.0, lagged_global_clip=True)
+        ZipsrEmb32StepController(
+            m, opt, step_in_backward=True, max_grad_norm=0.0, lagged_global_clip=True
+        )
     with pytest.raises(ValueError, match="lagged_clip_ema_beta"):
         ZipsrEmb32StepController(
-            m, opt, step_in_backward=True, max_grad_norm=1.0, lagged_global_clip=True, lagged_clip_ema_beta=1.0
+            m,
+            opt,
+            step_in_backward=True,
+            max_grad_norm=1.0,
+            lagged_global_clip=True,
+            lagged_clip_ema_beta=1.0,
         )
 
     ctl = ZipsrEmb32StepController(
@@ -195,7 +212,9 @@ def test_item3_lagged_global_clip_guards_zero_sync_spike_nan_ema_and_reset() -> 
     # Verify ZERO .item() calls across forward/backward/step (spy uses .tolist(), not .item()).
     with (
         patch.object(opt, "step_single_param", side_effect=_spy_ssp),
-        patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected .item() host sync")),
+        patch.object(
+            torch.Tensor, "item", side_effect=AssertionError("unexpected .item() host sync")
+        ),
     ):
         # Step 0: spike gradient -> applied scale is 1.0, next step scale shrinks.
         x = torch.randn(4, 64, dtype=torch.bfloat16)
@@ -247,7 +266,9 @@ def test_item3_lagged_global_clip_guards_zero_sync_spike_nan_ema_and_reset() -> 
     res_nan = ctl.step(set_to_none=True)
     assert torch.equal(m.lin.weight.detach(), w_before)
     assert float(opt.state[m.lin.weight]["step"].tolist()) == step_before
-    assert torch.isfinite(m.norm.weight).all() and not torch.equal(m.norm.weight.detach(), norm_before)
+    assert torch.isfinite(m.norm.weight).all() and not torch.equal(
+        m.norm.weight.detach(), norm_before
+    )
     assert torch.isfinite(res_nan["grad_norm_tensor"]).all()
     assert torch.isfinite(res_nan["lagged_lr_scale_tensor"]).all()
 
@@ -281,7 +302,9 @@ def test_item3_lagged_global_clip_guards_zero_sync_spike_nan_ema_and_reset() -> 
     ctl_ema._accum_and_get_lagged_lr_scale(g2)
     r_ema1 = ctl_ema.step(set_to_none=True)
     assert float(r_ema1["grad_norm_tensor"].tolist()) == pytest.approx(6.0, rel=1e-5)
-    assert float(r_ema1["lagged_lr_scale_tensor"].tolist()) == pytest.approx(1.0 / (6.0 + 1e-6), rel=1e-5)
+    assert float(r_ema1["lagged_lr_scale_tensor"].tolist()) == pytest.approx(
+        1.0 / (6.0 + 1e-6), rel=1e-5
+    )
 
     # Triton dispatch check via build_zipsr_adamw(..., lagged_global_clip=True).
     m_tr = nn.Linear(64, 64, bias=False)
@@ -313,7 +336,9 @@ def test_item3_lagged_global_clip_guards_zero_sync_spike_nan_ema_and_reset() -> 
 def test_item4_ga2_to_4_guidance_and_one_time_scale_warning() -> None:
     assert DEFAULT_TRANSIENT_FP32_MIN_GA == 5
     m_auto = nn.Linear(64, 64, bias=False)
-    b_auto = build_zipsr_adamw(m_auto, lr=1e-3, grad_accum=3, use_transient_fp32_grad="auto", use_triton=False)
+    b_auto = build_zipsr_adamw(
+        m_auto, lr=1e-3, grad_accum=3, use_transient_fp32_grad="auto", use_triton=False
+    )
     assert b_auto.controller is not None and b_auto.controller.use_transient_fp32_grad is False
 
     # Opt-in ga=2..4 with min_ga=2 and scale_grads_by_inv_ga=False emits one-time notice.
@@ -337,7 +362,11 @@ def test_item4_ga2_to_4_guidance_and_one_time_scale_warning() -> None:
                         loss = m(torch.randn(2, 64, dtype=torch.bfloat16)).pow(2).sum() / float(ga)
                         loss.backward()
                 b.controller.step(set_to_none=True)
-        ga_warns = [w for w in caught if "scale_grads_by_inv_ga=False" in str(w.message) and "pre-divided" in str(w.message)]
+        ga_warns = [
+            w
+            for w in caught
+            if "scale_grads_by_inv_ga=False" in str(w.message) and "pre-divided" in str(w.message)
+        ]
         assert len(ga_warns) == 1
 
     # scale_grads_by_inv_ga=True emits one-time UNSCALED reminder with zero .item() syncs.
@@ -361,7 +390,11 @@ def test_item4_ga2_to_4_guidance_and_one_time_scale_warning() -> None:
             with b_true.controller.microstep_context(micro):
                 m_true(torch.randn(2, 64, dtype=torch.bfloat16)).pow(2).sum().backward()
         b_true.controller.step(set_to_none=True)
-    true_warns = [w for w in caught_t if "scale_grads_by_inv_ga=True" in str(w.message) and "UNSCALED" in str(w.message)]
+    true_warns = [
+        w
+        for w in caught_t
+        if "scale_grads_by_inv_ga=True" in str(w.message) and "UNSCALED" in str(w.message)
+    ]
     assert len(true_warns) == 1
 
     # Transient FP32 accumulation preserves tiny microstep grad lost in BF16 in-place addition.
@@ -446,13 +479,19 @@ def test_item5_fsdp2_lm_head_plain_parity_mock_lifecycle_and_notebook() -> None:
     loss.backward()
     loss_ref.backward()
     assert h.grad is not None and torch.allclose(h.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
-    assert lin.weight.grad is not None and torch.allclose(lin.weight.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
-    assert lin.bias.grad is not None and torch.allclose(lin.bias.grad, b_ref.grad, atol=1e-5, rtol=1e-5)
+    assert lin.weight.grad is not None and torch.allclose(
+        lin.weight.grad, w_ref.grad, atol=1e-5, rtol=1e-5
+    )
+    assert lin.bias.grad is not None and torch.allclose(
+        lin.bias.grad, b_ref.grad, atol=1e-5, rtol=1e-5
+    )
 
     # Plain logps + entropy parity.
     h2 = torch.randn(2, 6, 16, requires_grad=True)
     y2 = torch.randint(0, 32, (2, 6))
-    logps, ent = head.chunked_logps_and_entropy(h2, y2, logits_to_keep=3, shift_inputs=True, compute_entropy=True)
+    logps, ent = head.chunked_logps_and_entropy(
+        h2, y2, logits_to_keep=3, shift_inputs=True, compute_entropy=True
+    )
     assert logps.shape == (2, 3) and ent is not None and ent.shape == (2, 3)
     with torch.no_grad():
         z_ref = F.linear(h2[:, -4:-1, :], lin.weight, lin.bias).float()
@@ -481,7 +520,9 @@ def test_item5_fsdp2_lm_head_plain_parity_mock_lifecycle_and_notebook() -> None:
         lambda _g: setattr(mock_head, "saw_unsharded_in_bwd", mock_head.is_unsharded)
     )
     try:
-        lp, en = wrapped.chunked_logps_and_entropy(hm.detach().requires_grad_(True), ym, logits_to_keep=2, compute_entropy=True)
+        lp, en = wrapped.chunked_logps_and_entropy(
+            hm.detach().requires_grad_(True), ym, logits_to_keep=2, compute_entropy=True
+        )
         assert en is not None and mock_head.is_unsharded is True
         (lp.sum() + en.sum()).backward()
     finally:
@@ -524,7 +565,13 @@ def test_item5_fsdp2_lm_head_plain_parity_mock_lifecycle_and_notebook() -> None:
         if cell["cell_type"] == "code":
             py_lines = [ln for ln in src.splitlines() if not ln.lstrip().startswith("!")]
             ast.parse("\n".join(py_lines))
-    for needle in ("ZipSRAdamW(model", "ZipSRFSDP2LMHead", "3_000_000_000", "make_zipsr_factory", "transient_fp32_min_grad_accum=2"):
+    for needle in (
+        "ZipSRAdamW(model",
+        "ZipSRFSDP2LMHead",
+        "3_000_000_000",
+        "make_zipsr_factory",
+        "transient_fp32_min_grad_accum=2",
+    ):
         assert needle in joined_src, f"Notebook missing {needle!r}"
 
 
@@ -557,7 +604,9 @@ def test_sm120_fsdp2_lm_head_compile_fullgraph_and_lagged_nan_norm_hold() -> Non
         mod, opt, step_in_backward=True, max_grad_norm=1.0, lagged_global_clip=True
     )
 
-    with patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected .item() host sync")):
+    with patch.object(
+        torch.Tensor, "item", side_effect=AssertionError("unexpected .item() host sync")
+    ):
         g_big = torch.zeros_like(p_a, dtype=torch.float32)
         g_big[0, 0] = 20.0
         sc0 = ctl._accum_and_get_lagged_lr_scale(g_big)
@@ -646,7 +695,9 @@ def _fsdp2_lm_head_gloo_worker(rank: int, world_size: int, port: int) -> None:
                         _calls[0] += 1
                         return orig_fallback(*args, **kwargs)
 
-                    with patch.object(chunked_ce_mod, "_chunked_module_fallback", side_effect=_counting_fallback):
+                    with patch.object(
+                        chunked_ce_mod, "_chunked_module_fallback", side_effect=_counting_fallback
+                    ):
                         loss = head.chunked_loss(h, y, shift_labels=True)
                     assert fb_calls[0] == 0, f"Expected fast path, got {fb_calls[0]} fallback calls"
                     assert torch.allclose(loss.float(), loss_ref.float(), atol=atol, rtol=rtol)
@@ -656,11 +707,17 @@ def _fsdp2_lm_head_gloo_worker(rank: int, world_size: int, port: int) -> None:
                     assert isinstance(lin.bias.grad, DTensor)
                     w_full = lin.weight.grad.full_tensor()
                     b_full = lin.bias.grad.full_tensor()
-                    assert torch.allclose(w_full.float(), ref.weight.grad.float(), atol=atol, rtol=rtol)
-                    assert torch.allclose(b_full.float(), ref.bias.grad.float(), atol=atol, rtol=rtol)
+                    assert torch.allclose(
+                        w_full.float(), ref.weight.grad.float(), atol=atol, rtol=rtol
+                    )
+                    assert torch.allclose(
+                        b_full.float(), ref.bias.grad.float(), atol=atol, rtol=rtol
+                    )
                     if hidden_req_grad:
                         assert h.grad is not None
-                        assert torch.allclose(h.grad.float(), h_ref.grad.float(), atol=atol, rtol=rtol)
+                        assert torch.allclose(
+                            h.grad.float(), h_ref.grad.float(), atol=atol, rtol=rtol
+                        )
                     else:
                         assert h.grad is None
                     assert (pg.post_forward_mesh_info is not None) is raf
@@ -692,11 +749,17 @@ def _fsdp2_lm_head_gloo_worker(rank: int, world_size: int, port: int) -> None:
                     assert isinstance(lin.bias.grad, DTensor)
                     w2_full = lin.weight.grad.full_tensor()
                     b2_full = lin.bias.grad.full_tensor()
-                    assert torch.allclose(w2_full.float(), ref.weight.grad.float(), atol=atol, rtol=rtol)
-                    assert torch.allclose(b2_full.float(), ref.bias.grad.float(), atol=atol, rtol=rtol)
+                    assert torch.allclose(
+                        w2_full.float(), ref.weight.grad.float(), atol=atol, rtol=rtol
+                    )
+                    assert torch.allclose(
+                        b2_full.float(), ref.bias.grad.float(), atol=atol, rtol=rtol
+                    )
                     if hidden_req_grad:
                         assert h2.grad is not None
-                        assert torch.allclose(h2.grad.float(), h2_ref.grad.float(), atol=atol, rtol=rtol)
+                        assert torch.allclose(
+                            h2.grad.float(), h2_ref.grad.float(), atol=atol, rtol=rtol
+                        )
                     else:
                         assert h2.grad is None
                     assert (pg.post_forward_mesh_info is not None) is raf

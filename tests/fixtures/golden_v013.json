@@ -1,0 +1,488 @@
+{
+  "ema": {
+    "__zipsr_dict__": true,
+    "items": [
+      [
+        "mode",
+        "ema"
+      ],
+      [
+        "decay",
+        0.5
+      ],
+      [
+        "update_every",
+        1
+      ],
+      [
+        "warmup_steps",
+        0
+      ],
+      [
+        "window_size",
+        16
+      ],
+      [
+        "num_updates",
+        2
+      ],
+      [
+        "call_count",
+        2
+      ],
+      [
+        "last_step",
+        2
+      ],
+      [
+        "shadows",
+        {
+          "__zipsr_dict__": true,
+          "items": [
+            [
+              "proj.weight",
+              {
+                "__zipsr_tensor__": true,
+                "dtype": "float32",
+                "raw_u8_hex": "0000c4ba0080093e008053be00803bbe0080c4bd00008a3d008095bb00804a3e0000b3bc0000883d00809abd00804abd000075be00802abe0000d4bd00801e3c0000c93d00001a3e00802dbe0000e0bd0080ba3d0080553e008054bd0080403e008026bd0000d63c0000683e00806cbe008020be000081bd0080c7bd00805c3e008025be0000ebbd008033be00806fbe008014be00005c3e0000e53d0000f73d00805d3c008002be00802e3d00006fbe000039be008004be0080213e0080163e0000e4bd00001abc0080243e00007e3e0000cc3d00800b3d00802b3e008016be00803d3d008046be008030be000004be0000e93d0000cf3d008017be00009c3d00000d3e0000ffbc0000163c00806e3d00801e3e0000763e008044be0000bdbd0000ca3d0000543e00805e3e0080613e00804a3d00805fbe0000bf3c008020be00806fbe0080623e0080433e00807fbe00803e3d00802ebd00802abd0000e9bd0000c43d000018be0080bb3d0080013e0080373e0080bf3d00807cbe008026be0000ff3d0080543d008047be000013be0000713e00802c3e0000e0bd004080bd008074be00009fbb008040be008044be00005cbc00801b3d0080d1bd0080183e00801cbe0080673e00802f3e008058be00807dbd00003f3c0080133d0080743d0000c83d00006f3c0000f9bd0080f23d008075be000018be00807ebd0000f8bd0000b2bd008051be00805bbd00805c3d008027be000058bc0080373e0000d6bc0000f03b0000aebc00804d3d0080223e0000723e0080223e0080723e008097bc008066be0000f4bd00802e3e000002bb0080fdbd000044be008070be000058be008051bd00000c3e00000a3e008076be0080203e008047be008056bd0080cfbd000047bd00804abd008065be00805dbe008021bd00803b3b0080e9bd0080c13d000066be00008dbc0000613e0080d0bd0080673e0000ba3d000067be0080213e0000efbc0000e6bd00804d3e00004fbe0000df3c008054bd0080363e0000903d0080f53d0080b43d008074bd008055bd008052be00800b3e00804b3e00802f3e008034be00003d3c000034be00800cbe008015be0000ae3d008018be0000bfbb0000323c0080253e008041be008030be008015be0080323e0000b9bd0000583e0080b83d0080003d0080c3ba00804bbd0000023d008068bd00800bbb0080043d008048be008006be00804f3e00804fbe000090bc00807d3e0000ba3d0000f43b00805dbe0000ff3d008036be008090bd0000adbd008019bd00804b3b0080523e0080013d0000653e00001d3e008022be0000e53d008035be0000dabd0000963d0000aa3d0080403e0000a6bd00804a3a0080033e008078be0080393e000054be00007b3b00002cbd008007be0080053d0080533e000097bd008018be0000bebd",
+                "shape": [
+                  16,
+                  16
+                ]
+              }
+            ],
+            [
+              "norm.weight",
+              {
+                "__zipsr_tensor__": true,
+                "dtype": "float32",
+                "raw_u8_hex": "5b26803fbed27f3ff726803f38ad7f3fb523803fe6b27f3fa7db7f3f52b57f3f501d803fccb37f3f82af7f3f68ad7f3f4328803f1eb47f3f4628803ffa24803f",
+                "shape": [
+                  16
+                ]
+              }
+            ],
+            [
+              "norm.bias",
+              {
+                "__zipsr_tensor__": true,
+                "dtype": "float32",
+                "raw_u8_hex": "e0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3ba",
+                "shape": [
+                  16
+                ]
+              }
+            ]
+          ]
+        }
+      ],
+      [
+        "window_bufs",
+        {
+          "__zipsr_dict__": true,
+          "items": []
+        }
+      ]
+    ]
+  },
+  "ema_dcp": {
+    "__zipsr_dict__": true,
+    "items": [
+      [
+        "mode",
+        "ema"
+      ],
+      [
+        "decay",
+        0.5
+      ],
+      [
+        "update_every",
+        1
+      ],
+      [
+        "warmup_steps",
+        0
+      ],
+      [
+        "window_size",
+        16
+      ],
+      [
+        "num_updates",
+        2
+      ],
+      [
+        "call_count",
+        2
+      ],
+      [
+        "last_step",
+        2
+      ],
+      [
+        "shadows",
+        {
+          "__zipsr_dict__": true,
+          "items": [
+            [
+              "proj.weight",
+              {
+                "__zipsr_tensor__": true,
+                "dtype": "float32",
+                "raw_u8_hex": "0000c4ba0080093e008053be00803bbe0080c4bd00008a3d008095bb00804a3e0000b3bc0000883d00809abd00804abd000075be00802abe0000d4bd00801e3c0000c93d00001a3e00802dbe0000e0bd0080ba3d0080553e008054bd0080403e008026bd0000d63c0000683e00806cbe008020be000081bd0080c7bd00805c3e008025be0000ebbd008033be00806fbe008014be00005c3e0000e53d0000f73d00805d3c008002be00802e3d00006fbe000039be008004be0080213e0080163e0000e4bd00001abc0080243e00007e3e0000cc3d00800b3d00802b3e008016be00803d3d008046be008030be000004be0000e93d0000cf3d008017be00009c3d00000d3e0000ffbc0000163c00806e3d00801e3e0000763e008044be0000bdbd0000ca3d0000543e00805e3e0080613e00804a3d00805fbe0000bf3c008020be00806fbe0080623e0080433e00807fbe00803e3d00802ebd00802abd0000e9bd0000c43d000018be0080bb3d0080013e0080373e0080bf3d00807cbe008026be0000ff3d0080543d008047be000013be0000713e00802c3e0000e0bd004080bd008074be00009fbb008040be008044be00005cbc00801b3d0080d1bd0080183e00801cbe0080673e00802f3e008058be00807dbd00003f3c0080133d0080743d0000c83d00006f3c0000f9bd0080f23d008075be000018be00807ebd0000f8bd0000b2bd008051be00805bbd00805c3d008027be000058bc0080373e0000d6bc0000f03b0000aebc00804d3d0080223e0000723e0080223e0080723e008097bc008066be0000f4bd00802e3e000002bb0080fdbd000044be008070be000058be008051bd00000c3e00000a3e008076be0080203e008047be008056bd0080cfbd000047bd00804abd008065be00805dbe008021bd00803b3b0080e9bd0080c13d000066be00008dbc0000613e0080d0bd0080673e0000ba3d000067be0080213e0000efbc0000e6bd00804d3e00004fbe0000df3c008054bd0080363e0000903d0080f53d0080b43d008074bd008055bd008052be00800b3e00804b3e00802f3e008034be00003d3c000034be00800cbe008015be0000ae3d008018be0000bfbb0000323c0080253e008041be008030be008015be0080323e0000b9bd0000583e0080b83d0080003d0080c3ba00804bbd0000023d008068bd00800bbb0080043d008048be008006be00804f3e00804fbe000090bc00807d3e0000ba3d0000f43b00805dbe0000ff3d008036be008090bd0000adbd008019bd00804b3b0080523e0080013d0000653e00001d3e008022be0000e53d008035be0000dabd0000963d0000aa3d0080403e0000a6bd00804a3a0080033e008078be0080393e000054be00007b3b00002cbd008007be0080053d0080533e000097bd008018be0000bebd",
+                "shape": [
+                  16,
+                  16
+                ]
+              }
+            ],
+            [
+              "norm.weight",
+              {
+                "__zipsr_tensor__": true,
+                "dtype": "float32",
+                "raw_u8_hex": "5b26803fbed27f3ff726803f38ad7f3fb523803fe6b27f3fa7db7f3f52b57f3f501d803fccb37f3f82af7f3f68ad7f3f4328803f1eb47f3f4628803ffa24803f",
+                "shape": [
+                  16
+                ]
+              }
+            ],
+            [
+              "norm.bias",
+              {
+                "__zipsr_tensor__": true,
+                "dtype": "float32",
+                "raw_u8_hex": "e0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3bae0d6a3ba",
+                "shape": [
+                  16
+                ]
+              }
+            ]
+          ]
+        }
+      ],
+      [
+        "window_bufs",
+        {
+          "__zipsr_dict__": true,
+          "items": []
+        }
+      ],
+      [
+        "window_valid_len",
+        {
+          "__zipsr_dict__": true,
+          "items": []
+        }
+      ]
+    ]
+  },
+  "format": "zipsr_golden_json_v1",
+  "include_moe": false,
+  "include_rms": false,
+  "mode": "bf16_sr_noeco",
+  "model": {
+    "__zipsr_dict__": true,
+    "items": [
+      [
+        "proj.weight",
+        {
+          "__zipsr_tensor__": true,
+          "dtype": "bfloat16",
+          "raw_u8_hex": "93ba0a3e54be3bbec4bd8b3d89bb4a3eb0bc893d9abd4cbd75be2bbed5bd253cc83d1a3e2dbee1bdbb3d563e56bd413e28bdd33c683e6cbe20be80bdc7bd5c3e25beeabd34be6fbe14be5c3ee63df63d643c02be303d6fbe39be05be213e173ee5bd20bc253e7e3ecd3d0d3d2b3e16be3c3d47be30be04beea3dd03d17be9d3d0d3efcbc103c703d1e3e763e44bebebdcb3d543e5e3e613e493d60bec23c21be70be623e443e80be3d3d30bd2cbde8bdc33d18bebb3d023e383ec03d7cbe27befe3d533d47be13be713e2d3ee1bd7fbd75beabbb40be44be56bc1d3dd1bd193e1dbe673e303e59be7cbd453c123d763dc73d693cf8bdf33d75be18be7dbdf7bdb1bd51be5dbd5e3d28be5ebc383ed9bcfc3babbc4c3d223e723e223e723e9bbc67bef5bd2f3e1abbfdbd44be71be58be53bd0c3e0a3e76be213e47be55bdcfbd49bd4cbd65be5ebe23bd233beabdc23d66be90bc613ed0bd683ebb3d67be213ef2bce7bd4e3e4fbee23c53bd363e913df53db43d73bd54bd52be0c3e4c3e303e34be433c34be0cbe16bead3d18becbbb383c263e41be31be16be323ebabd583eb83dfe3c93ba4dbd043d67bd24bb063d49be07be503e4fbe8dbc7e3ebb3d003c5dbe003e37be90bdaebd1bbd643b523e033d653e1d3e23bee43d36bedbbd953dab3d413ea7bd963a033e79be3a3e54be8a3b2abd08be043d533e98bd19bebfbd",
+          "shape": [
+            16,
+            16
+          ]
+        }
+      ],
+      [
+        "norm.weight",
+        {
+          "__zipsr_tensor__": true,
+          "dtype": "float32",
+          "raw_u8_hex": "7e3c803f94c67f3fb63d803f887b7f3f3237803fe5867f3f66d87f3fbd8b7f3f682a803fb0887f3f1b807f3fe97b7f3f4e40803f54897f3f5540803fbd39803f",
+          "shape": [
+            16
+          ]
+        }
+      ],
+      [
+        "norm.bias",
+        {
+          "__zipsr_tensor__": true,
+          "dtype": "float32",
+          "raw_u8_hex": "441203bb441203bb441203bb441203bb441203bb441203bb441203bb441203bb441203bb441203bb441203bb441203bb441203bb441203bb441203bb441203bb",
+          "shape": [
+            16
+          ]
+        }
+      ]
+    ]
+  },
+  "optimizer": {
+    "__zipsr_dict__": true,
+    "items": [
+      [
+        "state",
+        {
+          "__zipsr_dict__": true,
+          "items": [
+            [
+              0,
+              {
+                "__zipsr_dict__": true,
+                "items": [
+                  [
+                    "step",
+                    2
+                  ],
+                  [
+                    "m_q",
+                    {
+                      "__zipsr_tensor__": true,
+                      "dtype": "uint8",
+                      "raw_u8_hex": "526e76c3268679589d90772de9476476515f76d2159579598b82765bc8466566646f9b8326ecacd789847759987876879d90763de93764768982656aa8246447525f89b215d99ba88982656aa83564579c81773bd86875868b82765bc8466566636e77b326a789788b81764bc8466566636e78b326a78a78646e899436c98a97",
+                      "shape": [
+                        128
+                      ]
+                    }
+                  ],
+                  [
+                    "m_scale",
+                    {
+                      "__zipsr_tensor__": true,
+                      "dtype": "float32",
+                      "raw_u8_hex": "00004c3a0000603a",
+                      "shape": [
+                        2
+                      ]
+                    }
+                  ],
+                  [
+                    "v_q",
+                    {
+                      "__zipsr_tensor__": true,
+                      "dtype": "uint8",
+                      "raw_u8_hex": "383a117693231332494f1188a3611612494d1197b33414332729114672511411363d362882c757811414113341111111493e1178a47126122328241561853561383f1368a38437521428133561732551373a1177833213232629124672612421373b117782411412272a125683611421373a1167835114122629134772732541",
+                      "shape": [
+                        128
+                      ]
+                    }
+                  ],
+                  [
+                    "v_scale",
+                    {
+                      "__zipsr_tensor__": true,
+                      "dtype": "float32",
+                      "raw_u8_hex": "cd0c8233cdcc9c33",
+                      "shape": [
+                        2
+                      ]
+                    }
+                  ]
+                ]
+              }
+            ],
+            [
+              1,
+              {
+                "__zipsr_dict__": true,
+                "items": [
+                  [
+                    "step",
+                    2
+                  ],
+                  [
+                    "exp_avg",
+                    {
+                      "__zipsr_tensor__": true,
+                      "dtype": "float32",
+                      "raw_u8_hex": "d28e61bebf411dbd8aa17dbd29f7583e26b78bbe83b1c33eb157b6bd62d1f43dd000c4bdc219063ef0f4733d4305163e755546be846a893e5ccc35be28b02dbe",
+                      "shape": [
+                        16
+                      ]
+                    }
+                  ],
+                  [
+                    "exp_avg_sq",
+                    {
+                      "__zipsr_tensor__": true,
+                      "dtype": "float32",
+                      "raw_u8_hex": "1bc06a3bd357813b1b708839f37d223b0627083cf65c413cfa73263b7f71b63a1b6ea83b033ac23a1c606d392e309d3aca0d0d3bf703d13b4fa4ec3a02bc2a3b",
+                      "shape": [
+                        16
+                      ]
+                    }
+                  ]
+                ]
+              }
+            ],
+            [
+              2,
+              {
+                "__zipsr_dict__": true,
+                "items": [
+                  [
+                    "step",
+                    2
+                  ],
+                  [
+                    "exp_avg",
+                    {
+                      "__zipsr_tensor__": true,
+                      "dtype": "float32",
+                      "raw_u8_hex": "5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e5c8fc23e",
+                      "shape": [
+                        16
+                      ]
+                    }
+                  ],
+                  [
+                    "exp_avg_sq",
+                    {
+                      "__zipsr_tensor__": true,
+                      "dtype": "float32",
+                      "raw_u8_hex": "a801033ca801033ca801033ca801033ca801033ca801033ca801033ca801033ca801033ca801033ca801033ca801033ca801033ca801033ca801033ca801033c",
+                      "shape": [
+                        16
+                      ]
+                    }
+                  ]
+                ]
+              }
+            ]
+          ]
+        }
+      ],
+      [
+        "param_groups",
+        [
+          {
+            "__zipsr_dict__": true,
+            "items": [
+              [
+                "lr",
+                0.001
+              ],
+              [
+                "betas",
+                {
+                  "__zipsr_tuple__": true,
+                  "items": [
+                    0.9,
+                    0.999
+                  ]
+                }
+              ],
+              [
+                "eps",
+                1e-08
+              ],
+              [
+                "weight_decay",
+                0.01
+              ],
+              [
+                "capturable",
+                false
+              ],
+              [
+                "params",
+                [
+                  0,
+                  1,
+                  2
+                ]
+              ]
+            ]
+          }
+        ]
+      ],
+      [
+        "zipsr_meta",
+        {
+          "__zipsr_dict__": true,
+          "items": [
+            [
+              "schema_version",
+              2
+            ],
+            [
+              "mode",
+              "bf16_sr_noeco"
+            ],
+            [
+              "block_size",
+              128
+            ],
+            [
+              "philox_rounds",
+              7
+            ],
+            [
+              "use_l1_lut",
+              true
+            ],
+            [
+              "use_cautious",
+              true
+            ],
+            [
+              "cautious_2d_only",
+              true
+            ],
+            [
+              "m_nf4_sr",
+              false
+            ],
+            [
+              "emb_state_fp32",
+              false
+            ],
+            [
+              "triton_kernel_version",
+              "v3"
+            ],
+            [
+              "expert_chunked_3d",
+              false
+            ],
+            [
+              "ema_world_size",
+              1
+            ]
+          ]
+        }
+      ]
+    ]
+  },
+  "producer_version": "0.1.3",
+  "sample_state4bit": {
+    "__zipsr_state4bit__": true,
+    "block_size": 128,
+    "codes": {
+      "__zipsr_tensor__": true,
+      "dtype": "uint8",
+      "raw_u8_hex": "d711a3e7a6541083dc31ebe5850f41e33101e2cc280921dd73fe9c2e1921ccb26da7fd31ecff0918f00e59352bdbbe10ac21ef43701196d3f11e84a98bc2202413a5616e67d9df6f207e1200d50d1d35550075b2603fbfd0361e58aebc54d1ee8121b272e811e2e39b575997211ef67bd04153e7f91d1cb3eb740d1e57924e32",
+      "shape": [
+        128
+      ]
+    },
+    "kind": "nf4",
+    "scale": {
+      "__zipsr_tensor__": true,
+      "dtype": "float32",
+      "raw_u8_hex": "0000803e00007e3e",
+      "shape": [
+        2
+      ]
+    },
+    "shape": [
+      16,
+      16
+    ]
+  },
+  "schema_version": 2
+}

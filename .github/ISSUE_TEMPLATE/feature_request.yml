@@ -1,0 +1,36 @@
+name: Feature Request
+description: Propose a new integration, kernel enhancement, or API improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: Describe the training bottleneck or missing workflow.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or design
+      render: python
+    validations:
+      required: false
+  - type: dropdown
+    id: hardware
+    attributes:
+      label: Target hardware
+      options:
+        - CUDA
+        - ROCm
+        - XPU
+        - CPU
+        - Backend-agnostic
+    validations:
+      required: true
+  - type: checkboxes
+    id: pr_willingness
+    attributes:
+      label: Contribution
+      options:
+        - label: I am willing to submit a clean-room Apache-2.0 PR with DCO sign-off (`git commit -s`).

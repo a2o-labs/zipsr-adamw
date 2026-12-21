@@ -1,0 +1,125 @@
+name: CI (GPU Gated, Fork-Safe)
+
+# Fork-safe zero-TOCTOU GPU CI design (NO `pull_request_target` head checkout!):
+#   1) Maintainer audits PR diff, then either dispatches this workflow with exact
+#      `(pr_number, commit_sha)` OR pushes a maintainer tag `gpu-ci/pr-<N>`.
+#   2) Protected `environment: gpu-ci` enforces Required Reviewers.
+#   3) Runner must be ephemeral, non-root, and isolated; `persist-credentials: false`.
+#   4) Gated on repository variable `vars.ENABLE_GPU_RUNNER == 'true'`.
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Audited PR number (informational)"
+        required: true
+        type: string
+      commit_sha:
+        description: "Exact audited 40-char commit SHA to test"
+        required: true
+        type: string
+  push:
+    tags:
+      - "gpu-ci/*"
+
+permissions: {}
+
+concurrency:
+  group: "ci-gpu-${{ inputs.pr_number || github.ref_name }}"
+  cancel-in-progress: false
+
+jobs:
+  gpu-cuda:
+    name: gpu-cuda
+    if: vars.ENABLE_GPU_RUNNER == 'true'
+    runs-on: [self-hosted, linux, x64, gpu-cuda, ephemeral]
+    environment: gpu-ci
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Verify commit SHA format before checkout when dispatched
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          sha = os.environ["COMMIT_SHA"]
+          pr = os.environ["PR_NUMBER"]
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              print(f"ERROR: invalid 40-hex commit_sha={sha!r}", file=sys.stderr)
+              raise SystemExit(1)
+          if not re.fullmatch(r"[0-9]+", pr):
+              print(f"ERROR: invalid pr_number={pr!r}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"AUDITED_TARGET pr={pr} sha={sha}")
+          PY
+
+      - name: Checkout exact audited commit SHA (zero TOCTOU)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install package and run CUDA GPU tests
+        run: |
+          python3 -m pip install -e ".[dev]"
+          pytest tests/gpu/ -v -rs --junitxml=gpu-cuda-junit.xml
+
+      - name: Upload CUDA JUnit XML
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gpu-cuda-junit
+          path: gpu-cuda-junit.xml
+          retention-days: 14
+
+  gpu-rocm:
+    name: gpu-rocm
+    if: vars.ENABLE_GPU_RUNNER == 'true'
+    runs-on: [self-hosted, linux, x64, gpu-rocm, ephemeral]
+    environment: gpu-ci
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Verify commit SHA format before checkout when dispatched
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          sha = os.environ["COMMIT_SHA"]
+          pr = os.environ["PR_NUMBER"]
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              print(f"ERROR: invalid 40-hex commit_sha={sha!r}", file=sys.stderr)
+              raise SystemExit(1)
+          if not re.fullmatch(r"[0-9]+", pr):
+              print(f"ERROR: invalid pr_number={pr!r}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"AUDITED_TARGET pr={pr} sha={sha}")
+          PY
+
+      - name: Checkout exact audited commit SHA (zero TOCTOU)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install without overriding bundled ROCm Triton and run GPU tests
+        run: |
+          # NEVER install `zipsr-adamw[triton]` on ROCm; reuse pre-installed pytorch-triton-rocm.
+          python3 -m pip install "pytest>=8.0"
+          python3 -m pip install --no-deps -e .
+          pytest tests/gpu/ -v -rs --junitxml=gpu-rocm-junit.xml
+
+      - name: Upload ROCm JUnit XML
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gpu-rocm-junit
+          path: gpu-rocm-junit.xml
+          retention-days: 14

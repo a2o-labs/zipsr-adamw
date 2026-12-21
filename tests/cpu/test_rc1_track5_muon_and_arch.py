@@ -147,7 +147,9 @@ def test_rt20_16_17_v013_compat_add_group_nan_guard_state_dup_and_bf16_ns() -> N
 
     # RT20-16: v0.1.3 checkpoint (no zipsr_muon_meta, "momentum_buffer") auto-converts into int8_block128!
     m_old = _M()
-    opt_old = MuonWithZipSRAux(m_old, muon_momentum_mode="fp32", muon_weight_mode="fp32", use_triton=False)
+    opt_old = MuonWithZipSRAux(
+        m_old, muon_momentum_mode="fp32", muon_weight_mode="fp32", use_triton=False
+    )
     m_old.fc.weight.grad = torch.randn_like(m_old.fc.weight)
     opt_old.step()
     legacy_sd = opt_old.state_dict()
@@ -155,7 +157,11 @@ def test_rt20_16_17_v013_compat_add_group_nan_guard_state_dup_and_bf16_ns() -> N
 
     m_new = _M()
     opt_new = MuonWithZipSRAux(
-        m_new, muon_momentum_mode="int8_block128", muon_weight_mode="bf16_sr", promote_dtypes=True, use_triton=False
+        m_new,
+        muon_momentum_mode="int8_block128",
+        muon_weight_mode="bf16_sr",
+        promote_dtypes=True,
+        use_triton=False,
     )
     opt_new.load_state_dict(legacy_sd, strict_meta=True)
     assert "m_q" in opt_new.muon_state[m_new.fc.weight]
@@ -191,7 +197,12 @@ def test_rt20_16_17_v013_compat_add_group_nan_guard_state_dup_and_bf16_ns() -> N
     m_z = _M()
     w0 = m_z.fc.weight.detach().clone()
     opt_z = MuonWithZipSRAux(
-        m_z, muon_lr=0.0, weight_decay=0.0, muon_momentum_mode="int8_block128", muon_weight_mode="bf16_sr", use_triton=False
+        m_z,
+        muon_lr=0.0,
+        weight_decay=0.0,
+        muon_momentum_mode="int8_block128",
+        muon_weight_mode="bf16_sr",
+        use_triton=False,
     )
     m_z.fc.weight.grad = torch.full_like(m_z.fc.weight, float("nan"))
     opt_z.step()
@@ -229,11 +240,15 @@ def test_rt20_19_lazy_imports_and_public_all_exports(tmp_path: Path) -> None:
     # Stubbed axolotl & torchao on PYTHONPATH must NOT be loaded by import zipsr_adamw or integrations.axolotl!
     stub_dir = tmp_path / "stubs"
     (stub_dir / "axolotl" / "integrations").mkdir(parents=True)
-    (stub_dir / "axolotl" / "__init__.py").write_text("raise AssertionError('axolotl imported eagerly!')\n")
+    (stub_dir / "axolotl" / "__init__.py").write_text(
+        "raise AssertionError('axolotl imported eagerly!')\n"
+    )
     (stub_dir / "axolotl" / "integrations" / "__init__.py").write_text("")
     (stub_dir / "axolotl" / "integrations" / "base.py").write_text("class BasePlugin: pass\n")
     (stub_dir / "torchao").mkdir()
-    (stub_dir / "torchao" / "__init__.py").write_text("raise AssertionError('torchao imported eagerly!')\n")
+    (stub_dir / "torchao" / "__init__.py").write_text(
+        "raise AssertionError('torchao imported eagerly!')\n"
+    )
 
     src_dir = str(Path(__file__).resolve().parents[2] / "src")
     env = dict(os.environ)
@@ -245,5 +260,7 @@ def test_rt20_19_lazy_imports_and_public_all_exports(tmp_path: Path) -> None:
         "assert 'torchao' not in sys.modules; "
         "print('LAZY_OK', len(zipsr_adamw.__all__))"
     )
-    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
     assert proc.stdout.strip().startswith("LAZY_OK ")

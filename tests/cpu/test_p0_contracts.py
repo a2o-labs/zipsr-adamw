@@ -60,10 +60,22 @@ def test_schema_v2_weights_only_20step_0ulp_resume(tmp_path: Path, mode: str) ->
     m_split = _make_bf16_model()
     m_split.load_state_dict(m_cont.state_dict())
 
-    b_cont = build_zipsr_adamw(m_cont, mode=mode, lr=1e-3, weight_decay=0.1, use_triton=False, create_step_controller=False)
-    b_split = build_zipsr_adamw(m_split, mode=mode, lr=1e-3, weight_decay=0.1, use_triton=False, create_step_controller=False)
+    b_cont = build_zipsr_adamw(
+        m_cont, mode=mode, lr=1e-3, weight_decay=0.1, use_triton=False, create_step_controller=False
+    )
+    b_split = build_zipsr_adamw(
+        m_split,
+        mode=mode,
+        lr=1e-3,
+        weight_decay=0.1,
+        use_triton=False,
+        create_step_controller=False,
+    )
 
-    batches = [torch.randint(0, 128, (2, 16), generator=torch.Generator().manual_seed(100 + s)) for s in range(20)]
+    batches = [
+        torch.randint(0, 128, (2, 16), generator=torch.Generator().manual_seed(100 + s))
+        for s in range(20)
+    ]
 
     ckpt_path = tmp_path / f"ckpt_{mode}.pt"
     for s, x in enumerate(batches):
@@ -96,7 +108,12 @@ def test_schema_v2_weights_only_20step_0ulp_resume(tmp_path: Path, mode: str) ->
                 raw = torch.load(ckpt_path, weights_only=True)
                 m_resumed.load_state_dict(raw["model"])
                 b_resumed = build_zipsr_adamw(
-                    m_resumed, mode=mode, lr=1e-3, weight_decay=0.1, use_triton=False, create_step_controller=False
+                    m_resumed,
+                    mode=mode,
+                    lr=1e-3,
+                    weight_decay=0.1,
+                    use_triton=False,
+                    create_step_controller=False,
                 )
                 b_resumed.optimizer.load_state_dict(raw["opt"])
                 # Verify exact state dtypes survived weights_only=True roundtrip
@@ -116,7 +133,9 @@ def test_schema_v2_weights_only_20step_0ulp_resume(tmp_path: Path, mode: str) ->
             b_split.optimizer.step()
             b_split.optimizer.zero_grad(set_to_none=True)
 
-    for (nc, pc), (ns, ps) in zip(m_cont.named_parameters(), m_split.named_parameters(), strict=True):
+    for (nc, pc), (ns, ps) in zip(
+        m_cont.named_parameters(), m_split.named_parameters(), strict=True
+    ):
         assert nc == ns
         assert torch.equal(pc, ps), f"0-ULP mismatch on {nc} for mode={mode}"
 
@@ -163,7 +182,9 @@ def test_load_state_dict_missing_meta_strict_vs_flat() -> None:
 
 def test_load_hparams_false_preserves_live_lr_and_wd() -> None:
     m = _make_bf16_model()
-    b = build_zipsr_adamw(m, lr=1e-3, weight_decay=0.1, use_triton=False, create_step_controller=False)
+    b = build_zipsr_adamw(
+        m, lr=1e-3, weight_decay=0.1, use_triton=False, create_step_controller=False
+    )
     m(torch.randint(0, 128, (2, 8))).pow(2).mean().backward()
     b.optimizer.step()
     sd = b.optimizer.state_dict()
@@ -187,7 +208,11 @@ def test_load_hparams_false_preserves_live_lr_and_wd() -> None:
 def test_zero_grad_set_to_none_false_preserves_zeroed_grads() -> None:
     m = _make_bf16_model()
     b = build_zipsr_adamw(
-        m, grad_accum=5, use_transient_fp32_grad="auto", use_triton=False, create_step_controller=True
+        m,
+        grad_accum=5,
+        use_transient_fp32_grad="auto",
+        use_triton=False,
+        create_step_controller=True,
     )
     assert b.controller is not None
     assert b.controller.use_transient_fp32_grad is True

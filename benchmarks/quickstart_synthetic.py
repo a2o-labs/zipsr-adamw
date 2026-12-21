@@ -55,7 +55,9 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.device == "cuda" and not torch.cuda.is_available():
-        raise SystemExit("CUDA/ROCm device requested (--device cuda) but torch.cuda.is_available() is False.")
+        raise SystemExit(
+            "CUDA/ROCm device requested (--device cuda) but torch.cuda.is_available() is False."
+        )
 
     device = torch.device(args.device)
     torch.manual_seed(2026)

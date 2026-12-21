@@ -54,7 +54,9 @@ class ZipSRFlattenedTensorBucket:
 
     def __init__(
         self,
-        named_tensors: Sequence[tuple[str, torch.Tensor]] | Iterable[tuple[str, torch.Tensor]] | None = None,
+        named_tensors: Sequence[tuple[str, torch.Tensor]]
+        | Iterable[tuple[str, torch.Tensor]]
+        | None = None,
         flattened_tensor: torch.Tensor | None = None,
         metadata: list[FlattenedTensorMetadata] | None = None,
     ) -> None:

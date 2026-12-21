@@ -1,0 +1,135 @@
+name: CI (Package & Offline Triton)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: "ci-pkg-triton-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package-smoke:
+    name: package-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Build wheel and sdist
+        run: uv build --wheel --sdist --out-dir dist/
+
+      - name: Validate distributions with twine check --strict
+        run: |
+          uv venv "${RUNNER_TEMP}/venv-twine"
+          uv pip install --python "${RUNNER_TEMP}/venv-twine/bin/python" "twine>=6.0"
+          "${RUNNER_TEMP}/venv-twine/bin/twine" check --strict dist/*
+
+      - name: Clean-venv smoke test for wheel and sdist (15-dep poisoned -I -B probe)
+        run: |
+          set -euo pipefail
+          WHL="$(cd dist && ls zipsr_adamw-*.whl)"
+          SDIST="$(cd dist && ls zipsr_adamw-*.tar.gz)"
+          WHL_PATH="${PWD}/dist/${WHL}"
+          SDIST_PATH="${PWD}/dist/${SDIST}"
+
+          for LABEL in whl sdist; do
+            ART="${WHL_PATH}"
+            if [ "${LABEL}" = "sdist" ]; then
+              ART="${SDIST_PATH}"
+            fi
+            VENV="${RUNNER_TEMP}/clean-venv-${LABEL}"
+            uv venv "${VENV}"
+            uv pip install --python "${VENV}/bin/python" --index-url https://download.pytorch.org/whl/cpu "torch"
+            uv pip install --python "${VENV}/bin/python" --no-deps "${ART}"
+
+            (
+              cd "${RUNNER_TEMP}"
+              "${VENV}/bin/python" -I -B - <<'PY'
+          import importlib.abc
+          import importlib.resources as ir
+          import sys
+
+          BLOCKED = {
+              "axolotl", "vllm", "sglang", "safetensors", "bitsandbytes",
+              "trl", "verl", "torchao", "infinity", "megatrain",
+              "wandb", "opentelemetry", "prometheus_client", "transformer_engine",
+              "torchtitan",
+          }
+
+          class Blocker(importlib.abc.MetaPathFinder):
+              def find_spec(self, fullname, path, target=None):
+                  if fullname.split(".")[0] in BLOCKED:
+                      raise ImportError(f"blocked optional dep: {fullname}")
+                  return None
+
+          sys.meta_path[:0] = [Blocker()]
+          import zipsr_adamw
+          bare = sorted(m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw."))
+          assert len(bare) == 1, bare
+          assert len(zipsr_adamw.__all__) == 87, len(zipsr_adamw.__all__)
+          assert ir.files("zipsr_adamw").joinpath("py.typed").is_file()
+          import zipsr_adamw.kernels
+          triton_submods = sorted(m for m in sys.modules if m.startswith("zipsr_adamw.kernels.triton_"))
+          assert triton_submods == [], triton_submods
+          loaded_blocked = sorted(m for m in sys.modules if m.split(".")[0] in BLOCKED)
+          assert loaded_blocked == [], loaded_blocked
+          print("COLD_SMOKE_OK", zipsr_adamw.__version__, len(bare), len(zipsr_adamw.__all__))
+          PY
+              "${VENV}/bin/zipsr-calc" --model modernllama-3.48b --gpu 24g --format json | "${VENV}/bin/python" -c 'import json,sys; d=json.load(sys.stdin); assert d["persistent_bpp"]["zipsr_adamw"] > 0'
+              "${VENV}/bin/zipsr-convert" --help >/dev/null
+            )
+          done
+
+  triton-offline-compile:
+    name: triton-offline-compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      HIP_VISIBLE_DEVICES: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12 (triton 3.9.0 abi3)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install CPU PyTorch, zero-CUDA triton 3.9.0, and package
+        run: |
+          uv venv .venv-triton
+          uv pip install --python .venv-triton/bin/python --index-url https://download.pytorch.org/whl/cpu "torch"
+          uv pip install --python .venv-triton/bin/python "triton==3.9.0"
+          uv pip install --python .venv-triton/bin/python -e ".[dev]"
+
+      - name: Compile all Triton kernels offline (0 skipped allowed)
+        run: |
+          set -euo pipefail
+          OUT="$(.venv-triton/bin/pytest tests/cpu/test_triton_offline_compile.py -v -rs 2>&1)"
+          echo "${OUT}"
+          echo "${OUT}" | grep -qv "skipped"

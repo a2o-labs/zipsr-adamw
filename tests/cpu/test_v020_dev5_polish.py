@@ -70,8 +70,13 @@ def test_ema_materialize_dtensor_never_uses_non_cpu_mesh() -> None:
             return local_t
 
         with (
-            patch("zipsr_adamw.ema.cpu_mirror_mesh", return_value=type("_CM", (), {"device_type": "cpu"})()),
-            patch.object(torch.distributed.tensor.DTensor, "from_local", side_effect=_check_cpu_mirror),
+            patch(
+                "zipsr_adamw.ema.cpu_mirror_mesh",
+                return_value=type("_CM", (), {"device_type": "cpu"})(),
+            ),
+            patch.object(
+                torch.distributed.tensor.DTensor, "from_local", side_effect=_check_cpu_mirror
+            ),
         ):
             _ = orig_from_local
             out_t = _materialize_dtensor(fake_p, ema._shadows["weight"])

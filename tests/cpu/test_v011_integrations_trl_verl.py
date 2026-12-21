@@ -52,7 +52,9 @@ class _MiniCausalLM(nn.Module):
         self.model.mlp.gate = nn.Linear(dim, 4, bias=False)
         self.model.mlp.gate_proj = nn.Linear(dim, 64, bias=False)
 
-        def _backbone_fwd(input_ids: torch.Tensor, attention_mask: Any = None, use_cache: bool = False, **_kw: Any) -> Any:
+        def _backbone_fwd(
+            input_ids: torch.Tensor, attention_mask: Any = None, use_cache: bool = False, **_kw: Any
+        ) -> Any:
             _ = attention_mask, use_cache
             h = self.model.embed_tokens(input_ids)
             h = self.model.norm(h)
@@ -61,12 +63,16 @@ class _MiniCausalLM(nn.Module):
         self.model.forward = _backbone_fwd  # type: ignore[method-assign]
         self.lm_head = nn.Linear(dim, vocab, bias=True)
 
-    def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None, **_kw: Any) -> Any:
+    def forward(
+        self, input_ids: torch.Tensor, labels: torch.Tensor | None = None, **_kw: Any
+    ) -> Any:
         h = self.model(input_ids=input_ids, use_cache=False).last_hidden_state
         logits = self.lm_head(h)
         loss = None
         if labels is not None:
-            loss = F.cross_entropy(logits[:, :-1, :].reshape(-1, logits.shape[-1]), labels[:, 1:].reshape(-1))
+            loss = F.cross_entropy(
+                logits[:, :-1, :].reshape(-1, logits.shape[-1]), labels[:, 1:].reshape(-1)
+            )
         return types.SimpleNamespace(loss=loss, logits=logits)
 
 
@@ -115,7 +121,9 @@ def test_chunked_per_token_logps_and_entropy_parity(
     lse = torch.logsumexp(z, dim=-1)
     valid = y_keep != -100
     safe_y = torch.where(valid, y_keep, torch.zeros_like(y_keep))
-    logp_r = torch.where(valid, z.gather(-1, safe_y.unsqueeze(-1)).squeeze(-1) - lse, torch.zeros_like(lse))
+    logp_r = torch.where(
+        valid, z.gather(-1, safe_y.unsqueeze(-1)).squeeze(-1) - lse, torch.zeros_like(lse)
+    )
     p = torch.exp(z - lse.unsqueeze(-1))
     ent_r = torch.where(valid, -(p * (z - lse.unsqueeze(-1))).sum(dim=-1), torch.zeros_like(lse))
 
@@ -188,7 +196,13 @@ def test_trl_sft_and_grpo_stub_trainers() -> None:
             self.optimizer = None
             self.super_loss_called = 0
 
-        def compute_loss(self, _model: Any, _inputs: Any, return_outputs: bool = False, num_items_in_batch: Any = None) -> str:
+        def compute_loss(
+            self,
+            _model: Any,
+            _inputs: Any,
+            return_outputs: bool = False,
+            num_items_in_batch: Any = None,
+        ) -> str:
             _ = return_outputs, num_items_in_batch
             self.super_loss_called += 1
             return "super_loss"
@@ -208,8 +222,13 @@ def test_trl_sft_and_grpo_stub_trainers() -> None:
     sft_cls = make_zipsr_sft_trainer_cls(_StubSFT)
     grpo_cls = make_zipsr_grpo_trainer_cls(_StubGRPO)
     args = types.SimpleNamespace(
-        learning_rate=1e-4, weight_decay=0.01, adam_beta1=0.9, adam_beta2=0.999,
-        adam_epsilon=1e-8, gradient_accumulation_steps=1, use_liger_kernel=False,
+        learning_rate=1e-4,
+        weight_decay=0.01,
+        adam_beta1=0.9,
+        adam_beta2=0.999,
+        adam_epsilon=1e-8,
+        gradient_accumulation_steps=1,
+        use_liger_kernel=False,
     )
     model = _MiniCausalLM(vocab=37, dim=16)
 
@@ -224,7 +243,10 @@ def test_trl_sft_and_grpo_stub_trainers() -> None:
     ids = torch.randint(0, 37, (2, 6))
     loss = sft.compute_loss(model, {"input_ids": ids, "labels": ids}, num_items_in_batch=10.0)
     assert isinstance(loss, torch.Tensor)
-    assert sft.compute_loss(model, {"input_ids": ids, "labels": ids}, return_outputs=True) == "super_loss"
+    assert (
+        sft.compute_loss(model, {"input_ids": ids, "labels": ids}, return_outputs=True)
+        == "super_loss"
+    )
     assert sft.super_loss_called == 1
 
     grpo = grpo_cls(model, args, zipsr_config=ZipSRTRLConfig(chunk_size=3))
@@ -276,8 +298,17 @@ def test_verl_tier0_and_tier1_tagged_vs_untagged() -> None:
     # Check verl (entropy, log_probs) return order.
     h = torch.randn(2, 6, 16)
     tgt = torch.randint(0, 37, (2, 6))
-    ent, logp = verl_chunked_logps_entropy(h, m_tagged.lm_head.weight, tgt, lm_head_bias=m_tagged.lm_head.bias, chunk_size=2)
-    lp_ref, ent_ref = chunked_per_token_logps_and_entropy(h, m_tagged.lm_head.weight, tgt, lm_head_bias=m_tagged.lm_head.bias, compute_entropy=True, chunk_size=2)
+    ent, logp = verl_chunked_logps_entropy(
+        h, m_tagged.lm_head.weight, tgt, lm_head_bias=m_tagged.lm_head.bias, chunk_size=2
+    )
+    lp_ref, ent_ref = chunked_per_token_logps_and_entropy(
+        h,
+        m_tagged.lm_head.weight,
+        tgt,
+        lm_head_bias=m_tagged.lm_head.bias,
+        compute_entropy=True,
+        chunk_size=2,
+    )
     assert torch.equal(ent, ent_ref)
     assert torch.equal(logp, lp_ref)
 
@@ -298,8 +329,12 @@ def test_axolotl_plugin_and_llamafactory_patcher() -> None:
         def __init__(self, m: nn.Module) -> None:
             self.model = m
             self.args = types.SimpleNamespace(
-                learning_rate=1e-4, weight_decay=0.01, adam_beta1=0.9, adam_beta2=0.999,
-                adam_epsilon=1e-8, gradient_accumulation_steps=1,
+                learning_rate=1e-4,
+                weight_decay=0.01,
+                adam_beta1=0.9,
+                adam_beta2=0.999,
+                adam_epsilon=1e-8,
+                gradient_accumulation_steps=1,
             )
             self.optimizer = None
 

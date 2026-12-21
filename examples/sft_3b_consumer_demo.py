@@ -78,7 +78,7 @@ def estimate_3b_persistent_gib(
     bytes_per_param: float = 3.15,
 ) -> float:
     """Analytical estimate (~3.15 B/p with FP32 emb/norms + 4-bit moments; 3.0625 B/p 2D-only)."""
-    return (float(n_params) * bytes_per_param) / (1024.0 ** 3)
+    return (float(n_params) * bytes_per_param) / (1024.0**3)
 
 
 def main() -> None:
@@ -90,7 +90,9 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=2)
     args = parser.parse_args()
 
-    device = torch.device(args.device if (args.device == "cpu" or torch.cuda.is_available()) else "cpu")
+    device = torch.device(
+        args.device if (args.device == "cpu" or torch.cuda.is_available()) else "cpu"
+    )
     torch.manual_seed(0)
 
     model = _TinyCausalLM().to(device=device)

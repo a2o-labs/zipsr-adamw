@@ -25,11 +25,9 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from ._dtensor import is_dtensor as _is_dtensor
+
 DEFAULT_TRANSIENT_FP32_MIN_GA: int = 5
-
-
-def _is_dtensor(t: torch.Tensor) -> bool:
-    return hasattr(t, "device_mesh") and hasattr(t, "placements")
 
 
 class ZipsrEmb32StepController:
@@ -64,6 +62,7 @@ class ZipsrEmb32StepController:
         lagged_clip_ema_beta: float = 0.0,
         ddp_controller: Any | None = None,
         scaler: Any | None = None,
+        monitor: Any | None = None,
     ) -> None:
         if int(grad_accum) < 1:
             raise ValueError(f"grad_accum must be >= 1, got {grad_accum}")
@@ -97,6 +96,7 @@ class ZipsrEmb32StepController:
         self.lagged_clip_ema_beta = float(lagged_clip_ema_beta)
         self.ddp_controller = ddp_controller
         self.scaler = scaler
+        self.monitor = monitor
 
         self._params: list[nn.Parameter] = [p for p in model.parameters() if p.requires_grad]
         self._params_by_id: dict[int, nn.Parameter] = {id(p): p for p in self._params}
@@ -197,7 +197,9 @@ class ZipsrEmb32StepController:
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Restore lagged clipping buffers and microstep state onto `_clip_device`."""
         if not isinstance(state_dict, dict):
-            raise ValueError(f"controller state_dict must be a dict, got {type(state_dict).__name__}")
+            raise ValueError(
+                f"controller state_dict must be a dict, got {type(state_dict).__name__}"
+            )
         if self.lagged_global_clip:
             self._ensure_lagged_clip_buffers()
         pn = state_dict.get("prev_norm_t")
@@ -239,7 +241,9 @@ class ZipsrEmb32StepController:
         if self._lagged_lr_scale_t is None:
             self._lagged_lr_scale_t = torch.ones((), dtype=torch.float32, device=self._clip_device)
         if self._step_has_nonfinite_t is None:
-            self._step_has_nonfinite_t = torch.zeros((), dtype=torch.float32, device=self._clip_device)
+            self._step_has_nonfinite_t = torch.zeros(
+                (), dtype=torch.float32, device=self._clip_device
+            )
         if self._has_prev_norm_t is None:
             self._has_prev_norm_t = torch.zeros((), dtype=torch.bool, device=self._clip_device)
 
@@ -312,6 +316,16 @@ class ZipsrEmb32StepController:
         )
         self._has_prev_norm = True
         self._last_lagged_norm_t = self._prev_norm_t.clone()
+        from .monitor import begin_opt_monitor
+
+        mon = self.monitor if self.monitor is not None else getattr(self.optimizer, "monitor", None)
+        if mon is not None and getattr(mon, "enabled", True):
+            if not getattr(self.optimizer, "_monitor_step_begun", False):
+                begin_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
+            mon.record_metrics(
+                lagged_clip_triggered=(self._lagged_lr_scale_t < 1.0).to(dtype=torch.float32),
+                nonfinite_step_flag=self._step_has_nonfinite_t,
+            )
         nf_detected = bool(float(self._step_has_nonfinite_t.tolist()) > 0.0)
         self._accum_sq_norm_t.zero_()
         self._step_has_nonfinite_t.zero_()
@@ -535,21 +549,28 @@ class ZipsrEmb32StepController:
 
     def clip_grads(self) -> torch.Tensor | None:
         """Apply optional per-parameter (device-only) or global L2 gradient clipping."""
-        if (
-            self.max_grad_norm is not None
-            and callable(getattr(self.optimizer, "clip_grad_norm_", None))
+        if self.max_grad_norm is not None and callable(
+            getattr(self.optimizer, "clip_grad_norm_", None)
         ):
             if self.per_param_clip_norm is not None:
                 overrides = getattr(self.optimizer, "_transient_grad_overrides", None)
                 for p in self._params:
-                    g = overrides.get(id(p)) if isinstance(overrides, dict) and id(p) in overrides else p.grad
+                    g = (
+                        overrides.get(id(p))
+                        if isinstance(overrides, dict) and id(p) in overrides
+                        else p.grad
+                    )
                     if g is not None:
                         self._clip_per_param_inplace(g)
             return self.optimizer.clip_grad_norm_(float(self.max_grad_norm))
         overrides = getattr(self.optimizer, "_transient_grad_overrides", None)
         active_grads: list[torch.Tensor] = []
         for p in self._params:
-            g = overrides.get(id(p)) if isinstance(overrides, dict) and id(p) in overrides else p.grad
+            g = (
+                overrides.get(id(p))
+                if isinstance(overrides, dict) and id(p) in overrides
+                else p.grad
+            )
             if g is not None:
                 active_grads.append(g)
         if not active_grads:
@@ -664,6 +685,21 @@ class ZipsrEmb32StepController:
                     RuntimeWarning,
                     stacklevel=2,
                 )
+            from .monitor import finish_opt_monitor
+
+            if hasattr(self.optimizer, "_global_step"):
+                self.optimizer._global_step = int(getattr(self.optimizer, "_global_step", 0)) + 1
+            mon_sib = (
+                self.monitor
+                if self.monitor is not None
+                else getattr(self.optimizer, "monitor", None)
+            )
+            if mon_sib is not None and getattr(mon_sib, "enabled", True):
+                if not getattr(self.optimizer, "_monitor_step_begun", False):
+                    from .monitor import begin_opt_monitor
+
+                    begin_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
+                finish_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
             out: dict[str, Any] = {
                 "step_in_backward": True,
                 "grad_norm": None,
@@ -677,17 +713,37 @@ class ZipsrEmb32StepController:
         if self.use_transient_fp32_grad and self._fp32_grads:
             self.sync_transient_to_params()
         grad_norm: torch.Tensor | None = None
+        from .monitor import begin_opt_monitor, finish_opt_monitor
+
+        mon = self.monitor if self.monitor is not None else getattr(self.optimizer, "monitor", None)
+        mon_on = mon is not None and getattr(mon, "enabled", True)
         try:
             grad_norm = self.clip_grads()
+            if mon_on:
+                begin_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
+                if grad_norm is not None:
+                    clip_t = (
+                        (grad_norm > float(self.max_grad_norm)).to(dtype=torch.float32)
+                        if self.max_grad_norm is not None
+                        else None
+                    )
+                    mon.record_metrics(
+                        lagged_clip_triggered=clip_t,
+                        nonfinite_step_flag=(~torch.isfinite(grad_norm)).to(dtype=torch.float32),
+                    )
             is_nonfinite = grad_norm is not None and not bool(torch.isfinite(grad_norm).item())
             if is_nonfinite:
-                try:
-                    self.optimizer.step(lr_scale=0.0)
-                except TypeError:
-                    pass
+                if hasattr(self.optimizer, "_global_step"):
+                    self.optimizer._global_step = (
+                        int(getattr(self.optimizer, "_global_step", 0)) + 1
+                    )
+                if mon_on:
+                    finish_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
             else:
                 self.optimizer.step()
         finally:
+            if hasattr(self.optimizer, "_monitor_step_begun"):
+                self.optimizer._monitor_step_begun = False
             self.release_transient_grads(clear_native_grads=set_to_none)
             if not set_to_none:
                 for p in self._params:

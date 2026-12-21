@@ -49,12 +49,15 @@ from ._device import (
     is_accelerator_tensor,
     safe_pin_memory,
 )
+from ._dtensor import is_dtensor as _is_dtensor
+from ._dtensor import unwrap_local as _unwrap_local
+from .grouping import _DIRECT_EMBED_PARAM_TOKENS, _name_matches_patterns
 
 EMAMode = Literal["ema", "polyak_window", "swa"]
 
 _MAX_SCRATCH_F32_ELEMS: int = 16 * 1024 * 1024  # 64 MiB max reusable CPU FP32 scratch
 _DEFAULT_UPDATE_EVERY: int = 10
-_WARN_LARGE_MODEL_BYTES: int = 2 * (1024 ** 3)  # 2 GiB
+_WARN_LARGE_MODEL_BYTES: int = 2 * (1024**3)  # 2 GiB
 
 try:
     from torch.distributed.checkpoint.stateful import Stateful as _DCPStatefulBase
@@ -62,14 +65,6 @@ except Exception:  # pragma: no cover - older PyTorch fallback
 
     class _DCPStatefulBase:  # type: ignore[no-redef]
         pass
-
-
-def _is_dtensor(t: Any) -> bool:
-    return hasattr(t, "device_mesh") and hasattr(t, "placements")
-
-
-def _unwrap_local(t: torch.Tensor) -> torch.Tensor:
-    return t.to_local() if hasattr(t, "to_local") else t
 
 
 def _align_up(val: int, align: int = 16) -> int:
@@ -223,6 +218,7 @@ class _HostEMADCPStateful(_DCPStatefulBase):
             "num_updates": self._ema.num_updates,
             "call_count": self._ema.call_count,
             "last_step": int(self._ema._last_step),
+            "restore_row_rms": bool(self._ema.restore_row_rms),
             "shadows": shadows_out,
             "window_bufs": window_bufs_out,
             "window_valid_len": window_valid_len,
@@ -248,7 +244,9 @@ class _HostEMADCPStateful(_DCPStatefulBase):
         new_shadows: dict[str, torch.Tensor] = {}
         for name, val in incoming.items():
             if not isinstance(val, torch.Tensor):
-                raise TypeError(f"Expected Tensor for EMA shadow {name!r}, got {type(val).__name__}")
+                raise TypeError(
+                    f"Expected Tensor for EMA shadow {name!r}, got {type(val).__name__}"
+                )
             loc = _unwrap_local(val).detach().to(device="cpu", dtype=torch.float32).clone()
             expected = self._ema._shadows[name]
             if loc.shape != expected.shape:
@@ -280,6 +278,8 @@ class _HostEMADCPStateful(_DCPStatefulBase):
         self._ema.num_updates = int(state_dict.get("num_updates", self._ema.num_updates))
         self._ema.call_count = int(state_dict.get("call_count", self._ema.call_count))
         self._ema._last_step = int(state_dict.get("last_step", 0))
+        if "restore_row_rms" in state_dict:
+            self._ema.restore_row_rms = bool(state_dict["restore_row_rms"])
         self._ema._window_partials.clear()
         self._ema._window_nonfinite.clear()
         self._ema._window_bufs = rebuilt_wb
@@ -322,6 +322,7 @@ class HostPolyakEMA:
         async_cpu_thread: bool = True,
         include_buffers: bool = False,
         trainable_only: bool = True,
+        restore_row_rms: bool = False,
     ) -> None:
         if update_every is not None and update_interval is not None:
             if int(update_every) != int(update_interval):
@@ -354,6 +355,13 @@ class HostPolyakEMA:
         self.async_cpu_thread = bool(async_cpu_thread)
         self.include_buffers = bool(include_buffers)
         self.trainable_only = bool(trainable_only)
+        self.restore_row_rms = bool(restore_row_rms)
+        self._emb_param_names: set[str] = set()
+        emb_param_ids: set[int] = set()
+        for mod in model.modules():
+            if isinstance(mod, nn.Embedding):
+                for ep in mod.parameters(recurse=False):
+                    emb_param_ids.add(id(ep))
 
         self.num_updates: int = 0
         self.call_count: int = 0
@@ -370,6 +378,7 @@ class HostPolyakEMA:
         self._max_param_numel: int = 0
         self._needs_f32_scratch: bool = False
         self._swapped_depth: int = 0
+        self._active_swap_backups: dict[str, torch.Tensor] | None = None
 
         seen_ids: set[int] = set()
         for name, p in model.named_parameters():
@@ -381,6 +390,12 @@ class HostPolyakEMA:
             if pid in seen_ids:
                 continue
             seen_ids.add(pid)
+            if (
+                pid in emb_param_ids
+                or any(tok in name.lower() for tok in ("embed", "wte", "wpe"))
+                or _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS)
+            ):
+                self._emb_param_names.add(name)
             self._register_tensor(name, p)
         if self.include_buffers:
             for name, b in model.named_buffers():
@@ -401,7 +416,7 @@ class HostPolyakEMA:
             )
 
         if self._total_acc_bytes >= _WARN_LARGE_MODEL_BYTES and self.update_every == 1:
-            gib = float(self._total_acc_bytes) / float(1024 ** 3)
+            gib = float(self._total_acc_bytes) / float(1024**3)
             warnings.warn(
                 f"HostPolyakEMA tracks {gib:.2f} GiB of accelerator weights with update_every=1; "
                 "ring-buffered D2H transfers and host FP32 accumulation can stall each training step. "
@@ -611,10 +626,19 @@ class HostPolyakEMA:
                 if name in self._window_nonfinite:
                     self._window_nonfinite.discard(name)
                     return
-                snap = sample_1d.detach().to(device="cpu", dtype=sample_1d.dtype).view(full_shape).clone()
+                snap = (
+                    sample_1d.detach()
+                    .to(device="cpu", dtype=sample_1d.dtype)
+                    .view(full_shape)
+                    .clone()
+                )
             else:
                 partial = self._window_partials.get(name)
-                if partial is None or partial.numel() != full_numel or partial.dtype != sample_1d.dtype:
+                if (
+                    partial is None
+                    or partial.numel() != full_numel
+                    or partial.dtype != sample_1d.dtype
+                ):
                     partial = torch.empty(full_numel, dtype=sample_1d.dtype, device="cpu")
                     self._window_partials[name] = partial
                 if chunk_finite:
@@ -755,7 +779,9 @@ class HostPolyakEMA:
         if step is not None:
             s_i = int(step)
             if s_i < 1:
-                raise ValueError(f"HostPolyakEMA.update(step=...) expects 1-based step >= 1, got {step}")
+                raise ValueError(
+                    f"HostPolyakEMA.update(step=...) expects 1-based step >= 1, got {step}"
+                )
             if self._last_step > 0 and s_i == self._last_step:
                 return False
             self._last_step = s_i
@@ -782,9 +808,7 @@ class HostPolyakEMA:
                         if self._executor is not None and not self._closed
                         else p_loc.detach().reshape(-1)
                     )
-                    cpu_entries.append(
-                        (name, 0, src, True, tuple(p_loc.shape), int(p_loc.numel()))
-                    )
+                    cpu_entries.append((name, 0, src, True, tuple(p_loc.shape), int(p_loc.numel())))
 
             if cpu_entries:
                 self._dispatch_slab(cpu_entries, update_idx=u_idx)
@@ -807,7 +831,9 @@ class HostPolyakEMA:
                     self._slot_free[slot_idx].clear()
                     slot_held: int | None = slot_idx
                     cursor_b = 0
-                    slab_entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]] = []
+                    slab_entries: list[
+                        tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]
+                    ] = []
                     slab_cap = self._staging_slab_bytes
 
                     def _flush_active_slab(_mod: Any = mod, _d2h_stream: Any = d2h_stream) -> None:
@@ -901,6 +927,25 @@ class HostPolyakEMA:
             for fut in futs:
                 fut.result()
 
+    def _eval_shadow_tensor(self, name: str, p_loc: torch.Tensor) -> torch.Tensor:
+        """Return CPU FP32 shadow, optionally restoring live `theta_T` row L2 norms (zero-v RMS-T)."""
+        shadow = self._shadows[name]
+        if (
+            not self.restore_row_rms
+            or p_loc.ndim != 2
+            or name in self._emb_param_names
+            or name.startswith("__buffer__.")
+        ):
+            return shadow
+        live_norm = p_loc.detach().to(device="cpu", dtype=torch.float32).norm(dim=-1, keepdim=True)
+        avg_norm = shadow.norm(dim=-1, keepdim=True)
+        scale = torch.where(
+            torch.isfinite(live_norm) & (avg_norm > 1e-12),
+            live_norm / avg_norm.clamp_min(1e-12),
+            torch.ones_like(avg_norm),
+        )
+        return shadow * scale
+
     @contextlib.contextmanager
     def swap_for_eval(self) -> Iterator[None]:
         """Temporarily swap host FP32 shadow weights into `model` with full partial-copy rollback."""
@@ -908,6 +953,7 @@ class HostPolyakEMA:
         backups: dict[str, torch.Tensor] = {}
         copied_names: list[str] = []
         entered_yield = False
+        prev_backups = self._active_swap_backups
         try:
             with torch.no_grad():
                 for name, p in self._params_by_name.items():
@@ -916,13 +962,15 @@ class HostPolyakEMA:
                         continue
                     backups[name] = p_loc.detach().to(device="cpu").clone()
                     copied_names.append(name)
-                    p_loc.copy_(self._shadows[name])
+                    p_loc.copy_(self._eval_shadow_tensor(name, p_loc))
+            self._active_swap_backups = backups if prev_backups is None else prev_backups
             self._swapped_depth += 1
             entered_yield = True
             yield
         finally:
             if entered_yield:
                 self._swapped_depth -= 1
+            self._active_swap_backups = prev_backups
             with torch.no_grad():
                 for name in reversed(copied_names):
                     p = self._params_by_name.get(name)
@@ -932,14 +980,29 @@ class HostPolyakEMA:
     def copy_to_model(self) -> None:
         """Permanently copy host FP32 shadow values into live model parameters (e.g., export)."""
         if self._swapped_depth > 0:
-            raise RuntimeError("HostPolyakEMA.copy_to_model() cannot be called inside swap_for_eval().")
+            raise RuntimeError(
+                "HostPolyakEMA.copy_to_model() cannot be called inside swap_for_eval()."
+            )
         self.wait()
         with torch.no_grad():
             for name, p in self._params_by_name.items():
                 p_loc = _unwrap_local(p)
                 if p_loc.numel() == 0:
                     continue
-                p_loc.copy_(self._shadows[name])
+                p_loc.copy_(self._eval_shadow_tensor(name, p_loc))
+
+    def export_state_dict(self) -> dict[str, torch.Tensor]:
+        """Export evaluation weights on CPU (applying `restore_row_rms` when enabled)."""
+        self.wait()
+        out: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, p in self._params_by_name.items():
+                p_loc = _unwrap_local(p)
+                if p_loc.numel() == 0:
+                    out[name] = self._shadows[name].detach().cpu().clone()
+                else:
+                    out[name] = self._eval_shadow_tensor(name, p_loc).detach().cpu().clone()
+        return out
 
     def get_shadow(self, name: str) -> torch.Tensor:
         """Wait for pending updates and return the CPU FP32 shadow tensor for `name`."""
@@ -958,6 +1021,7 @@ class HostPolyakEMA:
             "num_updates": self.num_updates,
             "call_count": self.call_count,
             "last_step": int(self._last_step),
+            "restore_row_rms": bool(self.restore_row_rms),
             "shadows": {k: v.detach().cpu().clone() for k, v in self._shadows.items()},
             "window_bufs": {
                 k: [item.detach().cpu().clone() for item in dq]
@@ -1009,6 +1073,8 @@ class HostPolyakEMA:
         self.num_updates = int(state_dict.get("num_updates", 0))
         self.call_count = int(state_dict.get("call_count", 0))
         self._last_step = int(state_dict.get("last_step", 0))
+        if "restore_row_rms" in state_dict:
+            self.restore_row_rms = bool(state_dict["restore_row_rms"])
         self._window_partials.clear()
         self._window_nonfinite.clear()
         self._window_bufs = rebuilt_wb
@@ -1027,9 +1093,7 @@ class HostPolyakEMA:
             else 0
         )
         window_bytes = sum(
-            item.numel() * item.element_size()
-            for dq in self._window_bufs.values()
-            for item in dq
+            item.numel() * item.element_size() for dq in self._window_bufs.values() for item in dq
         )
         return {
             "gpu_persistent_bytes": 0,

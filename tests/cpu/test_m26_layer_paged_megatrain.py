@@ -105,8 +105,8 @@ class _MockCPUMasterModel:
 
 
 def test_top_level_lazy_exports_and_version() -> None:
-    assert zipsr_adamw.__version__ == "0.2.0"
-    assert len(zipsr_adamw.__all__) == 70
+    assert zipsr_adamw.__version__ == "0.2.2"
+    assert len(zipsr_adamw.__all__) == 87
     for name in (
         "LayerPagedZipSR",
         "estimate_megatrain_vs_zipsr_host_ram",
@@ -118,10 +118,18 @@ def test_top_level_lazy_exports_and_version() -> None:
 
 
 def test_estimate_megatrain_vs_zipsr_host_ram_crossover() -> None:
-    r14 = estimate_megatrain_vs_zipsr_host_ram(14.0, host_ram_gb=176.0, gpu_vram_gb=96.0, emb_share=0.02, pinned_overhead_gb=6.0)
-    r145 = estimate_megatrain_vs_zipsr_host_ram(14.5, host_ram_gb=176.0, gpu_vram_gb=96.0, emb_share=0.02, pinned_overhead_gb=6.0)
-    r50 = estimate_megatrain_vs_zipsr_host_ram(50.0, host_ram_gb=176.0, gpu_vram_gb=96.0, emb_share=0.02, pinned_overhead_gb=6.0)
-    r_trunk = estimate_megatrain_vs_zipsr_host_ram(50.0, host_ram_gb=176.0, emb_share=0.0, pinned_overhead_gb=6.0)
+    r14 = estimate_megatrain_vs_zipsr_host_ram(
+        14.0, host_ram_gb=176.0, gpu_vram_gb=96.0, emb_share=0.02, pinned_overhead_gb=6.0
+    )
+    r145 = estimate_megatrain_vs_zipsr_host_ram(
+        14.5, host_ram_gb=176.0, gpu_vram_gb=96.0, emb_share=0.02, pinned_overhead_gb=6.0
+    )
+    r50 = estimate_megatrain_vs_zipsr_host_ram(
+        50.0, host_ram_gb=176.0, gpu_vram_gb=96.0, emb_share=0.02, pinned_overhead_gb=6.0
+    )
+    r_trunk = estimate_megatrain_vs_zipsr_host_ram(
+        50.0, host_ram_gb=176.0, emb_share=0.0, pinned_overhead_gb=6.0
+    )
 
     expected_keys = {
         "num_params_b",
@@ -205,11 +213,7 @@ def test_layer_paged_zipsr_convergence_sentinels_and_detach() -> None:
     assert rep["host_compression_ratio"] > 3.8
 
     # Detach restores full live tensors on current devices and host-slab dtypes (`BF16` when demoted).
-    paged_names = {
-        n
-        for n, p in model.named_parameters()
-        if p in pager.host_weights
-    }
+    paged_names = {n for n, p in model.named_parameters() if p in pager.host_weights}
     pager.detach_layer_hooks()
     assert not hasattr(model, "_zipsr_layer_pager")
     for n, p in model.named_parameters():
@@ -296,7 +300,9 @@ def test_layer_paged_zipsr_checkpoint_and_eval_safety(use_reentrant: bool) -> No
     pager.detach_layer_hooks()
 
 
-def test_layer_paged_zipsr_state_dict_load_assign_and_ddp_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_layer_paged_zipsr_state_dict_load_assign_and_ddp_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     torch.manual_seed(3)
     model = _ToyTransformer(vocab=64, d_model=64, n_layers=2, ffn_dim=128)
     pager = LayerPagedZipSR(model, lr=1e-3, weight_decay=0.01, pin_memory=False, use_triton=False)
@@ -411,7 +417,13 @@ def test_megatrain_host_optimizer_mock_sync_demotion_nan_guard_and_roundtrip() -
 
     # lr=0.0, wd=0.0 with NaN grad leaves weights & state completely untouched.
     p_nan = nn.Parameter(torch.randn(64, 64))
-    opt_nan = ZipSRHostOptimizer([("layers.0.q_proj.weight", p_nan)], lr=0.0, weight_decay=0.0, pin_memory=False, use_triton=False)
+    opt_nan = ZipSRHostOptimizer(
+        [("layers.0.q_proj.weight", p_nan)],
+        lr=0.0,
+        weight_decay=0.0,
+        pin_memory=False,
+        use_triton=False,
+    )
     w_snap = p_nan.data.clone()
     p_nan.grad = torch.full((64, 64), float("nan"), dtype=p_nan.dtype)
     opt_nan.step()
@@ -454,7 +466,9 @@ def test_zero_eager_infinity_or_megatrain_imports() -> None:
         "assert 'infinity' not in sys.modules and 'megatrain' not in sys.modules\n"
         "print('ZERO_MEGATRAIN_COUPLING_OK')\n"
     )
-    res = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True, check=False)
+    res = subprocess.run(
+        [sys.executable, "-I", "-c", script], capture_output=True, text=True, check=False
+    )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "ZERO_MEGATRAIN_COUPLING_OK" in res.stdout
 
@@ -514,9 +528,7 @@ def test_layer_paged_zipsr_cuda_staging_resident_and_lr_scale(
     ) -> dict[str, object]:
         seen_res["to_host_target_device"] = target_device
         seen_res["to_host_pin"] = use_pin_memory
-        unwrapped = {
-            k: (v._inner if isinstance(v, _FakeDevProxy) else v) for k, v in st.items()
-        }
+        unwrapped = {k: (v._inner if isinstance(v, _FakeDevProxy) else v) for k, v in st.items()}
         return orig_to_host(unwrapped, use_pin_memory=use_pin_memory, target_device=None)
 
     def _spy_step_one_res(
@@ -540,6 +552,7 @@ def test_layer_paged_zipsr_cuda_staging_resident_and_lr_scale(
         assert seen_res["lr_scale_device"] == fake_dev
 
     fake_res_p = _FakeDevProxy(res_p, fake_dev)
+
     # Ensure isinstance(lr_scale, torch.Tensor) passes via Tensor subclass for _step_resident_param.
     class _CpuScaleTensor(torch.Tensor):
         @staticmethod
@@ -549,7 +562,9 @@ def test_layer_paged_zipsr_cuda_staging_resident_and_lr_scale(
         def to(self, *args: object, **kwargs: object) -> _FakeDevProxy:  # type: ignore[override]
             tgt = kwargs.get("device", args[0] if args else self.device)
             seen_res["lr_scale_to_called"] = torch.device(tgt)  # type: ignore[arg-type]
-            return _FakeDevProxy(torch.tensor(float(self.item()), dtype=torch.float32), torch.device(tgt))  # type: ignore[arg-type]
+            return _FakeDevProxy(
+                torch.tensor(float(self.item()), dtype=torch.float32), torch.device(tgt)
+            )  # type: ignore[arg-type]
 
     monkeypatch.setattr(lp_mod, "_state_dict_to_device", _spy_to_dev)
     monkeypatch.setattr(lp_mod, "_state_dict_to_host", _spy_to_host)
@@ -625,7 +640,9 @@ def test_layer_paged_zipsr_cuda_staging_resident_and_lr_scale(
         def to(self, *args: object, **kwargs: object) -> _FakeDevProxy:  # type: ignore[override]
             tgt = kwargs.get("device", args[0] if args else self.device)
             seen_paged["lr_scale_to_called"] = torch.device(tgt)  # type: ignore[arg-type]
-            return _FakeDevProxy(torch.tensor(float(self.item()), dtype=torch.float32), torch.device(tgt))  # type: ignore[arg-type]
+            return _FakeDevProxy(
+                torch.tensor(float(self.item()), dtype=torch.float32), torch.device(tgt)
+            )  # type: ignore[arg-type]
 
     def _spy_step_one_paged(
         param: object,

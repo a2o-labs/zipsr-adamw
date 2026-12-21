@@ -1,0 +1,47 @@
+name: ClusterFuzzLite (Schema Fuzzing)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 20 * * 0"
+
+permissions: {}
+
+concurrency:
+  group: "cifuzz-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuzz-schema:
+    name: fuzz-schema
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule'
+    permissions:
+      contents: read
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      HIP_VISIBLE_DEVICES: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU PyTorch, package, and atheris
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch"
+          python -m pip install --no-deps -e .
+          python -m pip install "atheris>=2.3"
+
+      - name: Run bounded atheris fuzz harness on zipsr_meta and load_state_dict
+        run: python -B fuzz/fuzz_schema.py -max_total_time=120 -runs=50000

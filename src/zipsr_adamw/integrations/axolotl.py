@@ -32,7 +32,13 @@ def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
 def _has_explicit_zipsr_config(cfg: Any) -> bool:
     if bool(_cfg_get(cfg, "zipsr_enabled", False)):
         return True
-    keys = cfg.keys() if isinstance(cfg, dict) else vars(cfg).keys() if hasattr(cfg, "__dict__") else ()
+    keys = (
+        cfg.keys()
+        if isinstance(cfg, dict)
+        else vars(cfg).keys()
+        if hasattr(cfg, "__dict__")
+        else ()
+    )
     return any(str(k).startswith("zipsr_") for k in keys)
 
 
@@ -84,10 +90,14 @@ class ZipSRAxolotlPlugin:
         extra_kwargs = dict(_cfg_get(cfg, "optimizer_kwargs", None) or {})
         factory = ZipSROptimizerFactory(
             mode=extra_kwargs.pop("mode", _cfg_get(cfg, "zipsr_weight_mode", "bf16_sr_noeco")),
-            use_cautious=extra_kwargs.pop("use_cautious", _cfg_get(cfg, "zipsr_use_cautious", True)),
+            use_cautious=extra_kwargs.pop(
+                "use_cautious", _cfg_get(cfg, "zipsr_use_cautious", True)
+            ),
             cautious_2d_only=extra_kwargs.pop("cautious_2d_only", True),
             emb_state_fp32=extra_kwargs.pop("emb_state_fp32", False),
-            state_format=extra_kwargs.pop("state_format", _cfg_get(cfg, "zipsr_state_format", "auto")),
+            state_format=extra_kwargs.pop(
+                "state_format", _cfg_get(cfg, "zipsr_state_format", "auto")
+            ),
             expert_chunked_3d=extra_kwargs.pop(
                 "expert_chunked_3d", _cfg_get(cfg, "zipsr_expert_chunked_3d", False)
             ),

@@ -29,14 +29,16 @@ import torch
 
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from ..seed import to_signed_i64
-from .triton_v3 import (
+from .backend import (
     TRITON_ZIPSR_AVAILABLE,
-    _fp32_to_bf16_sr_u16_triton,
-    _philox4x32_scalar_hi,
     _triton_jit,
     tl,
     triton,
     triton_launch_kwargs,
+)
+from .philox_sr import (
+    _fp32_to_bf16_sr_u16_triton,
+    _philox4x32_scalar_hi,
 )
 
 MUON_INT8_BLOCK_SIZE: int = 128
@@ -88,7 +90,11 @@ def _muon_int8_prepare_ref(
         raise ValueError("muon_int8_prepare expects 2D tensors (g, m_q, m_scale, out_bf16).")
     rows, cols = g.shape
     n_blk = (cols + block_size - 1) // block_size
-    if m_q.shape != (rows, cols) or out_bf16.shape != (rows, cols) or m_scale.shape != (rows, n_blk):
+    if (
+        m_q.shape != (rows, cols)
+        or out_bf16.shape != (rows, cols)
+        or m_scale.shape != (rows, n_blk)
+    ):
         raise ValueError(
             f"Shape mismatch: g={tuple(g.shape)}, m_q={tuple(m_q.shape)}, "
             f"m_scale={tuple(m_scale.shape)}, out_bf16={tuple(out_bf16.shape)}"
@@ -107,7 +113,11 @@ def _muon_int8_prepare_ref(
             if scale_dtype == "e8m0"
             else m_scale.to(device=g.device, dtype=torch.float32)
         )
-        m_q_pad = torch.nn.functional.pad(m_q.to(dtype=torch.float32), (0, pad)) if pad else m_q.to(dtype=torch.float32)
+        m_q_pad = (
+            torch.nn.functional.pad(m_q.to(dtype=torch.float32), (0, pad))
+            if pad
+            else m_q.to(dtype=torch.float32)
+        )
         m_prev_pad = m_q_pad.view(rows, n_blk, block_size) * s_prev.view(rows, n_blk, 1)
         m_prev = m_prev_pad.reshape(rows, n_blk * block_size)[:, :cols]
 
@@ -201,9 +211,9 @@ def _muon_int8_momentum_prepare_kernel(
 ):
     r = tl.program_id(0).to(tl.int64)
     bc = tl.program_id(1).to(tl.int64)
-    cols_64 = cols.to(tl.int64)
-    n_blk_64 = n_blk.to(tl.int64)
-    rows_64 = rows.to(tl.int64)
+    cols_64 = tl.zeros((), dtype=tl.int64) + cols
+    n_blk_64 = tl.zeros((), dtype=tl.int64) + n_blk
+    rows_64 = tl.zeros((), dtype=tl.int64) + rows
     c_offs = bc * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
     mask = (r < rows_64) & (c_offs < cols_64)
     base_idx = r * cols_64 + c_offs
@@ -214,10 +224,14 @@ def _muon_int8_momentum_prepare_kernel(
         m_prev = tl.zeros([BLOCK_C], dtype=tl.float32)
     else:
         if IS_E8M0:
-            exp_u8 = tl.load(ms_ptr + s_idx, mask=(r < rows_64) & (bc < n_blk_64), other=127).to(tl.int32)
+            exp_u8 = tl.load(ms_ptr + s_idx, mask=(r < rows_64) & (bc < n_blk_64), other=127).to(
+                tl.int32
+            )
             s_prev = tl.math.exp2((exp_u8 - 127).to(tl.float32))
         else:
-            s_prev = tl.load(ms_ptr + s_idx, mask=(r < rows_64) & (bc < n_blk_64), other=1.0).to(tl.float32)
+            s_prev = tl.load(ms_ptr + s_idx, mask=(r < rows_64) & (bc < n_blk_64), other=1.0).to(
+                tl.float32
+            )
         mq_prev = tl.load(mq_ptr + base_idx, mask=mask, other=0).to(tl.float32)
         m_prev = mq_prev * s_prev
 
@@ -260,7 +274,7 @@ def _muon_bf16_sr_writeback_kernel(
     pid = tl.program_id(0).to(tl.int64)
     tile_base = pid * BLOCK
     offs = tile_base + tl.arange(0, BLOCK).to(tl.int64)
-    mask = offs < numel.to(tl.int64)
+    mask = offs < (tl.zeros((), dtype=tl.int64) + numel)
     p_f32 = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     o_f32 = tl.load(o_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     upd = tl.where(eff_lr == 0.0, tl.zeros([BLOCK], dtype=tl.float32), eff_lr * o_f32)

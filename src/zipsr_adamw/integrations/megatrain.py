@@ -39,6 +39,7 @@ from .._device import (
     is_accelerator_available,
     safe_pin_memory,
 )
+from .._dtensor import unwrap_local as _unwrap_local
 from ..distributed.cpu_offload import (
     SLAB_ALIGNMENT_BYTES,
     _AlignedSlabPool,
@@ -48,7 +49,7 @@ from ..distributed.cpu_offload import (
 )
 from ..distributed.state_subclass import ZipSRState4Bit
 from ..grouping import split_zipsr_named_params, split_zipsr_param_groups
-from ..optim import ZipSRAdamW, _unwrap_local
+from ..optim import ZipSRAdamW
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL
 
 
@@ -66,7 +67,9 @@ def _allocate_aligned_slab_bf16(
     is_accel = target_device is not None and target_device.type in ("cuda", "xpu")
     if pin_memory and is_accel:
         raw = safe_pin_memory(raw, device=target_device, enabled=True)
-    off = (SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)) % SLAB_ALIGNMENT_BYTES
+    off = (
+        SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)
+    ) % SLAB_ALIGNMENT_BYTES
     aligned = raw[off : off + nbytes].view(torch.bfloat16).view(src.shape)
     aligned.copy_(src)
     return aligned, raw
@@ -464,9 +467,11 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
                     self._slab_raws[p] = raw_back
                     self._demoted_ids.add(pid)
                 else:
-                    if p.is_floating_point() and (
-                        g.get("zipsr_emb") or g.get("zipsr_norm") or g.get("cautious_exempt")
-                    ) and p.dtype != torch.float32:
+                    if (
+                        p.is_floating_point()
+                        and (g.get("zipsr_emb") or g.get("zipsr_norm") or g.get("cautious_exempt"))
+                        and p.dtype != torch.float32
+                    ):
                         # Keep Emb32 / LN32 / lm_head / router strictly in FP32.
                         if _is_shared_flat_storage(p):
                             warnings.warn(
@@ -476,7 +481,9 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
                                 stacklevel=3,
                             )
                         else:
-                            p.data = p.data.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                            p.data = (
+                                p.data.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                            )
                     self._retained_fp32_ids.add(pid)
 
     @property
@@ -669,7 +676,9 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
             # Write back any newly created state entries (e.g. lazily allocated `kahan_i8`).
             for k, v in dev_st.items():
                 if k != "step" and k not in transferred_keys:
-                    st[k] = v.detach().to(device="cpu").clone() if isinstance(v, torch.Tensor) else v
+                    st[k] = (
+                        v.detach().to(device="cpu").clone() if isinstance(v, torch.Tensor) else v
+                    )
         finally:
             self.base_optimizer.state.pop(d_w, None)
             self.base_optimizer._fp32_state_decision_cache.pop(id(d_w), None)
@@ -702,7 +711,9 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
             global_idx = 0
             for group in self.base_optimizer.param_groups:
                 lr_raw = group["lr"]
-                lr_f = float(lr_raw.item() if isinstance(lr_raw, torch.Tensor) else lr_raw) * scale_val
+                lr_f = (
+                    float(lr_raw.item() if isinstance(lr_raw, torch.Tensor) else lr_raw) * scale_val
+                )
                 wd_f = float(group["weight_decay"])
                 is_zero_noop = scale_val == 0.0 or (lr_f == 0.0 and wd_f == 0.0)
                 for local_idx, p in enumerate(group["params"]):
@@ -798,7 +809,12 @@ def _extract_named_params_from_cpu_master(cpu_master: Any) -> list[tuple[str, to
 
     out: list[tuple[str, torch.Tensor]] = []
     for idx, item in enumerate(raw):
-        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], torch.Tensor):
+        if (
+            isinstance(item, tuple)
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and isinstance(item[1], torch.Tensor)
+        ):
             out.append((item[0], item[1]))
         elif isinstance(item, torch.Tensor):
             nm = name_by_id.get(id(item)) or str(getattr(item, "_zipsr_name", f"param_{idx}"))

@@ -1,0 +1,148 @@
+name: Nightly GPU Regression & 124M Latency Guard
+
+on:
+  schedule:
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: "nightly-gpu-${{ github.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  nightly-matrix:
+    name: nightly-matrix (${{ matrix.backend }})
+    if: github.repository == 'a2o-labs/zipsr-adamw' && vars.ENABLE_GPU_RUNNER == 'true'
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: cuda
+            runner_label: gpu-cuda
+          - backend: rocm
+            runner_label: gpu-rocm
+    runs-on: [self-hosted, linux, x64, "${{ matrix.runner_label }}", ephemeral]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore rolling baseline JSON
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: "baseline_${{ matrix.backend }}.json"
+          key: "nightly-124m-baseline-${{ matrix.backend }}-${{ github.sha }}"
+          restore-keys: |
+            nightly-124m-baseline-${{ matrix.backend }}-
+
+      - name: Install package
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          if [ "${BACKEND}" = "rocm" ]; then
+            python3 -m pip install "pytest>=8.0"
+            python3 -m pip install --no-deps -e .
+          else
+            python3 -m pip install -e ".[dev]"
+          fi
+
+      - name: Run GPU test suite
+        run: pytest tests/gpu/ -v -rs
+
+      - name: Run 124M opt.step() nightly benchmark and compare
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          python3 benchmarks/bench_124m_step_nightly.py --out-json "nightly_${BACKEND}.json"
+          python3 scripts/compare_nightly_bench.py \
+            --current "nightly_${BACKEND}.json" \
+            --baseline "baseline_${BACKEND}.json" \
+            --max-regression-pct 5.0 \
+            --min-speedup-x 1.35 \
+            --out-summary "alert_${BACKEND}.json"
+
+      - name: Refresh baseline JSON when healthy
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: cp "nightly_${BACKEND}.json" "baseline_${BACKEND}.json"
+
+      - name: Upload nightly telemetry JSON artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "nightly-alert-${{ matrix.backend }}"
+          path: |
+            nightly_${{ matrix.backend }}.json
+            alert_${{ matrix.backend }}.json
+          retention-days: 30
+
+  # Privilege-split issue reporter: reads ONLY validated structured JSON summaries.
+  report-regression:
+    name: report-regression
+    needs: nightly-matrix
+    if: always() && needs.nightly-matrix.result == 'failure' && github.repository == 'a2o-labs/zipsr-adamw'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Download nightly alert JSON artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-alert-*
+          path: alerts/
+          merge-multiple: true
+
+      - name: Validate JSON summaries and open/comment perf-regression issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require("fs");
+            const path = require("path");
+            const dir = "alerts";
+            const lines = [];
+            if (fs.existsSync(dir)) {
+              for (const f of fs.readdirSync(dir).sort()) {
+                if (!f.startsWith("alert_") || !f.endsWith(".json")) continue;
+                const d = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+                const backend = String(d.backend || "unknown").replace(/[^a-z0-9_-]/gi, "");
+                const regressed = Boolean(d.regressed);
+                const delta = Number(d.delta_pct ?? 0).toFixed(2);
+                const speedup = Number(d.speedup_x ?? 0).toFixed(3);
+                const spills = Number(d.max_register_spills ?? -1);
+                const nf = Number(d.nonfinite_params ?? -1);
+                lines.push(`- \`${backend}\`: regressed=\`${regressed}\`, delta_pct=\`${delta}%\`, speedup_x=\`${speedup}\`, max_register_spills=\`${spills}\`, nonfinite_params=\`${nf}\``);
+              }
+            }
+            const body = [
+              `Nightly GPU regression detected on \`${context.sha.slice(0, 12)}\`.`,
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              "",
+              ...(lines.length ? lines : ["- No structured alert JSON produced (check runner logs)."]),
+            ].join("\n");
+            const existing = await github.rest.issues.listForRepo({
+              ...context.repo,
+              state: "open",
+              labels: "perf-regression",
+              per_page: 5,
+            });
+            if (existing.data.length > 0) {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: existing.data[0].number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                ...context.repo,
+                title: "Nightly GPU regression alert",
+                labels: ["perf-regression"],
+                body,
+              });
+            }

@@ -1,0 +1,8 @@
+language: python
+homepage: "https://github.com/a2o-labs/zipsr-adamw"
+main_repo: "https://github.com/a2o-labs/zipsr-adamw.git"
+fuzzing_engines:
+  - libfuzzer
+sanitizers:
+  - address
+  - undefined

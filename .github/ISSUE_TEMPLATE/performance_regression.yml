@@ -1,0 +1,33 @@
+name: Performance Regression
+description: Report a step latency, throughput, register-spill, or VRAM regression.
+labels: ["perf-regression"]
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Good vs Regressed versions / SHAs
+      placeholder: "good=v0.2.1, bad=<sha>"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, PyTorch, Triton, dtype
+      placeholder: "RTX PRO 6000 / RX 7800 XT, torch 2.x, triton 3.x, bf16"
+    validations:
+      required: true
+  - type: textarea
+    id: metrics
+    attributes:
+      label: Before / after metrics (JSON or table)
+      description: Include `zipsr_median_ms`, `fused_adamw_median_ms`, `speedup_x`, peak VRAM, and `max_register_spills`.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction command
+      render: shell
+    validations:
+      required: true

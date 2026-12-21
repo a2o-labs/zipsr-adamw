@@ -1,0 +1,58 @@
+{
+  "binary_artifacts_committed": false,
+  "fixtures": [
+    {
+      "file_bytes": 17190,
+      "file_sha256": "ff01cafd093055a50bfe30fb4fc245b0194fd142cda315923d0e03eae18d1d20",
+      "filename": "golden_v013.json",
+      "include_moe": false,
+      "include_rms": false,
+      "mode": "bf16_sr_noeco",
+      "producer_version": "0.1.3",
+      "schema_version": 2,
+      "wheel_name": "zipsr_adamw-0.1.3-py3-none-any.whl",
+      "wheel_sha16": "3ba5208b6312212a"
+    },
+    {
+      "file_bytes": 18314,
+      "file_sha256": "f0e579e92f72ff204d4256a90b92d4823eed87024ea2c40fa2a9fb4f084f3abe",
+      "filename": "golden_v020.json",
+      "include_moe": false,
+      "include_rms": false,
+      "mode": "bf16_int8_kahan",
+      "producer_version": "0.2.0",
+      "schema_version": 2,
+      "wheel_name": "zipsr_adamw-0.2.0-py3-none-any.whl",
+      "wheel_sha16": "69014bde142be150"
+    },
+    {
+      "file_bytes": 33839,
+      "file_sha256": "ac9d4f278e914bcdde54d4d82b4359825075f67fba1c016af09a130afeb40541",
+      "filename": "golden_v021.json",
+      "include_moe": true,
+      "include_rms": true,
+      "mode": "bf16_int8_kahan",
+      "producer_version": "0.2.1",
+      "schema_version": 2,
+      "wheel_name": "zipsr_adamw-0.2.1-py3-none-any.whl",
+      "wheel_sha16": "a60256ca9562f243"
+    },
+    {
+      "ema_mode": "polyak_window",
+      "expert_chunked_3d": true,
+      "file_bytes": 55576,
+      "file_sha256": "5d96279768c9f7e412511b6b83ec0cea99594c46683ee4209859d7b312734e8e",
+      "filename": "golden_v021_full.json",
+      "has_ema_grad_norm": true,
+      "include_moe": true,
+      "include_rms": true,
+      "mode": "bf16_int8_kahan",
+      "producer_version": "0.2.1",
+      "schema_version": 2,
+      "wheel_name": "zipsr_adamw-0.2.1-py3-none-any.whl",
+      "wheel_sha16": "a60256ca9562f243"
+    }
+  ],
+  "format": "zipsr_golden_json_v1",
+  "manifest_version": 1
+}

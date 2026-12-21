@@ -56,8 +56,12 @@ class _MockVLLMEngine:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Single-node GRPO/RLVR ZipSRWeightSync quickstart.")
-    parser.add_argument("--dry-run", action="store_true", help="Run CPU mock verification without GPU/vLLM.")
+    parser = argparse.ArgumentParser(
+        description="Single-node GRPO/RLVR ZipSRWeightSync quickstart."
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Run CPU mock verification without GPU/vLLM."
+    )
     args = parser.parse_args()
     if not args.dry_run:
         raise SystemExit(

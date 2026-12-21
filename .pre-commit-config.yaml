@@ -1,0 +1,53 @@
+# All external hook revs are frozen to verified 40-char commit SHAs (2026-12-22).
+default_language_version:
+  python: python3
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # frozen: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-ast
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=500"]
+      - id: no-commit-to-branch
+        args: ["--branch=main"]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339 # frozen: v0.17.8
+    hooks:
+      - id: ruff-check
+        args: ["--fix"]
+      - id: ruff-format
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca # frozen: v1.7.12
+    hooks:
+      - id: actionlint
+
+  - repo: local
+    hooks:
+      - id: check-github-actions-pins
+        name: Check GitHub Actions 40-hex SHA pinning
+        language: python
+        entry: python3 -B scripts/check_github_actions_pins.py
+        files: ^\.github/workflows/.*\.ya?ml$
+
+      - id: check-calc-html-sync
+        name: Check calculator HTML sync (zero-torch)
+        language: system
+        entry: env PYTHONPATH=src python3 -B -m zipsr_adamw.cli.calc --check-html-sync
+        pass_filenames: false
+        files: ^(src/zipsr_adamw/cli/calc.*\.py|docs/calculator/.*|scripts/build_calculator_html\.py)$
+
+      - id: signoff-commit
+        name: Append DCO Signed-off-by trailer
+        language: system
+        stages: [commit-msg]
+        entry: >-
+          bash -c 'grep -q "^Signed-off-by: " "$1" || { NAME="$(git config user.name || true)"; EMAIL="$(git config user.email || true)"; if [ -n "$NAME" ] && [ -n "$EMAIL" ]; then printf "\nSigned-off-by: %s <%s>\n" "$NAME" "$EMAIL" >> "$1"; else echo "WARN: git user.name/user.email unset; skipping automatic DCO signoff" >&2; fi; }' --

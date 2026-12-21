@@ -53,7 +53,9 @@ def test_bucket_homogeneous_mixed_dtypes_noncontig_and_zero_elem() -> None:
     fp = torch.randn(3, dtype=torch.float32)
     i64 = torch.tensor([10, -20, 30], dtype=torch.int64)
     z0 = torch.empty(0, 4, dtype=torch.float32)
-    bk_mix = ZipSRFlattenedTensorBucket([("u8", u8), ("bf", bf), ("fp", fp), ("i64", i64), ("z0", z0)])
+    bk_mix = ZipSRFlattenedTensorBucket(
+        [("u8", u8), ("bf", bf), ("fp", fp), ("i64", i64), ("z0", z0)]
+    )
     metas = bk_mix.get_metadata()
     assert len(metas) == 5
     for m in metas:
@@ -99,10 +101,14 @@ def test_bucket_error_paths_and_allocator_context() -> None:
         ZipSRFlattenedTensorBucket.empty(["a"], [torch.float32], [(-1, 4)], "cpu")
     with pytest.raises(ValueError, match="Unaligned start_idx"):
         bad_meta = [FlattenedTensorMetadata("x", torch.Size((2,)), torch.float32, 1, 9, 2)]
-        ZipSRFlattenedTensorBucket(flattened_tensor=torch.zeros(16, dtype=torch.uint8), metadata=bad_meta)
+        ZipSRFlattenedTensorBucket(
+            flattened_tensor=torch.zeros(16, dtype=torch.uint8), metadata=bad_meta
+        )
     # Mixed devices guard (using meta vs cpu avoids requiring any GPU).
     with pytest.raises(ValueError, match="Mixed devices"):
-        ZipSRFlattenedTensorBucket([("a", torch.zeros(2, device="cpu")), ("b", torch.zeros(2, device="meta"))])
+        ZipSRFlattenedTensorBucket(
+            [("a", torch.zeros(2, device="cpu")), ("b", torch.zeros(2, device="meta"))]
+        )
     # Safe no-op / toggle restoration check.
     orig_get = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
     orig_set = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
@@ -111,7 +117,9 @@ def test_bucket_error_paths_and_allocator_context() -> None:
         pass
 
 
-def test_sglang_flattened_bucket_fallback_and_native_monkeypatch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sglang_flattened_bucket_fallback_and_native_monkeypatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class _M(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -134,7 +142,9 @@ def test_sglang_flattened_bucket_fallback_and_native_monkeypatch(monkeypatch: py
 
     m = _M()
     eng_fb = _KWArgsSGLang()
-    sync_fb = ZipSRWeightSync(m, eng_fb, backend="sglang", transport="colocate_ipc", use_flattened_bucket=True)
+    sync_fb = ZipSRWeightSync(
+        m, eng_fb, backend="sglang", transport="colocate_ipc", use_flattened_bucket=True
+    )
     st_fb = sync_fb.push_weights()
     assert st_fb["use_flattened_bucket"] is True
     assert st_fb["used_sglang_flattened_bucket"] is False
@@ -150,7 +160,9 @@ def test_sglang_flattened_bucket_fallback_and_native_monkeypatch(monkeypatch: py
             raw_received.append(named_tensors)
 
     eng_raw = _RawSG()
-    sync_raw = ZipSRWeightSync(m, eng_raw, backend="sglang", transport="colocate_ipc", use_flattened_bucket=False)
+    sync_raw = ZipSRWeightSync(
+        m, eng_raw, backend="sglang", transport="colocate_ipc", use_flattened_bucket=False
+    )
     st_raw = sync_raw.push_weights()
     assert st_raw["use_flattened_bucket"] is False
     assert st_raw["n_flattened_buckets"] == 0
@@ -206,7 +218,9 @@ def test_sglang_flattened_bucket_fallback_and_native_monkeypatch(monkeypatch: py
     assert payloads == ["SER_1", "SER_2"]
 
     eng_sg = _KWArgsSGLang()
-    sync_sg = ZipSRWeightSync(m, eng_sg, backend="sglang", transport="colocate_ipc", use_flattened_bucket=True)
+    sync_sg = ZipSRWeightSync(
+        m, eng_sg, backend="sglang", transport="colocate_ipc", use_flattened_bucket=True
+    )
     st_sg = sync_sg.push_weights()
     assert st_sg["used_sglang_flattened_bucket"] is True
     assert st_sg["n_flattened_buckets"] == 1
@@ -226,7 +240,9 @@ def test_colocate_ipc_bucket_mb_splitting_and_vllm_driver_worker_unwrap() -> Non
         def __init__(self) -> None:
             self.calls: list[Any] = []
 
-        def update_weights_from_tensor(self, *, serialized_named_tensors: list[Any], load_format: str = "") -> None:
+        def update_weights_from_tensor(
+            self, *, serialized_named_tensors: list[Any], load_format: str = ""
+        ) -> None:
             assert load_format == "flattened_bucket"
             self.calls.append(serialized_named_tensors)
 
@@ -265,7 +281,9 @@ def test_colocate_ipc_bucket_mb_splitting_and_vllm_driver_worker_unwrap() -> Non
             _ = kwargs
             rpc_calls.append((method, args))
 
-    sync_rpc = ZipSRWeightSync(_M(), _RPCVLLM(), backend="vllm_v1", transport="colocate_ipc", bucket_mb=1)
+    sync_rpc = ZipSRWeightSync(
+        _M(), _RPCVLLM(), backend="vllm_v1", transport="colocate_ipc", bucket_mb=1
+    )
     st_rpc = sync_rpc.push_weights()
     assert st_rpc["n_buckets"] == 3 and st_rpc["n_flattened_buckets"] == 3
     assert all(m == "update_weights_flattened_bucket" for m, _ in rpc_calls)
@@ -317,7 +335,13 @@ def test_fsdp2_pre_reshard_flush_and_reused_pointer_non_dedup() -> None:
                 is_unsharded = bool(model[layer_name].unsharded)  # type: ignore[union-attr]
                 captured.append((nm, float(t.float().mean().item()), is_unsharded))
 
-    sync = ZipSRWeightSync(model, _LiveVLLM(), backend="vllm_v1", transport="colocate_ipc", fsdp2_layerwise_unshard=True)
+    sync = ZipSRWeightSync(
+        model,
+        _LiveVLLM(),
+        backend="vllm_v1",
+        transport="colocate_ipc",
+        fsdp2_layerwise_unshard=True,
+    )
     sync.push_weights()
 
     assert len(captured) == 3
@@ -338,5 +362,7 @@ def test_zero_eager_sglang_vllm_import_with_tensor_bucket() -> None:
         "assert 'vllm' not in sys.modules and 'sglang' not in sys.modules; "
         "print('OK')"
     )
-    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
     assert proc.stdout.strip() == "OK"

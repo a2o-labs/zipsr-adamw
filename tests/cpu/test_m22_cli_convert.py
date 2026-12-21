@@ -52,7 +52,9 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _dcp_roundtrip_worker(rank: int, world_size: int, port: int, dcp_dir: str, out_file: str) -> None:
+def _dcp_roundtrip_worker(
+    rank: int, world_size: int, port: int, dcp_dir: str, out_file: str
+) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group("gloo", rank=rank, world_size=world_size)
@@ -71,7 +73,9 @@ def _dcp_roundtrip_worker(rank: int, world_size: int, port: int, dcp_dir: str, o
 
         loaded = {
             "m_q": DTensor.from_local(torch.empty_like(m_q_loc), mesh, [Shard(0)], run_check=False),
-            "m_scale": DTensor.from_local(torch.empty_like(m_s_loc), mesh, [Shard(0)], run_check=False),
+            "m_scale": DTensor.from_local(
+                torch.empty_like(m_s_loc), mesh, [Shard(0)], run_check=False
+            ),
         }
         reader = dcp.FileSystemReader(dcp_dir)
         dcp.load(loaded, storage_reader=reader)
@@ -118,10 +122,14 @@ def test_dyn4_sqrt_rtn_is_deterministic_and_optimal() -> None:
 
 
 @pytest.mark.parametrize("state_format", ["packed", "subclass"])
-def test_adamw_roundtrip_and_dry_run_streaming(tmp_path: Path, state_format: str, capsys: pytest.CaptureFixture[str]) -> None:
+def test_adamw_roundtrip_and_dry_run_streaming(
+    tmp_path: Path, state_format: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     torch.manual_seed(11)
     model = _TinyLM()
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.05)
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.05
+    )
     for _ in range(5):
         ids = torch.randint(0, 128, (2, 16))
         loss = model(ids).pow(2).mean()
@@ -139,20 +147,40 @@ def test_adamw_roundtrip_and_dry_run_streaming(tmp_path: Path, state_format: str
     torch.save(model.state_dict(), model_pt)
 
     # --dry-run must NOT write output file.
-    rc = convert_main([
-        "from-adamw", "--in", str(adamw_pt), "--out", str(dry_pt),
-        "--model-state", str(model_pt), "--state-format", state_format, "--dry-run",
-    ])
+    rc = convert_main(
+        [
+            "from-adamw",
+            "--in",
+            str(adamw_pt),
+            "--out",
+            str(dry_pt),
+            "--model-state",
+            str(model_pt),
+            "--state-format",
+            state_format,
+            "--dry-run",
+        ]
+    )
     assert rc == 0
     assert not dry_pt.exists()
     out = json.loads(capsys.readouterr().out)
     assert out["dry_run"] is True and out["n_states"] == len(opt.state_dict()["state"])
 
     # Convert normally + verify.
-    rc = convert_main([
-        "from-adamw", "--in", str(adamw_pt), "--out", str(zipsr_pt),
-        "--model-state", str(model_pt), "--state-format", state_format, "--verify",
-    ])
+    rc = convert_main(
+        [
+            "from-adamw",
+            "--in",
+            str(adamw_pt),
+            "--out",
+            str(zipsr_pt),
+            "--model-state",
+            str(model_pt),
+            "--state-format",
+            state_format,
+            "--verify",
+        ]
+    )
     assert rc == 0
     res = json.loads(capsys.readouterr().out)
     assert res["verified"] is True
@@ -163,19 +191,37 @@ def test_adamw_roundtrip_and_dry_run_streaming(tmp_path: Path, state_format: str
         assert st["step"] == 5
 
     # Streaming parity.
-    rc = convert_main([
-        "from-adamw", "--in", str(adamw_pt), "--out", str(zipsr_stream_pt),
-        "--model-state", str(model_pt), "--state-format", state_format, "--streaming",
-    ])
+    rc = convert_main(
+        [
+            "from-adamw",
+            "--in",
+            str(adamw_pt),
+            "--out",
+            str(zipsr_stream_pt),
+            "--model-state",
+            str(model_pt),
+            "--state-format",
+            state_format,
+            "--streaming",
+        ]
+    )
     assert rc == 0
     z_stream = torch.load(zipsr_stream_pt, map_location="cpu", weights_only=False)
     assert set(z_stream["state"].keys()) == set(z_sd["state"].keys())
 
     # Reverse roundtrip -> standard AdamW.
-    rc = convert_main([
-        "to-adamw", "--in", str(zipsr_pt), "--out", str(back_pt),
-        "--dtype", "fp32", "--verify",
-    ])
+    rc = convert_main(
+        [
+            "to-adamw",
+            "--in",
+            str(zipsr_pt),
+            "--out",
+            str(back_pt),
+            "--dtype",
+            "fp32",
+            "--verify",
+        ]
+    )
     assert rc == 0
     b_sd = torch.load(back_pt, map_location="cpu", weights_only=False)
     for pid, st in b_sd["state"].items():
@@ -212,7 +258,9 @@ def test_from_bnb_and_from_torchao_zero_omitting_qmap(tmp_path: Path) -> None:
                 "blocksize": bs,
             }
         },
-        "param_groups": [{"params": [0], "lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}],
+        "param_groups": [
+            {"params": [0], "lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
+        ],
     }
     bnb_in = tmp_path / "bnb.pt"
     bnb_out = tmp_path / "bnb_zipsr.pt"
@@ -220,7 +268,9 @@ def test_from_bnb_and_from_torchao_zero_omitting_qmap(tmp_path: Path) -> None:
     assert convert_main(["from-bnb", "--in", str(bnb_in), "--out", str(bnb_out), "--verify"]) == 0
     z_bnb = torch.load(bnb_out, map_location="cpu", weights_only=False)
     assert z_bnb["state"][0]["step"] == 12
-    assert torch.isfinite(z_bnb["state"][0]["exp_avg"]).all()  # 4100 % 128 != 0 -> FP32 state preserved!
+    assert torch.isfinite(
+        z_bnb["state"][0]["exp_avg"]
+    ).all()  # 4100 % 128 != 0 -> FP32 state preserved!
 
     # Mock torchao OptimState4bit with zero-omitting qmap linspace(0, 1, 17)[1:].
     n_ao = 4096
@@ -249,7 +299,9 @@ def test_from_bnb_and_from_torchao_zero_omitting_qmap(tmp_path: Path) -> None:
                 },
             }
         },
-        "param_groups": [{"params": [0], "lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}],
+        "param_groups": [
+            {"params": [0], "lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
+        ],
     }
     ao_in = tmp_path / "ao.pt"
     ao_out = tmp_path / "ao_zipsr.pt"
@@ -266,7 +318,9 @@ def test_kahan_folding_and_export_hf_zero_residue(tmp_path: Path) -> None:
     torch.manual_seed(3)
     w_base = torch.randn(64, 64, dtype=torch.bfloat16)
     kahan_i8 = torch.full((64 * 64,), 64, dtype=torch.int8)
-    expected_f32 = w_base.float() + (kahan_i8.float().view(64, 64) / 127.0) * bf16_half_ulp_f32(w_base.float())
+    expected_f32 = w_base.float() + (kahan_i8.float().view(64, 64) / 127.0) * bf16_half_ulp_f32(
+        w_base.float()
+    )
 
     # Tied embed_tokens / lm_head sharing storage.
     emb = torch.randn(32, 64, dtype=torch.float32)
@@ -298,45 +352,101 @@ def test_kahan_folding_and_export_hf_zero_residue(tmp_path: Path) -> None:
 
     # Verify to-adamw folds kahan_i8 into .model.pt.
     to_out = tmp_path / "to_adamw.pt"
-    assert convert_main([
-        "to-adamw", "--in", str(kopt_pt), "--out", str(to_out),
-        "--model-state", str(model_pt), "--dtype", "fp32", "--verify",
-    ]) == 0
+    assert (
+        convert_main(
+            [
+                "to-adamw",
+                "--in",
+                str(kopt_pt),
+                "--out",
+                str(to_out),
+                "--model-state",
+                str(model_pt),
+                "--dtype",
+                "fp32",
+                "--verify",
+            ]
+        )
+        == 0
+    )
     folded_sd = torch.load(f"{to_out}.model.pt", map_location="cpu", weights_only=False)
     assert torch.allclose(folded_sd["layers.0.proj.weight"], expected_f32, atol=1e-6, rtol=1e-6)
 
     # Verify export-hf (.pt sharded fallback works in every venv) + tied dedup + zero-residue.
     hf_pt_dir = tmp_path / "hf_pt"
-    assert convert_main([
-        "export-hf", "--in", str(model_pt), "--out", str(hf_pt_dir),
-        "--kahan-opt", str(kopt_pt), "--dtype", "fp32",
-        "--max-shard-size", "10KB", "--export-format", "pt", "--verify",
-    ]) == 0
+    assert (
+        convert_main(
+            [
+                "export-hf",
+                "--in",
+                str(model_pt),
+                "--out",
+                str(hf_pt_dir),
+                "--kahan-opt",
+                str(kopt_pt),
+                "--dtype",
+                "fp32",
+                "--max-shard-size",
+                "10KB",
+                "--export-format",
+                "pt",
+                "--verify",
+            ]
+        )
+        == 0
+    )
     idx = json.loads((hf_pt_dir / "model.pt.index.json").read_text(encoding="utf-8"))
     assert "lm_head.weight" not in idx["weight_map"]
     assert "embed_tokens.weight" in idx["weight_map"]
     assert "zipsr_stale_buf" not in idx["weight_map"]
     shard_file = idx["weight_map"]["layers.0.proj.weight"]
-    exported_w = torch.load(hf_pt_dir / shard_file, map_location="cpu", weights_only=False)["layers.0.proj.weight"]
+    exported_w = torch.load(hf_pt_dir / shard_file, map_location="cpu", weights_only=False)[
+        "layers.0.proj.weight"
+    ]
     assert torch.allclose(exported_w, expected_f32, atol=1e-6, rtol=1e-6)
 
     # Verify real safetensors export when installed, else verify helpful ImportError hint.
     if importlib.util.find_spec("safetensors") is not None:
         hf_st_dir = tmp_path / "hf_st"
-        assert convert_main([
-            "export-hf", "--in", str(model_pt), "--out", str(hf_st_dir),
-            "--kahan-opt", str(kopt_pt), "--dtype", "fp32",
-            "--max-shard-size", "10KB", "--export-format", "safetensors", "--verify",
-        ]) == 0
-        st_idx = json.loads((hf_st_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        assert (
+            convert_main(
+                [
+                    "export-hf",
+                    "--in",
+                    str(model_pt),
+                    "--out",
+                    str(hf_st_dir),
+                    "--kahan-opt",
+                    str(kopt_pt),
+                    "--dtype",
+                    "fp32",
+                    "--max-shard-size",
+                    "10KB",
+                    "--export-format",
+                    "safetensors",
+                    "--verify",
+                ]
+            )
+            == 0
+        )
+        st_idx = json.loads(
+            (hf_st_dir / "model.safetensors.index.json").read_text(encoding="utf-8")
+        )
         assert "lm_head.weight" not in st_idx["weight_map"]
         assert "zipsr_stale_buf" not in st_idx["weight_map"]
     else:
         with pytest.raises(ImportError, match="pip install safetensors"):
-            convert_main([
-                "export-hf", "--in", str(model_pt), "--out", str(tmp_path / "hf_st_missing"),
-                "--export-format", "safetensors",
-            ])
+            convert_main(
+                [
+                    "export-hf",
+                    "--in",
+                    str(model_pt),
+                    "--out",
+                    str(tmp_path / "hf_st_missing"),
+                    "--export-format",
+                    "safetensors",
+                ]
+            )
 
     # Confirm zero-residue guard catches leaked keys.
     with pytest.raises(RuntimeError, match="custom ZipSR keys leaked"):
@@ -358,7 +468,9 @@ def test_mid_run_adamw_to_zipsr_20step_continuity(tmp_path: Path) -> None:
     loss_fn = nn.CrossEntropyLoss()
 
     base_model = _TinyLM(vocab=128, d_model=64)
-    opt_a = torch.optim.AdamW(base_model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+    opt_a = torch.optim.AdamW(
+        base_model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01
+    )
 
     for step_idx in range(10):
         x, y = batches[step_idx]
@@ -384,10 +496,24 @@ def test_mid_run_adamw_to_zipsr_20step_continuity(tmp_path: Path) -> None:
         opt_a.zero_grad()
 
     # Convert step-10 AdamW -> ZipSR (fp32_master isolates quant state continuity cleanly; also checks bf16_sr_noeco).
-    assert convert_main([
-        "from-adamw", "--in", str(ckpt_opt), "--out", str(ckpt_z),
-        "--model-state", str(ckpt_m), "--mode", "fp32_master", "--no-l1-lut", "--verify",
-    ]) == 0
+    assert (
+        convert_main(
+            [
+                "from-adamw",
+                "--in",
+                str(ckpt_opt),
+                "--out",
+                str(ckpt_z),
+                "--model-state",
+                str(ckpt_m),
+                "--mode",
+                "fp32_master",
+                "--no-l1-lut",
+                "--verify",
+            ]
+        )
+        == 0
+    )
     z_sd = torch.load(ckpt_z, map_location="cpu", weights_only=False)
 
     resumed_model = _TinyLM(vocab=128, d_model=64)
@@ -440,7 +566,9 @@ def test_mid_run_adamw_to_zipsr_20step_continuity(tmp_path: Path) -> None:
 def test_from_adamw_regroup_zipsr_loads_directly(tmp_path: Path) -> None:
     torch.manual_seed(17)
     model = _TinyLM(vocab=128, d_model=64)
-    opt_a = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.05)
+    opt_a = torch.optim.AdamW(
+        model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.05
+    )
     x = torch.randint(0, 128, (2, 16))
     model(x).pow(2).mean().backward()
     opt_a.step()
@@ -452,14 +580,22 @@ def test_from_adamw_regroup_zipsr_loads_directly(tmp_path: Path) -> None:
     torch.save(opt_a.state_dict(), adamw_pt)
     torch.save(model.state_dict(), model_pt)
 
-    assert convert_main([
-        "from-adamw",
-        "--in", str(adamw_pt),
-        "--out", str(regroup_pt),
-        "--model-state", str(model_pt),
-        "--regroup-zipsr",
-        "--verify",
-    ]) == 0
+    assert (
+        convert_main(
+            [
+                "from-adamw",
+                "--in",
+                str(adamw_pt),
+                "--out",
+                str(regroup_pt),
+                "--model-state",
+                str(model_pt),
+                "--regroup-zipsr",
+                "--verify",
+            ]
+        )
+        == 0
+    )
     reg_sd = torch.load(regroup_pt, map_location="cpu", weights_only=False)
     assert len(reg_sd["param_groups"]) > 1
 

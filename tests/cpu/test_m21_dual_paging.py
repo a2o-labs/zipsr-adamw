@@ -31,12 +31,20 @@ from zipsr_adamw.distributed.cpu_offload import SLAB_ALIGNMENT_BYTES
 class _MockQwen3MoeExperts(nn.Module):
     """Minimal `Qwen3MoeExperts`-style 3D MoE module (`gate_up_proj [E, 2F, D]`, `down_proj [E, D, F]`)."""
 
-    def __init__(self, num_experts: int = 8, d_model: int = 16, d_ff: int = 16, dtype: torch.dtype = torch.float32) -> None:
+    def __init__(
+        self,
+        num_experts: int = 8,
+        d_model: int = 16,
+        d_ff: int = 16,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
         super().__init__()
         self.num_experts = num_experts
         self.d_model = d_model
         self.d_ff = d_ff
-        self.gate_up_proj = nn.Parameter(torch.randn(num_experts, 2 * d_ff, d_model, dtype=dtype) * 0.1)
+        self.gate_up_proj = nn.Parameter(
+            torch.randn(num_experts, 2 * d_ff, d_model, dtype=dtype) * 0.1
+        )
         self.down_proj = nn.Parameter(torch.randn(num_experts, d_model, d_ff, dtype=dtype) * 0.1)
 
     def forward(
@@ -260,6 +268,14 @@ def test_fail_closed_ram_budget_and_fp8_disabled() -> None:
     m = _TinyMoEModel(num_experts=8, d_model=16, d_ff=16)
     opt = ZipSRAdamW(m, use_triton=False, expert_chunked_3d=True)
     with pytest.raises(NotImplementedError, match="BF16 cold weights"):
-        ExpertPagedZipSR(opt, page_mode="weights_and_states", model=m, cold_weight_dtype="fp8_e4m3", pin_memory=False)
+        ExpertPagedZipSR(
+            opt,
+            page_mode="weights_and_states",
+            model=m,
+            cold_weight_dtype="fp8_e4m3",
+            pin_memory=False,
+        )
     with pytest.raises(MemoryError, match="weights="):
-        ExpertPagedZipSR(opt, page_mode="weights_and_states", model=m, host_ram_budget_gb=1e-9, pin_memory=False)
+        ExpertPagedZipSR(
+            opt, page_mode="weights_and_states", model=m, host_ram_budget_gb=1e-9, pin_memory=False
+        )

@@ -1,5 +1,18 @@
-# Default owners for review routing.
-* @a2o-labs/maintainers
-/src/zipsr_adamw/kernels/ @a2o-labs/maintainers
-/src/zipsr_adamw/distributed/ @a2o-labs/maintainers
-/.github/workflows/ @a2o-labs/maintainers
+# Default and high-risk path owners for review routing.
+# NOTE (2026-12-21 live audit): `orgs/a2o-labs/teams` returned `[]`.
+# Before enabling `require_code_owner_review=true` in GitHub Rulesets:
+#   - Team mode: create Visible org team `@a2o-labs/maintainers` with explicit
+#     repository Write/Maintain permission (use `configure_github_rulesets.sh --create-team`).
+#   - Solo-maintainer fallback: replace `@a2o-labs/maintainers` below with your
+#     verified GitHub username `@<PRIMARY_MAINTAINER_HANDLE>`.
+# Keep the root `*` catch-all so no path is ownerless.
+*                                   @a2o-labs/maintainers
+/CODEOWNERS                         @a2o-labs/maintainers
+/SECURITY.md                        @a2o-labs/maintainers
+/pyproject.toml                     @a2o-labs/maintainers
+/.github/                           @a2o-labs/maintainers
+/scripts/                           @a2o-labs/maintainers
+/src/zipsr_adamw/core/schema.py     @a2o-labs/maintainers
+/src/zipsr_adamw/kernels/           @a2o-labs/maintainers
+/src/zipsr_adamw/distributed/       @a2o-labs/maintainers
+/tests/fixtures/                    @a2o-labs/maintainers

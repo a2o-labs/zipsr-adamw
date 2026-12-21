@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a correctness, deserialization, crash, or compatibility bug in zipsr-adamw.
+labels: ["bug"]
+body:
+  - type: input
+    id: zipsr_version
+    attributes:
+      label: zipsr-adamw version
+      placeholder: "0.2.2"
+    validations:
+      required: true
+  - type: input
+    id: env_versions
+    attributes:
+      label: Environment (PyTorch / Triton / Python / Driver)
+      placeholder: "torch 2.5.1, triton 3.2.0, python 3.12, CUDA 12.x / ROCm 6.x"
+    validations:
+      required: true
+  - type: dropdown
+    id: hardware
+    attributes:
+      label: Hardware backend
+      options:
+        - CUDA
+        - ROCm
+        - XPU
+        - CPU
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: ZipSRAdamW mode
+      options:
+        - bf16_sr_noeco
+        - bf16_int8_kahan
+        - bf16_rtn_eco050
+        - fp32_master
+        - N/A
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      render: python
+      placeholder: "Paste a minimal self-contained snippet reproducing the bug."
+    validations:
+      required: true
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Error output / traceback
+      render: shell
+    validations:
+      required: true

@@ -121,7 +121,7 @@ def test_find01_04_ema_gc_dcp_window_swap_guard_trainable_and_1based_step() -> N
         assert torch.allclose(ema2.get_shadow("0.weight"), torch.full((8, 16), 4.0))
         model2[0].weight.data.fill_(10.0)
         assert ema2.update() is False  # call 5
-        assert ema2.update() is True   # call 6 -> avg(6.0, 10.0) = 8.0
+        assert ema2.update() is True  # call 6 -> avg(6.0, 10.0) = 8.0
         assert torch.allclose(ema2.get_shadow("0.weight"), torch.full((8, 16), 8.0))
     finally:
         ema2.close()
@@ -163,14 +163,20 @@ def test_find05_06_moe3d_transposed_error_nan_mask_lr_scale_and_capturable() -> 
     p_ok = nn.Parameter(torch.randn(4, 32, 32, dtype=torch.bfloat16))
     p_init = p_ok.detach().clone()
     opt_ok = ZipSRAdamW(
-        [p_ok], lr=1e-2, use_triton=False, expert_chunked_3d=True, lazy_expert_step=True, warn_untagged_params=False
+        [p_ok],
+        lr=1e-2,
+        use_triton=False,
+        expert_chunked_3d=True,
+        lazy_expert_step=True,
+        warn_untagged_params=False,
     )
     opt_ok.step_single_param(p_ok, grad_override=g_nf, lr_scale=torch.tensor(0.0))
     assert torch.equal(p_ok, p_init)
     assert opt_ok.state[p_ok]["expert_steps"].tolist() == [0, 0, 0, 0]
 
-    # capturable=True on MoE3D fails closed with ValueError (without .item())
+    # v0.3.0 Stage 1 (M3.4): capturable=True on MoE3D now runs cleanly with Tensor step (zero .item()).
     p_cap = nn.Parameter(torch.randn(4, 32, 32, dtype=torch.bfloat16))
+    p_cap_init = p_cap.detach().clone()
     opt_cap = ZipSRAdamW(
         [p_cap],
         lr=1e-2,
@@ -180,8 +186,10 @@ def test_find05_06_moe3d_transposed_error_nan_mask_lr_scale_and_capturable() -> 
         warn_untagged_params=False,
     )
     p_cap.grad = torch.randn_like(p_cap)
-    with pytest.raises(ValueError, match="capturable"):
-        opt_cap.step()
+    opt_cap.step()
+    assert isinstance(opt_cap.state[p_cap]["step"], torch.Tensor)
+    assert int(opt_cap.state[p_cap]["step"].item()) == 1
+    assert not torch.equal(p_cap, p_cap_init)
 
 
 def test_find18_fsdp2_moe3d_dcp_save_load_2to2_and_2to1() -> None:
@@ -331,7 +339,9 @@ def test_find08_11_expert_pager_step_single_param_2x_bytes_and_cold_step() -> No
         expert_chunked_3d=True,
         lazy_expert_step=True,
     )
-    pager = ExpertPagedZipSR(base, page_mode="states_only", pin_memory=False, lazy_skip_cold_experts=True)
+    pager = ExpertPagedZipSR(
+        base, page_mode="states_only", pin_memory=False, lazy_skip_cold_experts=True
+    )
 
     # All-cold step (n_active == 0) still increments host_st["step"]
     m.experts.grad = torch.zeros_like(m.experts)
@@ -358,7 +368,9 @@ def test_find08_11_expert_pager_step_single_param_2x_bytes_and_cold_step() -> No
         expert_chunked_3d=True,
         lazy_expert_step=True,
     )
-    pager2 = ExpertPagedZipSR(base2, page_mode="states_only", pin_memory=False, lazy_skip_cold_experts=True)
+    pager2 = ExpertPagedZipSR(
+        base2, page_mode="states_only", pin_memory=False, lazy_skip_cold_experts=True
+    )
     ctl = ZipsrEmb32StepController(m2, pager2, step_in_backward=True)
     with ctl.microstep_context(0):
         m2(torch.randn(2, 64, dtype=torch.bfloat16)).backward()
@@ -421,9 +433,11 @@ def test_find14_15_19_21_conv_moe_flag_factories_ema_ws_and_axolotl_yaml() -> No
     p = nn.Parameter(torch.randn(64, 64))
     opt_e = ZipSRAdamW([p], lr=1e-3, use_triton=False, warn_untagged_params=False)
     st_e = opt_e.state.setdefault(p, {})
-    with patch("torch.distributed.is_available", return_value=True), patch(
-        "torch.distributed.is_initialized", return_value=True
-    ), patch("torch.distributed.get_world_size", return_value=2):
+    with (
+        patch("torch.distributed.is_available", return_value=True),
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_world_size", return_value=2),
+    ):
         g_nan = torch.full_like(p, float("nan"))
         clipper.clip(p, g_nan, opt_state=st_e)
         assert int(st_e["ema_norm_step"].item()) == 0  # NaN did not burn warmup
@@ -484,4 +498,6 @@ def test_find14_15_19_21_conv_moe_flag_factories_ema_ws_and_axolotl_yaml() -> No
     verl_md = (_REPO_ROOT / "docs" / "upstream_prs" / "verl_v1_pr.md").read_text(encoding="utf-8")
     assert "RLVRKLISMonitor" not in verl_md
     for fname in ("axolotl_pr.md", "hf_trl_issue_and_pr.md", "pytorch_ao_rfc.md", "verl_v1_pr.md"):
-        assert "v0.1.3" in (_REPO_ROOT / "docs" / "upstream_prs" / fname).read_text(encoding="utf-8")
+        assert "v0.1.3" in (_REPO_ROOT / "docs" / "upstream_prs" / fname).read_text(
+            encoding="utf-8"
+        )

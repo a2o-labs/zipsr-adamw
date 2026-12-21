@@ -1,0 +1,1048 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZipSR-Calc — Masterless 4-Bit Training VRAM &amp; Configurator</title>
+  <style>
+    :root {
+      --bg: #0b0d10;
+      --surface: #12161c;
+      --surface-2: #181d25;
+      --border: #252c38;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3fb950;
+      --accent-soft: rgba(63, 185, 80, 0.14);
+      --blue: #58a6ff;
+      --blue-soft: rgba(88, 166, 255, 0.14);
+      --amber: #d29922;
+      --amber-soft: rgba(210, 153, 34, 0.16);
+      --red: #f85149;
+      --red-soft: rgba(248, 81, 73, 0.16);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    html[data-theme="light"] {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-2: #f0f2f5;
+      --border: #d8dee6;
+      --text: #1b2129;
+      --muted: #59636e;
+      --accent: #1a7f37;
+      --accent-soft: rgba(26, 127, 55, 0.12);
+      --blue: #0969da;
+      --blue-soft: rgba(9, 105, 218, 0.10);
+      --amber: #9a6700;
+      --amber-soft: rgba(154, 103, 0, 0.12);
+      --red: #cf222e;
+      --red-soft: rgba(207, 34, 46, 0.12);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 14px;
+    }
+    .wrap {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 20px 18px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand p {
+      margin: 3px 0 0;
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 6px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .btn:hover { border-color: var(--blue); }
+    .btn.active {
+      background: var(--blue-soft);
+      border-color: var(--blue);
+      color: var(--blue);
+    }
+    .grid-main {
+      display: grid;
+      grid-template-columns: 350px 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 920px) {
+      .grid-main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .field { margin-bottom: 14px; }
+    .field:last-child { margin-bottom: 0; }
+    .field label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    select, input[type="number"] {
+      width: 100%;
+      font-family: var(--sans);
+      font-size: 13px;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+    }
+    .seg {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .seg .btn {
+      flex: 1 1 auto;
+      text-align: center;
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 5px 8px;
+    }
+    .row-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 720px) {
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .kpi {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+    .kpi .k-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .kpi .k-val {
+      margin-top: 4px;
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      word-break: break-word;
+    }
+    .kpi .k-sub {
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .badge {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      text-transform: uppercase;
+    }
+    .badge-ok { background: var(--accent-soft); color: var(--accent); }
+    .badge-warn { background: var(--amber-soft); color: var(--amber); }
+    .badge-bad { background: var(--red-soft); color: var(--red); }
+    .badge-info { background: var(--blue-soft); color: var(--blue); }
+    .bars-box {
+      position: relative;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    .bars-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .bars-track-wrap {
+      position: relative;
+      padding-top: 4px;
+    }
+    .cap-line {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      border-left: 2px dashed var(--amber);
+      pointer-events: none;
+      z-index: 2;
+    }
+    .cap-label {
+      position: absolute;
+      top: -18px;
+      transform: translateX(-50%);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--amber);
+      white-space: nowrap;
+    }
+    .bar-row {
+      display: grid;
+      grid-template-columns: 115px 1fr 155px;
+      align-items: center;
+      gap: 10px;
+      margin: 9px 0;
+    }
+    @media (max-width: 640px) {
+      .bar-row { grid-template-columns: 1fr; gap: 4px; }
+    }
+    .bar-name {
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .bar-name span {
+      display: block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--muted);
+    }
+    .bar-track {
+      height: 20px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow: hidden;
+      position: relative;
+    }
+    .bar-fill {
+      height: 100%;
+      transition: width 0.18s ease;
+    }
+    .bar-fill.fp32 { background: #6e7681; }
+    .bar-fill.bnb8 { background: var(--blue); }
+    .bar-fill.zipsr { background: var(--accent); }
+    .bar-fill.oom { background: var(--red); }
+    .bar-metric {
+      font-family: var(--mono);
+      font-size: 12px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .callout {
+      border-left: 3px solid var(--blue);
+      background: var(--surface-2);
+      border-radius: 0 6px 6px 0;
+      padding: 10px 12px;
+      font-size: 12.5px;
+      margin-bottom: 10px;
+    }
+    .callout.warn {
+      border-left-color: var(--red);
+      background: var(--red-soft);
+    }
+    .tabs-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 14px 0 8px;
+    }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    pre.code-box {
+      margin: 0;
+      padding: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      line-height: 1.45;
+      white-space: pre;
+    }
+    .matrix-card { margin-top: 18px; }
+    table.matrix {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    table.matrix th, table.matrix td {
+      border: 1px solid var(--border);
+      padding: 7px 8px;
+      text-align: left;
+    }
+    table.matrix th {
+      background: var(--surface-2);
+      color: var(--muted);
+      font-weight: 600;
+    }
+    table.matrix td.cell-btn {
+      cursor: pointer;
+    }
+    table.matrix td.cell-btn:hover {
+      outline: 1px solid var(--blue);
+    }
+    table.matrix td.selected-cell {
+      outline: 2px solid var(--accent);
+    }
+    .foot-note {
+      margin-top: 12px;
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1>ZipSR-Calc <span class="badge badge-info">v0.1.3 / v0.2.0 / v__ZIPSR_VERSION__</span></h1>
+        <p>Zero-backend VRAM, Host-RAM &amp; config sizer anchored to measured Blackwell SM120 / ROCm runs + transparent MoE projections</p>
+      </div>
+      <div class="header-actions">
+        <span id="prov-badge" class="badge badge-ok">MEASURED</span>
+        <button id="theme-btn" class="btn" type="button">Light Theme</button>
+      </div>
+    </header>
+
+    <div class="grid-main">
+      <section class="card" aria-label="Configuration Controls">
+        <h2>Workload Inputs</h2>
+
+        <div class="field">
+          <label for="model-select">Model Architecture</label>
+          <select id="model-select"></select>
+        </div>
+
+        <div class="field">
+          <label>GPU VRAM Tier</label>
+          <div id="gpu-btns" class="seg"></div>
+        </div>
+
+        <div class="field">
+          <label>Host System RAM Tier</label>
+          <div id="ram-btns" class="seg"></div>
+        </div>
+
+        <div class="row-2">
+          <div class="field">
+            <label for="bs-select">Micro-Batch (`bs`)</label>
+            <select id="bs-select">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="4">4</option>
+              <option value="8">8</option>
+              <option value="16">16</option>
+              <option value="32">32</option>
+              <option value="64">64</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="seq-select">Sequence Length</label>
+            <select id="seq-select">
+              <option value="512">512</option>
+              <option value="1024" selected>1024</option>
+              <option value="2048">2048</option>
+              <option value="4096">4096</option>
+              <option value="8192">8192</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Gradient Checkpointing (`grad_ckpt`)</label>
+          <div id="ckpt-btns" class="seg">
+            <button type="button" class="btn active" data-ckpt="auto">auto</button>
+            <button type="button" class="btn" data-ckpt="false">off</button>
+            <button type="button" class="btn" data-ckpt="true">on</button>
+          </div>
+        </div>
+
+        <div class="foot-note" id="source-line">Source: —</div>
+      </section>
+
+      <section class="card" aria-label="Sizing Results">
+        <h2>Estimated Footprint &amp; Mode</h2>
+
+        <div class="kpis">
+          <div class="kpi">
+            <div class="k-label">Recommended Mode</div>
+            <div class="k-val" id="kpi-mode">—</div>
+            <div class="k-sub" id="kpi-ckpt-sub">—</div>
+          </div>
+          <div class="kpi">
+            <div class="k-label">Verdict</div>
+            <div class="k-val" id="kpi-verdict">—</div>
+            <div class="k-sub" id="kpi-fit-sub">—</div>
+          </div>
+          <div class="kpi">
+            <div class="k-label">ZipSR Peak VRAM</div>
+            <div class="k-val" id="kpi-vram">—</div>
+            <div class="k-sub" id="kpi-alloc-sub">—</div>
+          </div>
+          <div class="kpi">
+            <div class="k-label">Host RAM Needed</div>
+            <div class="k-val" id="kpi-ram">—</div>
+            <div class="k-sub" id="kpi-cold-sub">—</div>
+          </div>
+        </div>
+
+        <div class="bars-box">
+          <div class="bars-head">
+            <span>Peak Reserved VRAM vs GPU Capacity Line</span>
+            <span id="bars-scale-note">—</span>
+          </div>
+          <div class="bars-track-wrap" id="bars-wrap">
+            <div class="cap-line" id="cap-line"><span class="cap-label" id="cap-label">24 GiB</span></div>
+            <div class="bar-row">
+              <div class="bar-name">FP32 AdamW<span id="bpp-fp32">12.00 B/p</span></div>
+              <div class="bar-track"><div class="bar-fill fp32" id="bar-fp32"></div></div>
+              <div class="bar-metric" id="val-fp32">—</div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-name">bnb 8-bit<span id="bpp-bnb8">6.00 B/p</span></div>
+              <div class="bar-track"><div class="bar-fill bnb8" id="bar-bnb8"></div></div>
+              <div class="bar-metric" id="val-bnb8">—</div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-name">ZipSRAdamW<span id="bpp-zipsr">3.15 B/p</span></div>
+              <div class="bar-track"><div class="bar-fill zipsr" id="bar-zipsr"></div></div>
+              <div class="bar-metric" id="val-zipsr">—</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="warnings-wrap"></div>
+        <div class="callout" id="crossover-box">—</div>
+
+        <div class="tabs-bar">
+          <div class="tabs" id="cfg-tabs">
+            <button type="button" class="btn active" data-tab="python">Python</button>
+            <button type="button" class="btn" data-tab="trl">TRL</button>
+            <button type="button" class="btn" data-tab="axolotl">Axolotl</button>
+            <button type="button" class="btn" data-tab="verl">verl</button>
+          </div>
+          <button type="button" class="btn" id="copy-btn">Copy Config</button>
+        </div>
+        <pre class="code-box" id="cfg-code"></pre>
+      </section>
+    </div>
+
+    <section class="card matrix-card" aria-label="Calibration Matrix">
+      <h2>Default 8-Model &times; 6-GPU Calibration Matrix (`bs=1`, `seq_len=1024`, `grad_ckpt=on`, `128G RAM`)</h2>
+      <div style="overflow-x:auto;">
+        <table class="matrix" id="matrix-table"></table>
+      </div>
+      <div class="foot-note">Click any matrix cell to load that model and GPU tier above. MoE `weights_and_states` defaults strictly to BF16 cold weights (no FP8 cold-weight default).</div>
+    </section>
+  </div>
+
+  <script id="zipsr-calc-data" type="application/json">__ZIPSR_CALC_DATA_JSON__</script>
+  <script>
+    (function () {
+      "use strict";
+      var DATA = JSON.parse(document.getElementById("zipsr-calc-data").textContent);
+      var BY_ID = {};
+      DATA.models.forEach(function (m) { BY_ID[m.model_id] = m; });
+
+      var state = {
+        modelId: "modernllama-3.48b",
+        gpu: 24,
+        ram: 128,
+        bs: 1,
+        seqLen: 1024,
+        ckpt: "auto",
+        tab: "python"
+      };
+
+      function gibFromParams(paramsB, bpp) {
+        return (paramsB * 1e9 * bpp) / (1024 * 1024 * 1024);
+      }
+
+      function actGib(spec, bs, seqLen, gradCkpt) {
+        var scale = (bs * seqLen) / 1024.0;
+        if (gradCkpt) {
+          return spec.act_base_ckpt_gib * Math.sqrt(seqLen / 1024.0) + spec.act_per_bs_ckpt_gib * scale;
+        }
+        return spec.act_base_ckpt_gib * 1.15 * Math.sqrt(seqLen / 1024.0) + spec.act_per_bs_nockpt_gib * scale;
+      }
+
+      function analyticalVram(w, s, g, act, slab) {
+        var raw = w + s + g + act + slab;
+        return Math.round((DATA.formula.overhead_factor * raw + DATA.formula.cuda_ctx_gib) * 100) / 100;
+      }
+
+      function lookupCrossover(spec, arm, gradCkpt, bs, seqLen) {
+        var rows = spec.crossover_rows || [];
+        for (var i = 0; i < rows.length; i++) {
+          var r = rows[i];
+          if (r.arm === arm && r.grad_ckpt === gradCkpt && r.bs === bs && r.seq_len === seqLen) {
+            return r;
+          }
+        }
+        return null;
+      }
+
+      function estimateBaseline(spec, bpp, bs, seqLen, gradCkpt, arm) {
+        if (arm) {
+          var row = lookupCrossover(spec, arm, gradCkpt, bs, seqLen);
+          if (row) {
+            if (row.status === "oom" || row.status === "oom_skipped") {
+              var est = analyticalVram(
+                gibFromParams(spec.params_b, 4.0),
+                gibFromParams(spec.params_b, 8.0),
+                gibFromParams(spec.active_params_b, 2.0),
+                actGib(spec, bs, seqLen, gradCkpt),
+                0.5
+              );
+              return { res: Math.max(95.0, est), prov: "measured_oom", oom: true };
+            }
+            if (row.peak_reserved_gib != null) {
+              return { res: Math.round(row.peak_reserved_gib * 1000) / 1000, prov: "measured", oom: false };
+            }
+          }
+        }
+        var w = gibFromParams(spec.params_b, Math.min(4.0, bpp));
+        var s = gibFromParams(spec.params_b, Math.max(0.0, bpp - Math.min(4.0, bpp)));
+        var g = gibFromParams(spec.active_params_b, 2.0);
+        return {
+          res: analyticalVram(w, s, g, actGib(spec, bs, seqLen, gradCkpt), 0.4),
+          prov: "analytical",
+          oom: false
+        };
+      }
+
+      function estimateZipSRMode(spec, mode, bs, seqLen, gradCkpt) {
+        var actExtra = actGib(spec, bs, seqLen, gradCkpt) - actGib(spec, 1, 1024, true);
+
+        if (mode === "GPU-Resident") {
+          var row = lookupCrossover(spec, "zipsr_adamw", gradCkpt, bs, seqLen);
+          if (row) {
+            if (row.status === "oom" || row.status === "oom_skipped") {
+              var rawEst = analyticalVram(
+                gibFromParams(spec.params_b, 2.05),
+                gibFromParams(spec.params_b, 1.063),
+                gibFromParams(spec.params_b, 2.0),
+                actGib(spec, bs, seqLen, gradCkpt),
+                0.4
+              );
+              var est = Math.max(95.0, rawEst);
+              return { alloc: est, res: est, host: 0.0, prov: "measured_oom", note: "Blackwell SM120 crossover OOM at bs=" + bs + ", grad_ckpt=" + gradCkpt };
+            }
+            return { alloc: row.peak_alloc_gib, res: row.peak_reserved_gib, host: 0.0, prov: "measured", note: "Exact Blackwell SM120 crossover row (" + spec.source_receipt + ")" };
+          }
+          if (spec.provenance === "measured" && bs === spec.anchor_bs && seqLen === spec.anchor_seq_len && gradCkpt === spec.anchor_grad_ckpt) {
+            return { alloc: spec.anchor_alloc_gib, res: spec.anchor_reserved_gib, host: 0.0, prov: "measured", note: "Measured hardware anchor (" + spec.source_receipt + ")" };
+          }
+          if (!spec.is_moe && bs === 1 && seqLen === 1024 && gradCkpt && spec.provenance === "measured" && (spec.model_id === "modernllama-3.48b" || spec.model_id === "modernllama-6.74b")) {
+            return { alloc: spec.anchor_alloc_gib, res: spec.anchor_reserved_gib, host: 0.0, prov: "measured", note: "Measured dense anchor (" + spec.source_receipt + ")" };
+          }
+          var w = gibFromParams(spec.params_b, 2.06);
+          var s = gibFromParams(spec.params_b, Math.max(0.9, spec.zipsr_bpp - 2.06));
+          var g = gibFromParams(spec.params_b, 2.0);
+          var res = analyticalVram(w, s, g, actGib(spec, bs, seqLen, gradCkpt), 0.3);
+          var alloc = Math.round(Math.max(0.5, (res - DATA.formula.cuda_ctx_gib) / DATA.formula.overhead_factor) * 100) / 100;
+          return { alloc: alloc, res: res, host: 0.0, prov: "analytical", note: "Calibrated formula 1.07*(w+s+g+act+slab)+0.85" };
+        }
+
+        if (mode === "Step-in-Backward") {
+          if (spec.anchor_sib_reserved_gib != null && spec.anchor_sib_alloc_gib != null && bs === 1 && seqLen === 1024 && gradCkpt) {
+            var p = (spec.model_id === "modernllama-3.48b" || spec.model_id === "modernllama-6.74b") ? "measured" : "analytical";
+            return { alloc: spec.anchor_sib_alloc_gib, res: spec.anchor_sib_reserved_gib, host: 0.0, prov: p, note: "SIB anchor (" + spec.source_receipt + ")" };
+          }
+          var wS = gibFromParams(spec.params_b, 2.06);
+          var sS = gibFromParams(spec.params_b, Math.max(0.9, spec.zipsr_bpp - 2.06));
+          var gS = gibFromParams(spec.params_b, 0.25);
+          var resS = analyticalVram(wS, sS, gS, actGib(spec, bs, seqLen, gradCkpt), 0.3);
+          var allocS = Math.round(Math.max(0.5, (resS - DATA.formula.cuda_ctx_gib) / DATA.formula.overhead_factor) * 100) / 100;
+          return { alloc: allocS, res: resS, host: 0.0, prov: "analytical", note: "Calibrated SIB projection" };
+        }
+
+        if (mode === "CPUOffload+SIB") {
+          if (spec.anchor_offload_reserved_gib != null && spec.anchor_offload_alloc_gib != null && bs === 1 && seqLen === 1024 && gradCkpt) {
+            return { alloc: spec.anchor_offload_alloc_gib, res: spec.anchor_offload_reserved_gib, host: spec.states_only_host_gb, prov: "measured", note: "CPUOffload+SIB measured anchor (" + spec.source_receipt + ")" };
+          }
+          var wO = gibFromParams(spec.params_b, 2.06);
+          var gO = gibFromParams(spec.params_b, 0.25);
+          var resO = analyticalVram(wO, 0.0, gO, actGib(spec, bs, seqLen, gradCkpt), 0.6);
+          var allocO = Math.round(Math.max(0.5, (resO - DATA.formula.cuda_ctx_gib) / DATA.formula.overhead_factor) * 100) / 100;
+          var hostO = Math.round(Math.max(spec.states_only_host_gb, spec.params_b * 1.1 + 0.5) * 10) / 10;
+          return { alloc: allocO, res: resO, host: hostO, prov: "analytical", note: "Calibrated CPUOffload+SIB projection" };
+        }
+
+        if (mode === 'ExpertPaged("states_only")') {
+          if (spec.model_id === "minicpm5-15b-a2.5b" && bs === 1 && seqLen === 1024 && gradCkpt) {
+            return { alloc: spec.anchor_alloc_gib, res: spec.anchor_reserved_gib, host: spec.states_only_host_gb, prov: "measured", note: "Measured states_only MoE run (" + spec.source_receipt + ")" };
+          }
+          if (spec.model_id === "lfm2.5-24b-a2b" && bs === 1 && seqLen === 1024 && gradCkpt) {
+            return { alloc: spec.anchor_sib_alloc_gib, res: spec.anchor_sib_reserved_gib, host: spec.states_only_host_gb, prov: "measured", note: "Measured states_only+SIB MoE run (" + spec.source_receipt + ")" };
+          }
+          var bA = spec.anchor_sib_alloc_gib != null ? spec.anchor_sib_alloc_gib : spec.anchor_alloc_gib;
+          var bR = spec.anchor_sib_reserved_gib != null ? spec.anchor_sib_reserved_gib : spec.anchor_reserved_gib;
+          return {
+            alloc: Math.round((bA + Math.max(0.0, actExtra)) * 100) / 100,
+            res: Math.round((bR + Math.max(0.0, DATA.formula.overhead_factor * actExtra)) * 100) / 100,
+            host: spec.states_only_host_gb,
+            prov: "analytical",
+            note: "Analytical ExpertPaged states_only+SIB"
+          };
+        }
+
+        if (bs === 1 && seqLen === 512 && gradCkpt && spec.model_id === "qwen3-30b-a3b") {
+          return { alloc: 12.4, res: 14.9, host: spec.weights_states_host_gb, prov: "analytical", note: "Analytical BF16 cold weights (tight seq_len<=512 + chunked_ce=True)" };
+        }
+        return {
+          alloc: Math.round((spec.weights_states_gpu_alloc_gib + actExtra) * 100) / 100,
+          res: Math.round((spec.weights_states_gpu_reserved_gib + DATA.formula.overhead_factor * actExtra) * 100) / 100,
+          host: spec.weights_states_host_gb,
+          prov: "analytical",
+          note: "Analytical BF16 cold-weight ExpertPaged('weights_and_states') (NO FP8 default)"
+        };
+      }
+
+      function buildSnippets(spec, mode, gradCkpt, seqLen, bs, ramGb) {
+        var isDual = mode === 'ExpertPaged("weights_and_states")';
+        var isStates = mode === 'ExpertPaged("states_only")';
+        var isSib = (mode === "Step-in-Backward" || mode === "CPUOffload+SIB" || isStates || (spec.is_moe && isDual));
+        var isOff = mode === "CPUOffload+SIB";
+        var pageMode = isDual ? "weights_and_states" : "states_only";
+        var pyBool = function (v) { return v ? "True" : "False"; };
+        var ymlBool = function (v) { return v ? "true" : "false"; };
+
+        var py;
+        if (isDual || isStates) {
+          py = [
+            "from zipsr_adamw import ExpertPagedZipSR",
+            "",
+            "opt = ExpertPagedZipSR(",
+            '    model, model=model, lr=1e-4, page_mode="' + pageMode + '", cold_weight_dtype="bf16",',
+            "    lazy_expert_step=True, use_cautious=True,",
+            ")  # host_ram=" + ramGb + "G budget, seq_len=" + seqLen + ", bs=" + bs
+          ].join("\n");
+        } else if (isOff) {
+          py = [
+            "from zipsr_adamw import CPUOffloadZipSR, ZipsrEmb32StepController",
+            "",
+            "opt = CPUOffloadZipSR(",
+            "    model, lr=1e-4, use_cautious=True,",
+            ")  # ~7.5 GB host RAM paged state, seq_len=" + seqLen + ", bs=" + bs,
+            "ctl = ZipsrEmb32StepController(model, opt, step_in_backward=True)"
+          ].join("\n");
+        } else if (mode === "Step-in-Backward") {
+          py = [
+            "from zipsr_adamw import build_zipsr_adamw",
+            "",
+            "bundle = build_zipsr_adamw(",
+            '    model, lr=1e-4, mode="bf16_sr_noeco", use_cautious=True, step_in_backward=True,',
+            ")  # frees grads per layer, bs=" + bs + ", seq_len=" + seqLen,
+            "opt = bundle.optimizer"
+          ].join("\n");
+        } else {
+          py = [
+            "from zipsr_adamw import build_zipsr_adamw",
+            "",
+            "bundle = build_zipsr_adamw(",
+            '    model, lr=1e-4, mode="bf16_sr_noeco", emb_state_fp32=False,',
+            "    use_cautious=True,  # grad_ckpt=" + pyBool(gradCkpt) + ", bs=" + bs + ", seq_len=" + seqLen,
+            ")",
+            "opt = bundle.optimizer"
+          ].join("\n");
+        }
+
+        var useCpuOff = isOff || isDual || isStates;
+        var useExpPaged = isDual || isStates;
+        var trlLines = [
+          "from zipsr_adamw.integrations.trl import ZipSRSFTTrainer, ZipSRTRLConfig",
+          "from trl import SFTConfig",
+          "",
+          "args = SFTConfig(",
+          "    output_dir='./out', bf16=True, per_device_train_batch_size=" + bs + ",",
+          "    max_length=" + seqLen + ", gradient_checkpointing=" + pyBool(gradCkpt) + ",",
+          ")",
+          "zcfg = ZipSRTRLConfig(",
+          '    mode="bf16_sr_noeco", emb_state_fp32=False, use_cautious=True,',
+          "    use_chunked_ce=True, chunk_size=1024, cpu_offload=" + pyBool(useCpuOff) + ",",
+          "    expert_paged=" + pyBool(useExpPaged) + ","
+        ];
+        if (isDual) {
+          trlLines.push('    page_mode="weights_and_states", hot_cache_experts=0,');
+        }
+        trlLines.push('    zipsr_kwargs={"expert_chunked_3d": ' + pyBool(spec.is_moe) + ', "lazy_expert_step": ' + pyBool(spec.is_moe) + "},");
+        trlLines.push(")");
+        trlLines.push("trainer = ZipSRSFTTrainer(model=model, args=args, zipsr_config=zcfg, train_dataset=ds)");
+        trlLines.push("trainer.train()");
+        var trl = trlLines.join("\n");
+
+        var axLines = [
+          "# Works on unpatched Axolotl today via plugin hook (post-PR adds optimizer: zipsr_adamw_4bit)",
+          "optimizer: adamw_torch",
+          "plugins:",
+          "  - zipsr_adamw.integrations.axolotl.ZipSRAxolotlPlugin",
+          "",
+          "gradient_checkpointing: " + ymlBool(gradCkpt),
+          "micro_batch_size: " + bs,
+          "sequence_len: " + seqLen,
+          "zipsr_weight_mode: bf16_sr_noeco",
+          "zipsr_use_cautious: true",
+          "zipsr_chunked_ce: true",
+          "zipsr_chunk_size: 2048",
+          "zipsr_cpu_offload: " + ymlBool(useCpuOff),
+          "zipsr_expert_chunked_3d: " + ymlBool(spec.is_moe),
+          "zipsr_lazy_expert_step: " + ymlBool(spec.is_moe)
+        ];
+        if (isDual) {
+          axLines.push("zipsr_page_mode: weights_and_states");
+          axLines.push("zipsr_hot_cache_experts: 0");
+        }
+        var axolotl = axLines.join("\n");
+
+        var verlLines = [
+          "actor_rollout_ref:",
+          "  model:",
+          "    enable_gradient_checkpointing: " + ymlBool(gradCkpt),
+          "  actor:",
+          "    use_kl_loss: true",
+          "    kl_loss_coef: 0.01",
+          "    kl_loss_type: low_var_kl",
+          "    ppo_micro_batch_size_per_gpu: " + bs,
+          "    optim:",
+          "      _target_: verl.workers.config.FSDPOptimizerConfig",
+          "      optimizer_impl: zipsr_adamw.integrations.verl",
+          "      optimizer: ZipSRVerlAdamW",
+          "      lr: 1e-6",
+          "      override_optimizer_config:",
+          "        mode: bf16_sr_noeco",
+          "        emb_state_fp32: false",
+          "        use_cautious: true  # call tag_verl_model_for_zipsr(model), or set false for Tier-0",
+          "        cautious_2d_only: true",
+          "        expert_chunked_3d: " + ymlBool(spec.is_moe),
+          "        lazy_expert_step: " + ymlBool(spec.is_moe)
+        ];
+        if (isDual || isStates) {
+          verlLines.push("        # Note: attach ExpertPagedZipSR(..., page_mode='" + pageMode + "', cold_weight_dtype='bf16') outside FSDPOptimizerConfig.");
+        } else if (isOff) {
+          verlLines.push("        # Note: wrap with CPUOffloadZipSR + ZipsrEmb32StepController(step_in_backward=True) outside FSDPOptimizerConfig.");
+        }
+        return { python: py, trl: trl, axolotl: axolotl, verl: verlLines.join("\n") };
+      }
+
+      function evaluate() {
+        var spec = BY_ID[state.modelId];
+        var modes = spec.is_moe
+          ? ['ExpertPaged("states_only")', 'ExpertPaged("weights_and_states")']
+          : ["GPU-Resident", "Step-in-Backward", "CPUOffload+SIB"];
+        var ckpts = state.ckpt === "auto" ? [false, true] : [state.ckpt === "true"];
+        var chosen = null;
+        var fallback = null;
+
+        for (var ci = 0; ci < ckpts.length; ci++) {
+          for (var mi = 0; mi < modes.length; mi++) {
+            var ckpt = ckpts[ci];
+            var mode = modes[mi];
+            var est = estimateZipSRMode(spec, mode, state.bs, state.seqLen, ckpt);
+            var lim = state.gpu * (state.ckpt === "auto" && !ckpt ? 0.90 : 1.0);
+            var vramFits = est.res <= lim && est.prov !== "measured_oom";
+            var ramFits = est.host <= state.ram;
+            var cand = { mode: mode, ckpt: ckpt, alloc: est.alloc, res: est.res, host: est.host, vramFits: vramFits, ramFits: ramFits, fits: vramFits && ramFits, prov: est.prov, note: est.note };
+            if (!fallback || cand.res < fallback.res) fallback = cand;
+            if (cand.fits) { chosen = cand; break; }
+          }
+          if (chosen) break;
+        }
+        if (!chosen) chosen = fallback;
+
+        var fp32 = estimateBaseline(spec, spec.fp32_adamw_bpp, state.bs, state.seqLen, chosen.ckpt, "adamw_fused");
+        var bnb8 = estimateBaseline(spec, spec.bnb8_bpp, state.bs, state.seqLen, chosen.ckpt, null);
+
+        var warnings = [];
+        if (state.ckpt === "false" && !chosen.vramFits) {
+          warnings.push("grad_ckpt=off overflows " + state.gpu + "G VRAM (" + chosen.res.toFixed(2) + " GiB); toggle grad_ckpt to on or auto.");
+        }
+        if (!chosen.ramFits) {
+          warnings.push("Mode " + chosen.mode + " needs " + chosen.host.toFixed(1) + " GB host RAM (exceeds " + state.ram + " GB tier).");
+        }
+        if (spec.is_moe && chosen.mode === 'ExpertPaged("weights_and_states")' && state.gpu === 16 && !chosen.vramFits) {
+          warnings.push("16G headroom is tight* for 30B-A3B BF16 dual paging: lower seq_len to 512 and enable chunked_ce=True.");
+        }
+        if (spec.model_id === "modernllama-6.74b" && state.gpu === 16 && !chosen.vramFits) {
+          warnings.push("16G headroom is tight* for 6.74B even with CPUOffload+SIB (17.79 GiB measured at seq_len=1024).");
+        }
+
+        var verdict = chosen.fits ? "YES" : "NO";
+        if (spec.model_id === "qwen3-30b-a3b" && state.gpu === 16 && chosen.ramFits && state.seqLen <= 512) verdict = "TIGHT*";
+        else if (!chosen.vramFits && state.gpu === 16 && (spec.model_id === "qwen3-30b-a3b" || spec.model_id === "modernllama-6.74b")) verdict = "NO*";
+
+        var hint;
+        if (spec.model_id === "modernllama-3.48b") {
+          hint = "SM120 3.02B crossover: grad_ckpt=False at bs=16 hits 12,751.3 tok/s (90.79 GiB, +31.6% vs adamw_fused ckpt 9,689.6 tok/s where no-ckpt OOMs); opt step 19.2 ms vs 57.5 ms (3.0x). " + (state.gpu <= 24 ? "On <=24G GPUs keep grad_ckpt=True (bs=1 fits 20.57 GiB; 16G requires SIB 14.52 GiB)." : "On " + state.gpu + "G GPU at bs=" + state.bs + ", grad_ckpt=" + pyBool(chosen.ckpt) + " balances throughput vs headroom.");
+        } else if (spec.model_id === "modernllama-6.74b") {
+          hint = "SM120 5.93B crossover: grad_ckpt=False at bs=4 reaches 7,316.0 tok/s in 58.24 GiB (+53.0% vs adamw_fused ckpt 4,780.9 tok/s; opt step 37.3 ms vs 113.2 ms, 3.04x). On 24G GPUs use CPUOffload+SIB (17.79 GiB VRAM, 7.5 GB host RAM); on 32G use SIB (26.13 GiB).";
+        } else if (spec.is_moe) {
+          hint = "MoE activation footprint stays small (~2-3B active params). Keep grad_ckpt=True on 16G-24G GPUs with chunked_ce=True; BF16 cold weights remain default.";
+        } else {
+          hint = chosen.ckpt ? "grad_ckpt=True trims activation footprint cleanly with minimal throughput cost." : "grad_ckpt=False selected for maximum throughput because VRAM headroom suffices.";
+        }
+
+        return { spec: spec, chosen: chosen, fp32: fp32, bnb8: bnb8, warnings: warnings, verdict: verdict, hint: hint, snippets: buildSnippets(spec, chosen.mode, chosen.ckpt, state.seqLen, state.bs, state.ram) };
+      }
+
+      function fmtGib(v) {
+        var s = v.toFixed(3);
+        return s.endsWith("0") ? s.slice(0, -1) : s;
+      }
+
+      function render() {
+        var r = evaluate();
+        var spec = r.spec;
+        var ch = r.chosen;
+
+        var provEl = document.getElementById("prov-badge");
+        provEl.textContent = ch.prov.toUpperCase();
+        provEl.className = "badge " + (ch.prov === "measured" ? "badge-ok" : "badge-warn");
+
+        document.getElementById("source-line").textContent = "Source: " + spec.source_receipt + " | " + spec.hardware_tag;
+        document.getElementById("kpi-mode").textContent = ch.mode;
+        document.getElementById("kpi-ckpt-sub").textContent = "grad_ckpt=" + (ch.ckpt ? "on" : "off") + " | bs=" + state.bs + " | seq=" + state.seqLen;
+
+        var vEl = document.getElementById("kpi-verdict");
+        vEl.textContent = r.verdict;
+        vEl.style.color = ch.fits ? "var(--accent)" : (r.verdict.indexOf("*") >= 0 ? "var(--amber)" : "var(--red)");
+        document.getElementById("kpi-fit-sub").textContent = "VRAM:" + (ch.vramFits ? "OK" : "OOM") + " | RAM:" + (ch.ramFits ? "OK" : "LOW");
+
+        document.getElementById("kpi-vram").textContent = fmtGib(ch.res) + " GiB";
+        document.getElementById("kpi-alloc-sub").textContent = "alloc " + fmtGib(ch.alloc) + " GiB (cap " + state.gpu + " GiB)";
+
+        document.getElementById("kpi-ram").textContent = ch.host.toFixed(1) + " GB";
+        document.getElementById("kpi-cold-sub").textContent = spec.is_moe ? "cold: BF16 default (" + state.ram + "G host)" : "host budget: " + state.ram + "G";
+
+        document.getElementById("bpp-fp32").textContent = spec.fp32_adamw_bpp.toFixed(2) + " B/p";
+        document.getElementById("bpp-bnb8").textContent = spec.bnb8_bpp.toFixed(2) + " B/p";
+        document.getElementById("bpp-zipsr").textContent = spec.zipsr_bpp.toFixed(3) + " B/p";
+
+        var maxVal = Math.max(state.gpu * 1.15, ch.res * 1.08, Math.min(r.fp32.res, state.gpu * 2.4));
+        document.getElementById("bars-scale-note").textContent = "axis max " + maxVal.toFixed(0) + " GiB";
+        var capPct = Math.min(98, Math.max(4, (state.gpu / maxVal) * 100));
+        document.getElementById("cap-line").style.left = capPct.toFixed(2) + "%";
+        document.getElementById("cap-label").textContent = state.gpu + " GiB cap";
+
+        function setBar(id, valId, val, cls, oom, extra) {
+          var pct = Math.min(100, Math.max(1.5, (val / maxVal) * 100));
+          var bar = document.getElementById(id);
+          bar.style.width = pct.toFixed(1) + "%";
+          bar.className = "bar-fill " + (oom ? "oom" : cls);
+          document.getElementById(valId).textContent = fmtGib(val) + " GiB " + (oom ? "OOM" : "FITS") + (extra || "");
+        }
+        setBar("bar-fp32", "val-fp32", r.fp32.res, "fp32", r.fp32.oom || r.fp32.res > state.gpu, "");
+        setBar("bar-bnb8", "val-bnb8", r.bnb8.res, "bnb8", r.bnb8.res > state.gpu, "");
+        setBar("bar-zipsr", "val-zipsr", ch.res, "zipsr", !ch.vramFits, "");
+
+        var warnEl = document.getElementById("warnings-wrap");
+        warnEl.innerHTML = "";
+        r.warnings.forEach(function (w) {
+          var d = document.createElement("div");
+          d.className = "callout warn";
+          d.textContent = w;
+          warnEl.appendChild(d);
+        });
+        document.getElementById("crossover-box").textContent = r.hint + " (" + ch.note + ")";
+        document.getElementById("cfg-code").textContent = r.snippets[state.tab];
+
+        document.querySelectorAll("td.cell-btn").forEach(function (td) {
+          var sel = td.getAttribute("data-model") === state.modelId && Number(td.getAttribute("data-gpu")) === state.gpu;
+          td.classList.toggle("selected-cell", sel);
+        });
+      }
+
+      function init() {
+        var sel = document.getElementById("model-select");
+        var gDense = document.createElement("optgroup");
+        gDense.label = "Dense Transformers";
+        var gMoe = document.createElement("optgroup");
+        gMoe.label = "Mixture-of-Experts (MoE)";
+        DATA.models.forEach(function (m) {
+          var o = document.createElement("option");
+          o.value = m.model_id;
+          o.textContent = m.display_name + " [" + m.zipsr_bpp.toFixed(3) + " B/p]";
+          if (m.model_id === state.modelId) o.selected = true;
+          (m.is_moe ? gMoe : gDense).appendChild(o);
+        });
+        sel.appendChild(gDense);
+        sel.appendChild(gMoe);
+        sel.addEventListener("change", function () { state.modelId = sel.value; render(); });
+
+        var gpuBox = document.getElementById("gpu-btns");
+        DATA.gpu_tiers_gib.forEach(function (g) {
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = "btn" + (g === state.gpu ? " active" : "");
+          b.textContent = g + "G";
+          b.addEventListener("click", function () {
+            state.gpu = g;
+            gpuBox.querySelectorAll(".btn").forEach(function (x) { x.classList.remove("active"); });
+            b.classList.add("active");
+            render();
+          });
+          gpuBox.appendChild(b);
+        });
+
+        var ramBox = document.getElementById("ram-btns");
+        DATA.ram_tiers_gb.forEach(function (rm) {
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = "btn" + (rm === state.ram ? " active" : "");
+          b.textContent = rm + "G";
+          b.addEventListener("click", function () {
+            state.ram = rm;
+            ramBox.querySelectorAll(".btn").forEach(function (x) { x.classList.remove("active"); });
+            b.classList.add("active");
+            render();
+          });
+          ramBox.appendChild(b);
+        });
+
+        document.getElementById("bs-select").addEventListener("change", function (e) { state.bs = Number(e.target.value); render(); });
+        document.getElementById("seq-select").addEventListener("change", function (e) { state.seqLen = Number(e.target.value); render(); });
+
+        document.getElementById("ckpt-btns").addEventListener("click", function (e) {
+          var b = e.target.closest("button[data-ckpt]");
+          if (!b) return;
+          state.ckpt = b.getAttribute("data-ckpt");
+          document.querySelectorAll("#ckpt-btns .btn").forEach(function (x) { x.classList.remove("active"); });
+          b.classList.add("active");
+          render();
+        });
+
+        document.getElementById("cfg-tabs").addEventListener("click", function (e) {
+          var b = e.target.closest("button[data-tab]");
+          if (!b) return;
+          state.tab = b.getAttribute("data-tab");
+          document.querySelectorAll("#cfg-tabs .btn").forEach(function (x) { x.classList.remove("active"); });
+          b.classList.add("active");
+          render();
+        });
+
+        document.getElementById("copy-btn").addEventListener("click", function () {
+          var txt = document.getElementById("cfg-code").textContent;
+          var btn = document.getElementById("copy-btn");
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(txt).then(function () {
+              btn.textContent = "Copied!";
+              setTimeout(function () { btn.textContent = "Copy Config"; }, 1200);
+            });
+          } else {
+            btn.textContent = "Select & Copy";
+          }
+        });
+
+        document.getElementById("theme-btn").addEventListener("click", function () {
+          var root = document.documentElement;
+          var cur = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+          root.setAttribute("data-theme", cur);
+          document.getElementById("theme-btn").textContent = cur === "light" ? "Dark Theme" : "Light Theme";
+        });
+
+        var tbl = document.getElementById("matrix-table");
+        var head = "<thead><tr><th>Model</th><th>B/p</th>";
+        DATA.gpu_tiers_gib.forEach(function (g) { head += "<th>" + g + "G</th>"; });
+        head += "</tr></thead>";
+        var body = "<tbody>";
+        DATA.matrix_128g_bs1_seq1024_ckpt.forEach(function (row) {
+          var m = BY_ID[row.model_id];
+          body += "<tr><td>" + m.display_name + "</td><td>" + m.zipsr_bpp.toFixed(3) + "</td>";
+          DATA.gpu_tiers_gib.forEach(function (g) {
+            var c = row.tiers[g + "g"];
+            var shortMode = c.mode
+              .replace("GPU-Resident", "Res")
+              .replace("Step-in-Backward", "SIB")
+              .replace("CPUOffload+SIB", "Off+SIB")
+              .replace('ExpertPaged("weights_and_states")', "Dual")
+              .replace('ExpertPaged("states_only")', "States");
+            body += '<td class="cell-btn" data-model="' + m.model_id + '" data-gpu="' + g + '">' +
+              shortMode + " (" + c.reserved_gib + "G) " + c.fit_verdict + "</td>";
+          });
+          body += "</tr>";
+        });
+        body += "</tbody>";
+        tbl.innerHTML = head + body;
+        tbl.addEventListener("click", function (e) {
+          var td = e.target.closest("td.cell-btn");
+          if (!td) return;
+          state.modelId = td.getAttribute("data-model");
+          state.gpu = Number(td.getAttribute("data-gpu"));
+          sel.value = state.modelId;
+          gpuBox.querySelectorAll(".btn").forEach(function (b) {
+            b.classList.toggle("active", b.textContent === state.gpu + "G");
+          });
+          render();
+        });
+
+        render();
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>

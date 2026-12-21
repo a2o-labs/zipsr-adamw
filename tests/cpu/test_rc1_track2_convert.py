@@ -59,7 +59,16 @@ def test_rt20_06_08_roundtrip_adamw_step_and_regroup_tied_buffer(tmp_path: Path)
 
     # RT20-06: default packed from-adamw persists param_shape -> to-adamw -> AdamW.step() passes!
     rc1 = convert_main(
-        ["from-adamw", "--in", str(adamw_pt), "--out", str(zipsr_pt), "--model-state", str(model_pt), "--verify"]
+        [
+            "from-adamw",
+            "--in",
+            str(adamw_pt),
+            "--out",
+            str(zipsr_pt),
+            "--model-state",
+            str(model_pt),
+            "--verify",
+        ]
     )
     assert rc1 == 0
     z_sd = torch.load(zipsr_pt, weights_only=False)
@@ -110,9 +119,22 @@ def test_rt20_06_08_roundtrip_adamw_step_and_regroup_tied_buffer(tmp_path: Path)
     rm_pt = tmp_path / "rm_multi.pt"
     torch.save(m_multi.state_dict(), m_pt)
     torch.save(opt_m.state_dict(), am_pt)
-    assert convert_main(
-        ["from-adamw", "--in", str(am_pt), "--out", str(rm_pt), "--model-state", str(m_pt), "--regroup-zipsr", "--verify"]
-    ) == 0
+    assert (
+        convert_main(
+            [
+                "from-adamw",
+                "--in",
+                str(am_pt),
+                "--out",
+                str(rm_pt),
+                "--model-state",
+                str(m_pt),
+                "--regroup-zipsr",
+                "--verify",
+            ]
+        )
+        == 0
+    )
     rm_sd = torch.load(rm_pt, weights_only=False)
     lrs = sorted(round(float(g["lr"]), 6) for g in rm_sd["param_groups"])
     assert lrs == [0.0001, 0.0005]
@@ -132,8 +154,27 @@ def test_rt20_07_dcp_sidecar_roundtrip_and_dotted_fqn(tmp_path: Path) -> None:
     back_dcp = tmp_path / "back_dcp"
     torch.save(opt.state_dict(), am_pt)
 
-    assert convert_main(["from-adamw", "--in", str(am_pt), "--out", str(dcp_dir), "--format", "dcp", "--verify"]) == 0
-    assert convert_main(["to-adamw", "--in", str(dcp_dir), "--out", str(back_dcp), "--format", "dcp", "--verify"]) == 0
+    assert (
+        convert_main(
+            ["from-adamw", "--in", str(am_pt), "--out", str(dcp_dir), "--format", "dcp", "--verify"]
+        )
+        == 0
+    )
+    assert (
+        convert_main(
+            [
+                "to-adamw",
+                "--in",
+                str(dcp_dir),
+                "--out",
+                str(back_dcp),
+                "--format",
+                "dcp",
+                "--verify",
+            ]
+        )
+        == 0
+    )
     from zipsr_adamw.cli.convert import _load_obj
 
     loaded = _load_obj(back_dcp, fmt="dcp")
@@ -153,7 +194,9 @@ def test_rt20_07_dcp_sidecar_roundtrip_and_dotted_fqn(tmp_path: Path) -> None:
         no_dist=True,
     )
     out_fqn = tmp_path / "fqn_out.pt"
-    assert convert_main(["from-adamw", "--in", str(fqn_dir), "--out", str(out_fqn), "--verify"]) == 0
+    assert (
+        convert_main(["from-adamw", "--in", str(fqn_dir), "--out", str(out_fqn), "--verify"]) == 0
+    )
     fqn_sd = torch.load(out_fqn, weights_only=False)
     assert "layers.0.proj.weight" in fqn_sd["state"]
 
@@ -169,7 +212,15 @@ def test_rt20_09_bnb_torchao_tail_moe_kahan_ema_tied_and_nonfinite(tmp_path: Pat
     absmax1 = torch.tensor([1.0, 100.0, 50.0], dtype=torch.float32)
     absmax2 = torch.tensor([1.0, 100.0, 50.0], dtype=torch.float32)
     m_bnb, _v_bnb, _st = _dequantize_bnb_state_pair(
-        {"step": 1, "state1": s1, "state2": s2, "qmap1": qmap1, "qmap2": qmap2, "absmax1": absmax1, "absmax2": absmax2}
+        {
+            "step": 1,
+            "state1": s1,
+            "state2": s2,
+            "qmap1": qmap1,
+            "qmap2": qmap2,
+            "absmax1": absmax1,
+            "absmax2": absmax2,
+        }
     )
     assert float(m_bnb[1500].item()) == 1.0  # block 0, NOT block 1 (100.0)!
     assert float(m_bnb[2048].item()) == 100.0
@@ -202,22 +253,25 @@ def test_rt20_09_bnb_torchao_tail_moe_kahan_ema_tied_and_nonfinite(tmp_path: Pat
     z_moe = tmp_path / "z_moe.pt"
     torch.save(opt_am.state_dict(), am_moe)
     torch.save(moe.state_dict(), m_moe)
-    assert convert_main(
-        [
-            "from-adamw",
-            "--in",
-            str(am_moe),
-            "--out",
-            str(z_moe),
-            "--model-state",
-            str(m_moe),
-            "--mode",
-            "bf16_int8_kahan",
-            "--expert-chunked-3d",
-            "--regroup-zipsr",
-            "--verify",
-        ]
-    ) == 0
+    assert (
+        convert_main(
+            [
+                "from-adamw",
+                "--in",
+                str(am_moe),
+                "--out",
+                str(z_moe),
+                "--model-state",
+                str(m_moe),
+                "--mode",
+                "bf16_int8_kahan",
+                "--expert-chunked-3d",
+                "--regroup-zipsr",
+                "--verify",
+            ]
+        )
+        == 0
+    )
     z_moe_sd = torch.load(z_moe, weights_only=False)
     assert z_moe_sd["state"][0]["kahan_i8"].shape == (4, 512)
     z_opt_moe = ZipSRAdamW(moe, mode="bf16_int8_kahan", expert_chunked_3d=True, use_triton=False)
@@ -236,9 +290,23 @@ def test_rt20_09_bnb_torchao_tail_moe_kahan_ema_tied_and_nonfinite(tmp_path: Pat
     hf_out = tmp_path / "hf_out"
     torch.save(lm.state_dict(), lm_pt)
     torch.save(ema.state_dict(), ema_pt)
-    assert convert_main(
-        ["export-hf", "--in", str(lm_pt), "--out", str(hf_out), "--ema", str(ema_pt), "--export-format", "pt", "--verify"]
-    ) == 0
+    assert (
+        convert_main(
+            [
+                "export-hf",
+                "--in",
+                str(lm_pt),
+                "--out",
+                str(hf_out),
+                "--ema",
+                str(ema_pt),
+                "--export-format",
+                "pt",
+                "--verify",
+            ]
+        )
+        == 0
+    )
     exported = torch.load(hf_out / "model.pt", weights_only=False)
     assert "lm_head.weight" not in exported
     assert float(exported["embed_tokens.weight"].float().mean().item()) > 0.4
@@ -247,7 +315,17 @@ def test_rt20_09_bnb_torchao_tail_moe_kahan_ema_tied_and_nonfinite(tmp_path: Pat
     torch.save({"shadows": {"nonexistent.weight": torch.zeros(2)}}, bad_ema_pt)
     with pytest.raises(ValueError, match="matched 0 tensors"):
         convert_main(
-            ["export-hf", "--in", str(lm_pt), "--out", str(tmp_path / "hf_bad"), "--ema", str(bad_ema_pt), "--export-format", "pt"]
+            [
+                "export-hf",
+                "--in",
+                str(lm_pt),
+                "--out",
+                str(tmp_path / "hf_bad"),
+                "--ema",
+                str(bad_ema_pt),
+                "--export-format",
+                "pt",
+            ]
         )
 
     # export-hf --kahan-opt dedups tied lm_head BEFORE folding so lm_head is absent.
@@ -266,9 +344,23 @@ def test_rt20_09_bnb_torchao_tail_moe_kahan_ema_tied_and_nonfinite(tmp_path: Pat
     hf_k = tmp_path / "hf_k"
     torch.save(lm_k.state_dict(), lm_k_pt)
     torch.save(k_opt.state_dict(), k_pt)
-    assert convert_main(
-        ["export-hf", "--in", str(lm_k_pt), "--out", str(hf_k), "--kahan-opt", str(k_pt), "--export-format", "pt", "--verify"]
-    ) == 0
+    assert (
+        convert_main(
+            [
+                "export-hf",
+                "--in",
+                str(lm_k_pt),
+                "--out",
+                str(hf_k),
+                "--kahan-opt",
+                str(k_pt),
+                "--export-format",
+                "pt",
+                "--verify",
+            ]
+        )
+        == 0
+    )
     exp_k = torch.load(hf_k / "model.pt", weights_only=False)
     assert "lm_head.weight" not in exp_k
 
@@ -284,7 +376,15 @@ def test_rt20_09_bnb_torchao_tail_moe_kahan_ema_tied_and_nonfinite(tmp_path: Pat
                         "exp_avg_sq": torch.ones(128),
                     }
                 },
-                "param_groups": [{"params": [0], "lr": 1e-3, "weight_decay": 0.0, "betas": (0.9, 0.999), "eps": 1e-8}],
+                "param_groups": [
+                    {
+                        "params": [0],
+                        "lr": 1e-3,
+                        "weight_decay": 0.0,
+                        "betas": (0.9, 0.999),
+                        "eps": 1e-8,
+                    }
+                ],
             },
             bad_pt,
         )

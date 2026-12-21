@@ -47,4 +47,6 @@ if __name__ == "__main__":
     demo_model = nn.Sequential(nn.Embedding(128, 64), nn.RMSNorm(64), nn.Linear(64, 64, bias=False))
     kw = build_trainer_kwargs(demo_model)
     opt, sched = kw["optimizers"]
-    print(f"Configured HF Trainer optimizer={type(opt).__name__} scheduler={sched} groups={len(opt.param_groups)}")
+    print(
+        f"Configured HF Trainer optimizer={type(opt).__name__} scheduler={sched} groups={len(opt.param_groups)}"
+    )

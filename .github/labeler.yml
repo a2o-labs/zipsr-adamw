@@ -1,0 +1,58 @@
+"area:kernels":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/zipsr_adamw/kernels/**"
+          - "tests/gpu/test_triton*"
+          - "tests/gpu/test_m31*"
+          - "tests/gpu/test_m34*"
+
+"area:distributed":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/zipsr_adamw/distributed/**"
+          - "src/zipsr_adamw/_dtensor.py"
+          - "tests/gpu/test_m32*"
+          - "tests/gpu/test_m33*"
+
+"area:integrations":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/zipsr_adamw/integrations/**"
+
+"area:cli-calc":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/zipsr_adamw/cli/**"
+          - "docs/calculator/**"
+          - "scripts/build_calculator_html.py"
+
+"area:ci":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - ".pre-commit-config.yaml"
+          - "scripts/check_github_actions_pins.py"
+          - "scripts/configure_github_rulesets.sh"
+          - "scripts/compare_nightly_bench.py"
+
+"area:docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "*.md"
+
+"area:benchmarks":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "benchmarks/**"
+          - "examples/**"
+
+"area:security":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "SECURITY.md"
+          - "DCO"
+          - "CODEOWNERS"
+          - "fuzz/**"
+          - "src/zipsr_adamw/core/schema.py"
+          - "tests/fixtures/**"

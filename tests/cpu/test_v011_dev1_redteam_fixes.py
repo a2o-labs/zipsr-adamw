@@ -96,7 +96,17 @@ def test_rt01_no_bare_str_constexpr_defaults_and_offline_hip_compile() -> None:
         inv_d = 1.0 / (sv + eps)
         ssc = tl.sqrt(v_sc) * inv_sbc2
         q = triton_v3._quant_zipsr_dyn4_l1_nodiv(
-            v, sv, inv_d, 1.0 / v_sc, v_sc, ssc, 1.0 / tl.maximum(ssc, 1e-30), eps, u, tbl_ptr, pair_ptr,
+            v,
+            sv,
+            inv_d,
+            1.0 / v_sc,
+            v_sc,
+            ssc,
+            1.0 / tl.maximum(ssc, 1e-30),
+            eps,
+            u,
+            tbl_ptr,
+            pair_ptr,
             LUT_CACHE_MOD=LUT_CACHE_MOD,
         )
         tl.store(out_ptr + offs, q)
@@ -119,8 +129,11 @@ def test_rt01_no_bare_str_constexpr_defaults_and_offline_hip_compile() -> None:
     assert compiled is not None
 
 
-def test_rt02_emb_state_fp32_false_uncapped_mt_and_hip_waves_per_eu(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rt02_emb_state_fp32_false_uncapped_mt_and_hip_waves_per_eu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """RT-02: emb_state_fp32=False quantizes 2D embedding moments, mt_max_numel=-1, bpp wired."""
+
     class _GPT2Stub(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -133,20 +146,45 @@ def test_rt02_emb_state_fp32_false_uncapped_mt_and_hip_waves_per_eu(monkeypatch:
     m = _GPT2Stub()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        b_quant = build_zipsr_adamw(m, emb_state_fp32=False, use_triton=False, create_step_controller=False)
+        b_quant = build_zipsr_adamw(
+            m, emb_state_fp32=False, use_triton=False, create_step_controller=False
+        )
     assert b_quant.optimizer.blocks_per_program is None
+
     def _grp_for(opt: ZipSRAdamW, target: nn.Parameter) -> dict[str, Any]:
         return next(g for g in opt.param_groups if any(p is target for p in g["params"]))
 
-    assert b_quant.optimizer._should_use_fp32_state(m.wte.weight, _grp_for(b_quant.optimizer, m.wte.weight)) is False
-    assert b_quant.optimizer._should_use_fp32_state(m.wpe.weight, _grp_for(b_quant.optimizer, m.wpe.weight)) is False
-    assert b_quant.optimizer._should_use_fp32_state(m.ln.weight, _grp_for(b_quant.optimizer, m.ln.weight)) is True
+    assert (
+        b_quant.optimizer._should_use_fp32_state(
+            m.wte.weight, _grp_for(b_quant.optimizer, m.wte.weight)
+        )
+        is False
+    )
+    assert (
+        b_quant.optimizer._should_use_fp32_state(
+            m.wpe.weight, _grp_for(b_quant.optimizer, m.wpe.weight)
+        )
+        is False
+    )
+    assert (
+        b_quant.optimizer._should_use_fp32_state(
+            m.ln.weight, _grp_for(b_quant.optimizer, m.ln.weight)
+        )
+        is True
+    )
 
     m2 = _GPT2Stub()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        b_fp32 = build_zipsr_adamw(m2, emb_state_fp32=True, use_triton=False, create_step_controller=False)
-    assert b_fp32.optimizer._should_use_fp32_state(m2.wte.weight, _grp_for(b_fp32.optimizer, m2.wte.weight)) is True
+        b_fp32 = build_zipsr_adamw(
+            m2, emb_state_fp32=True, use_triton=False, create_step_controller=False
+        )
+    assert (
+        b_fp32.optimizer._should_use_fp32_state(
+            m2.wte.weight, _grp_for(b_fp32.optimizer, m2.wte.weight)
+        )
+        is True
+    )
 
     # Ensure mt_max_numel=-1 actually enables MT for large 2D layers (raw_mt_cap < 0 -> None).
     p1 = nn.Parameter(torch.randn(512, 512, dtype=torch.bfloat16))
@@ -156,12 +194,17 @@ def test_rt02_emb_state_fp32_false_uncapped_mt_and_hip_waves_per_eu(monkeypatch:
     opt = ZipSRAdamW([p1, p2], lr=1e-3, use_triton=True)
     mt_bpps: list[int] = []
     monkeypatch.setattr(torch.version, "hip", "6.4.0", raising=False)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: types.SimpleNamespace(gcnArchName="gfx1101"))
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _d: types.SimpleNamespace(gcnArchName="gfx1101")
+    )
     triton_v3._BACKEND_PROFILE_CACHE.clear()
     with (
         patch("zipsr_adamw.optim.TRITON_ZIPSR_AVAILABLE", True),
         patch("zipsr_adamw.optim.is_triton_device", return_value=True),
-        patch("zipsr_adamw.optim.launch_zipsr_multitensor_step", side_effect=lambda _b, **kw: mt_bpps.append(kw["blocks_per_program"])),
+        patch(
+            "zipsr_adamw.optim.launch_zipsr_multitensor_step",
+            side_effect=lambda _b, **kw: mt_bpps.append(kw["blocks_per_program"]),
+        ),
     ):
         opt.step()
     assert mt_bpps == [4]  # rdna34 blocks_per_program_mt
@@ -220,8 +263,12 @@ def test_rt03_zero_lr_nan_guard_step_sync_and_triton_lr_scale_wired() -> None:
     g0 = torch.randn_like(p_nc)
     opt_nc.step_single_param(p_nc, grad_override=g0, lr_scale=torch.tensor(1.0))
     opt_c.step_single_param(p_c, grad_override=g0, lr_scale=torch.tensor(1.0))
-    opt_nc.step_single_param(p_nc, grad_override=torch.full_like(g0, float("nan")), lr_scale=torch.tensor(0.0))
-    opt_c.step_single_param(p_c, grad_override=torch.full_like(g0, float("nan")), lr_scale=torch.tensor(0.0))
+    opt_nc.step_single_param(
+        p_nc, grad_override=torch.full_like(g0, float("nan")), lr_scale=torch.tensor(0.0)
+    )
+    opt_c.step_single_param(
+        p_c, grad_override=torch.full_like(g0, float("nan")), lr_scale=torch.tensor(0.0)
+    )
     assert float(opt_nc.state[p_nc]["step"]) == float(opt_c.state[p_c]["step"].item()) == 1.0
 
     # Verify Triton path is NOT bypassed when lr_scale is a Tensor.
@@ -231,9 +278,14 @@ def test_rt03_zero_lr_nan_guard_step_sync_and_triton_lr_scale_wired() -> None:
     with (
         patch("zipsr_adamw.optim.TRITON_ZIPSR_AVAILABLE", True),
         patch("zipsr_adamw.optim.is_triton_device", return_value=True),
-        patch("zipsr_adamw.optim.launch_zipsr_single_step", side_effect=lambda *a, **kw: seen_lr_scales.append(kw.get("lr_scale"))),
+        patch(
+            "zipsr_adamw.optim.launch_zipsr_single_step",
+            side_effect=lambda *a, **kw: seen_lr_scales.append(kw.get("lr_scale")),
+        ),
     ):
-        opt_tr.step_single_param(p_tr, grad_override=torch.randn_like(p_tr), lr_scale=torch.tensor(0.0))
+        opt_tr.step_single_param(
+            p_tr, grad_override=torch.randn_like(p_tr), lr_scale=torch.tensor(0.0)
+        )
     assert len(seen_lr_scales) == 1 and seen_lr_scales[0] is not None
 
 
@@ -243,7 +295,7 @@ def test_rt04_llrd_40_groups_no_thrash_and_no_persistent_pinned_host() -> None:
     for i in range(40):
         pa = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
         pb = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
-        groups.append({"params": [pa, pb], "lr": 1e-4 * (0.98 ** i)})
+        groups.append({"params": [pa, pb], "lr": 1e-4 * (0.98**i)})
     opt = ZipSRAdamW(groups, use_triton=True)
     assert opt._mt_cache_max_entries == 128
     with (
@@ -265,7 +317,7 @@ def test_rt04_llrd_40_groups_no_thrash_and_no_persistent_pinned_host() -> None:
 def test_rt05_exact_dyn4_levels_u0_and_single_step_tail_guards() -> None:
     """RT-05: 0 exact-level mismatches across 7 scales at u=0; launch validates numel % 128."""
     levels = torch.tensor(DYN4_LEVELS_TUPLE, dtype=torch.float32)
-    inv_sbc2 = 1.0 / (0.05 ** 0.5)
+    inv_sbc2 = 1.0 / (0.05**0.5)
     for sc in (1e-6, 1e-4, 0.0125, 0.19, 1.0, 1e2, 1e3):
         v_pos = levels * sc
         v_sc = torch.full((16,), sc, dtype=torch.float32)
@@ -284,30 +336,52 @@ def test_rt05_exact_dyn4_levels_u0_and_single_step_tail_guards() -> None:
             g_bad = torch.randn(bad_n, dtype=torch.bfloat16)
             with pytest.raises(ValueError, match="divisible by 128"):
                 triton_v3.launch_zipsr_single_step(
-                    p_bad, g_bad,
+                    p_bad,
+                    g_bad,
                     torch.zeros(bad_n // 2, dtype=torch.uint8),
                     torch.ones(max(0, bad_n // 128), dtype=torch.float32),
                     torch.zeros(bad_n // 2, dtype=torch.uint8),
                     torch.ones(max(0, bad_n // 128), dtype=torch.float32),
                     None,
-                    lr=1e-3, beta1=0.9, beta2=0.999, inv_bc1=1.0, bc1=1.0, inv_sqrt_bc2=1.0,
-                    eps=1e-8, weight_decay=0.0, eco_ef_gain=0.0, eco_ef_cap=0.15, base_seed=1,
+                    lr=1e-3,
+                    beta1=0.9,
+                    beta2=0.999,
+                    inv_bc1=1.0,
+                    bc1=1.0,
+                    inv_sqrt_bc2=1.0,
+                    eps=1e-8,
+                    weight_decay=0.0,
+                    eco_ef_gain=0.0,
+                    eco_ef_cap=0.15,
+                    base_seed=1,
                 )
         with pytest.raises(ValueError, match="code buffer numel mismatch"):
             p_ok = torch.randn(256, dtype=torch.bfloat16)
             triton_v3.launch_zipsr_single_step(
-                p_ok, torch.randn_like(p_ok),
+                p_ok,
+                torch.randn_like(p_ok),
                 torch.zeros(64, dtype=torch.uint8),
                 torch.ones(2, dtype=torch.float32),
                 torch.zeros(128, dtype=torch.uint8),
                 torch.ones(2, dtype=torch.float32),
                 None,
-                lr=1e-3, beta1=0.9, beta2=0.999, inv_bc1=1.0, bc1=1.0, inv_sqrt_bc2=1.0,
-                eps=1e-8, weight_decay=0.0, eco_ef_gain=0.0, eco_ef_cap=0.15, base_seed=1,
+                lr=1e-3,
+                beta1=0.9,
+                beta2=0.999,
+                inv_bc1=1.0,
+                bc1=1.0,
+                inv_sqrt_bc2=1.0,
+                eps=1e-8,
+                weight_decay=0.0,
+                eco_ef_gain=0.0,
+                eco_ef_cap=0.15,
+                base_seed=1,
             )
 
 
-def test_rt06_cpu_offload_zero_lr_and_xpu_probe_no_perm_latch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rt06_cpu_offload_zero_lr_and_xpu_probe_no_perm_latch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """RT-06: CPUOffloadZipSR lr=0.0 init parity & _triton_xpu_probe_ok re-probes after False."""
     p_ref = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
     p_off = nn.Parameter(p_ref.detach().clone())
@@ -319,7 +393,9 @@ def test_rt06_cpu_offload_zero_lr_and_xpu_probe_no_perm_latch(monkeypatch: pytes
     opt_off.step()
     assert opt_ref.state[p_ref]["step"] == 0
     assert opt_off.host_state[p_off]["step"] == 0
-    assert torch.equal(opt_off.host_state[p_off]["v_q"], torch.zeros_like(opt_off.host_state[p_off]["v_q"]))
+    assert torch.equal(
+        opt_off.host_state[p_off]["v_q"], torch.zeros_like(opt_off.host_state[p_off]["v_q"])
+    )
 
     # _triton_xpu_probe_ok re-probes when prior False and XPU becomes available.
     calls = {"n": 0}
@@ -349,6 +425,7 @@ def test_rt06_cpu_offload_zero_lr_and_xpu_probe_no_perm_latch(monkeypatch: pytes
 
 def test_rt07_verl_matches_build_zipsr_adamw_semantics() -> None:
     """RT-07: ZipSRVerlAdamW matches build_zipsr_adamw on embed/pos_embed/gate/gate_proj/lm_head."""
+
     class _MoEModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -364,9 +441,18 @@ def test_rt07_verl_matches_build_zipsr_adamw_semantics() -> None:
     m_verl = _MoEModel()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        b_opt = build_zipsr_adamw(m_build, lr=1e-4, weight_decay=0.1, emb_state_fp32=False, use_triton=False, create_step_controller=False).optimizer
+        b_opt = build_zipsr_adamw(
+            m_build,
+            lr=1e-4,
+            weight_decay=0.1,
+            emb_state_fp32=False,
+            use_triton=False,
+            create_step_controller=False,
+        ).optimizer
         tag_verl_model_for_zipsr(m_verl)
-        v_opt = ZipSRVerlAdamW(m_verl.parameters(), lr=1e-4, weight_decay=0.1, emb_state_fp32=False, use_triton=False)
+        v_opt = ZipSRVerlAdamW(
+            m_verl.parameters(), lr=1e-4, weight_decay=0.1, emb_state_fp32=False, use_triton=False
+        )
 
     def _sig(opt: ZipSRAdamW) -> dict[str, tuple[Any, ...]]:
         out: dict[str, tuple[Any, ...]] = {}
@@ -386,7 +472,7 @@ def test_rt07_verl_matches_build_zipsr_adamw_semantics() -> None:
     assert _sig(v_opt)["pos_embed"][0] == torch.float32
     assert _sig(v_opt)["lm_head.weight"][0] == torch.bfloat16
     assert _sig(v_opt)["lm_head.weight"][2] is False  # untied lm_head not embedding
-    assert _sig(v_opt)["lm_head.weight"][5] is True   # exempt from cautious
+    assert _sig(v_opt)["lm_head.weight"][5] is True  # exempt from cautious
     assert _sig(v_opt)["my_wte_adapter.weight"][2] is False  # no raw substring match
     assert _sig(v_opt)["mlp.gate.weight"][5] is True
     assert _sig(v_opt)["mlp.gate_proj.weight"][5] is False
@@ -394,11 +480,14 @@ def test_rt07_verl_matches_build_zipsr_adamw_semantics() -> None:
 
 def test_rt08_chunked_ce_zero_items_lora_dtensor_and_logit_scale() -> None:
     """RT-08: num_items=0 returns 0.0 (not NaN); LoRA/DTensor/logit_scale heads fail closed."""
+
     class _LM(nn.Module):
         def __init__(self, head: nn.Module, cfg: Any = None) -> None:
             super().__init__()
             self.model = lambda input_ids, **_kw: types.SimpleNamespace(
-                last_hidden_state=torch.randn(input_ids.shape[0], input_ids.shape[1], 16, requires_grad=True)
+                last_hidden_state=torch.randn(
+                    input_ids.shape[0], input_ids.shape[1], 16, requires_grad=True
+                )
             )
             self.lm_head = head
             if cfg is not None:
@@ -407,7 +496,9 @@ def test_rt08_chunked_ce_zero_items_lora_dtensor_and_logit_scale() -> None:
     m = _LM(nn.Linear(16, 32, bias=False))
     ids = torch.randint(0, 32, (2, 5))
     labels = torch.full_like(ids, -100)
-    loss = compute_chunked_ce_loss(m, {"input_ids": ids, "labels": labels}, num_items_in_batch=0, chunk_size=2)
+    loss = compute_chunked_ce_loss(
+        m, {"input_ids": ids, "labels": labels}, num_items_in_batch=0, chunk_size=2
+    )
     assert loss is not None and torch.isfinite(loss) and float(loss.item()) == 0.0
 
     # LoRA-wrapped lm_head fails closed
@@ -424,7 +515,12 @@ def test_rt08_chunked_ce_zero_items_lora_dtensor_and_logit_scale() -> None:
 
     # Non-unit logit_scale fails closed
     with pytest.warns(UserWarning, match="logit_scale"):
-        assert resolve_base_and_lm_head(_LM(nn.Linear(16, 32, bias=False), cfg=types.SimpleNamespace(logit_scale=2.0))) is None
+        assert (
+            resolve_base_and_lm_head(
+                _LM(nn.Linear(16, 32, bias=False), cfg=types.SimpleNamespace(logit_scale=2.0))
+            )
+            is None
+        )
 
     # DTensor lm_head.weight fails closed
     dt_head = nn.Linear(16, 32, bias=False)
@@ -443,13 +539,21 @@ def test_rt08_chunked_ce_zero_items_lora_dtensor_and_logit_scale() -> None:
 
     lm = _LoRAModel()
     with pytest.warns(UserWarning, match="autocast"):
-        build_zipsr_adamw(lm, mode="bf16_sr_noeco", cast_2d_to_bf16=True, use_triton=False, create_step_controller=False)
+        build_zipsr_adamw(
+            lm,
+            mode="bf16_sr_noeco",
+            cast_2d_to_bf16=True,
+            use_triton=False,
+            create_step_controller=False,
+        )
     assert lm.proj.lora_A.dtype == torch.float32
     assert lm.proj.lora_B.dtype == torch.float32
     assert lm.proj.weight.dtype == torch.bfloat16
 
 
-def test_rt09_causal_shift_guard_k0_grad_and_trl_class_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rt09_causal_shift_guard_k0_grad_and_trl_class_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """RT-09: k == seq_len raises ValueError; k=0 keeps requires_grad; trl classes cached."""
     h = torch.randn(2, 6, 16, requires_grad=True)
     head = nn.Linear(16, 32, bias=False)
@@ -458,7 +562,9 @@ def test_rt09_causal_shift_guard_k0_grad_and_trl_class_cache(monkeypatch: pytest
     with pytest.raises(ValueError, match="Causal shift"):
         chunked_per_token_logps_and_entropy(h, head, ids, logits_to_keep=6, shift_inputs=True)
 
-    lp0, ent0 = chunked_per_token_logps_and_entropy(h, head, ids, logits_to_keep=0, compute_entropy=True)
+    lp0, ent0 = chunked_per_token_logps_and_entropy(
+        h, head, ids, logits_to_keep=0, compute_entropy=True
+    )
     assert lp0.shape == (2, 0) and lp0.requires_grad is True
     assert ent0 is not None and ent0.shape == (2, 0) and ent0.requires_grad is True
 
@@ -466,7 +572,9 @@ def test_rt09_causal_shift_guard_k0_grad_and_trl_class_cache(monkeypatch: pytest
         chunked_per_token_logps_and_entropy(h, head.weight, ids, fsdp2_unshard=True)
 
     # Module accepted even when fsdp2_unshard=False
-    lp_m, _ = chunked_per_token_logps_and_entropy(h, head, ids, logits_to_keep=3, fsdp2_unshard=False)
+    lp_m, _ = chunked_per_token_logps_and_entropy(
+        h, head, ids, logits_to_keep=3, fsdp2_unshard=False
+    )
     assert lp_m.shape == (2, 3)
 
     class _StubGRPO:
@@ -485,7 +593,14 @@ def test_rt09_causal_shift_guard_k0_grad_and_trl_class_cache(monkeypatch: pytest
 
     grpo = make_zipsr_grpo_trainer_cls(_StubGRPO)(
         _FakeLLM(),
-        types.SimpleNamespace(learning_rate=1e-4, weight_decay=0.0, adam_beta1=0.9, adam_beta2=0.999, adam_epsilon=1e-8, gradient_accumulation_steps=1),
+        types.SimpleNamespace(
+            learning_rate=1e-4,
+            weight_decay=0.0,
+            adam_beta1=0.9,
+            adam_beta2=0.999,
+            adam_epsilon=1e-8,
+            gradient_accumulation_steps=1,
+        ),
         zipsr_config=ZipSRTRLConfig(chunk_size=2),
     )
     with pytest.raises(ValueError, match="strictly less than"):
@@ -505,7 +620,7 @@ def test_rt09_causal_shift_guard_k0_grad_and_trl_class_cache(monkeypatch: pytest
 
 def test_rt11_rt13_packaging_mixin_and_fsdp2_hardening() -> None:
     """RT-11 & RT-13/RT-10: version 0.1.3, org URLs, mixin safe default, Direction #3 graduated."""
-    assert zipsr_adamw.__version__ == "0.2.0"
+    assert zipsr_adamw.__version__ == "0.2.2"
     assert "FSDP2StepInBackwardController" in zipsr_adamw.__all__
     assert "ZeroSyncInBackwardClipper" in zipsr_adamw.__all__
     assert "FSDP2StepInBackwardController" in zdist.__all__

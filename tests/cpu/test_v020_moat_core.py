@@ -64,7 +64,7 @@ def test_host_polyak_ema_modes_swap_state_dict_and_dcp_stateful() -> None:
 
         m[0].weight.data.fill_(3.0)
         assert ema.update() is False  # skipped (call 1 % 2 != 0)
-        assert ema.update() is True   # applied (call 2 % 2 == 0): 0.5*1 + 0.5*3 = 2.0
+        assert ema.update() is True  # applied (call 2 % 2 == 0): 0.5*1 + 0.5*3 = 2.0
         assert torch.allclose(ema.get_shadow("0.weight"), torch.full((4, 8), 2.0))
 
         # swap_for_eval normal exit & exception rollback restore exact training weights.
@@ -103,7 +103,9 @@ def test_host_polyak_ema_modes_swap_state_dict_and_dcp_stateful() -> None:
     # 2. polyak_window (window_size=2): average of last 2 snapshots.
     mp = nn.Linear(4, 2, bias=False)
     mp.weight.data.fill_(0.0)
-    pw = HostPolyakEMA(mp, mode="polyak_window", window_size=2, update_every=1, async_cpu_thread=False)
+    pw = HostPolyakEMA(
+        mp, mode="polyak_window", window_size=2, update_every=1, async_cpu_thread=False
+    )
     try:
         for val in (2.0, 4.0, 10.0):
             mp.weight.data.fill_(val)
@@ -145,7 +147,13 @@ def test_triton_moe3d_3d_4d_tail_mask_scale_isolation_and_lazy_step() -> None:
     g3[0].fill_(1000.0)
     g3[1].fill_(0.1)
     updated = step_moe3d_cpu_ref(
-        p3, g3, st3, lr=1e-2, weight_decay=0.5, weight_mode=WEIGHT_MODE_BF16_SR_NOECO, lazy_expert_step=True
+        p3,
+        g3,
+        st3,
+        lr=1e-2,
+        weight_decay=0.5,
+        weight_mode=WEIGHT_MODE_BF16_SR_NOECO,
+        lazy_expert_step=True,
     )
     assert updated == 2
     assert torch.equal(p3[2:], p3_init[2:])  # 0.0 drift on cold experts even with wd=0.5!
@@ -155,7 +163,13 @@ def test_triton_moe3d_3d_4d_tail_mask_scale_isolation_and_lazy_step() -> None:
     p1_iso = nn.Parameter(p3_init[1:2].clone())
     st1_iso = init_moe3d_expert_state(p1_iso, weight_mode=WEIGHT_MODE_BF16_SR_NOECO)
     step_moe3d_cpu_ref(
-        p1_iso, g3[1:2].clone(), st1_iso, lr=1e-2, weight_decay=0.5, weight_mode=WEIGHT_MODE_BF16_SR_NOECO, lazy_expert_step=True
+        p1_iso,
+        g3[1:2].clone(),
+        st1_iso,
+        lr=1e-2,
+        weight_decay=0.5,
+        weight_mode=WEIGHT_MODE_BF16_SR_NOECO,
+        lazy_expert_step=True,
     )
     assert float(st3["m_scale"][0].max().item()) > 10.0 * float(st3["m_scale"][1].max().item())
     assert torch.allclose(st3["m_scale"][1], st1_iso["m_scale"][0], atol=1e-6, rtol=1e-6)
@@ -176,7 +190,14 @@ def test_triton_moe3d_3d_4d_tail_mask_scale_isolation_and_lazy_step() -> None:
         g4[0] = torch.randn_like(g4[0])
         g4[2] = torch.randn_like(g4[2])
         u = step_moe3d_cpu_ref(
-            p4, g4, st4, lr=1e-2, weight_decay=0.2, eco_ef_gain=0.5, weight_mode=wmode, lazy_expert_step=True
+            p4,
+            g4,
+            st4,
+            lr=1e-2,
+            weight_decay=0.2,
+            eco_ef_gain=0.5,
+            weight_mode=wmode,
+            lazy_expert_step=True,
         )
         assert u == 2
         assert torch.equal(p4[1], p4_init[1])
@@ -184,13 +205,27 @@ def test_triton_moe3d_3d_4d_tail_mask_scale_isolation_and_lazy_step() -> None:
         assert torch.isfinite(p4).all()
 
     # Per-expert bc1_e/bc2_e parity via ZipSRAdamW(expert_chunked_3d=True, lazy_expert_step=True).
-    p_moe = nn.Parameter(torch.randn(4, 32, 32, dtype=torch.bfloat16))  # numel=4096 -> quantized 4-bit
+    p_moe = nn.Parameter(
+        torch.randn(4, 32, 32, dtype=torch.bfloat16)
+    )  # numel=4096 -> quantized 4-bit
     p_moe_ref = nn.Parameter(p_moe.detach().clone())
     opt_moe = ZipSRAdamW(
-        [p_moe], lr=1e-2, weight_decay=0.1, use_triton=False, expert_chunked_3d=True, lazy_expert_step=True, warn_untagged_params=False
+        [p_moe],
+        lr=1e-2,
+        weight_decay=0.1,
+        use_triton=False,
+        expert_chunked_3d=True,
+        lazy_expert_step=True,
+        warn_untagged_params=False,
     )
     opt_ref = ZipSRAdamW(
-        [p_moe_ref], lr=1e-2, weight_decay=0.1, use_triton=False, expert_chunked_3d=True, lazy_expert_step=True, warn_untagged_params=False
+        [p_moe_ref],
+        lr=1e-2,
+        weight_decay=0.1,
+        use_triton=False,
+        expert_chunked_3d=True,
+        lazy_expert_step=True,
+        warn_untagged_params=False,
     )
     g_ref_last: torch.Tensor | None = None
     for step_i in range(3):
@@ -213,7 +248,13 @@ def test_triton_moe3d_3d_4d_tail_mask_scale_isolation_and_lazy_step() -> None:
     # Verify ZipSRAdamW state_dict roundtrip accepts MoE3D shapes + expert_steps.
     sd = opt_moe.state_dict()
     opt_reload = ZipSRAdamW(
-        [p_moe_ref], lr=1e-2, weight_decay=0.1, use_triton=False, expert_chunked_3d=True, lazy_expert_step=True, warn_untagged_params=False
+        [p_moe_ref],
+        lr=1e-2,
+        weight_decay=0.1,
+        use_triton=False,
+        expert_chunked_3d=True,
+        lazy_expert_step=True,
+        warn_untagged_params=False,
     )
     opt_reload.load_state_dict(sd)
     assert opt_reload.state[p_moe_ref]["expert_steps"].tolist() == [3, 1, 0, 0]
@@ -316,7 +357,9 @@ def test_sm120_moe3d_tail_0x77_expert_id_map_and_ema_scratch_reuse() -> None:
     assert torch.equal(st_sub["v_q"][0], st_full["v_q"][3])
 
     # Change 4: HostPolyakEMA reuses one preallocated CPU FP32 scratch buffer across BF16 updates.
-    m_bf16 = nn.Sequential(nn.Linear(32, 16, bias=False), nn.Linear(16, 64, bias=False)).to(dtype=torch.bfloat16)
+    m_bf16 = nn.Sequential(nn.Linear(32, 16, bias=False), nn.Linear(16, 64, bias=False)).to(
+        dtype=torch.bfloat16
+    )
     m_bf16[0].weight.data.fill_(0.0)
     m_bf16[1].weight.data.fill_(0.0)
     ema = HostPolyakEMA(m_bf16, decay=0.5, mode="ema", update_every=1, async_cpu_thread=False)
@@ -341,9 +384,17 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
     moe = nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))
     moe_init = moe.detach().clone()
     base = ZipSRAdamW(
-        [moe], lr=1e-2, weight_decay=0.2, use_triton=False, expert_chunked_3d=True, lazy_expert_step=True, warn_untagged_params=False
+        [moe],
+        lr=1e-2,
+        weight_decay=0.2,
+        use_triton=False,
+        expert_chunked_3d=True,
+        lazy_expert_step=True,
+        warn_untagged_params=False,
     )
-    pager = ExpertPagedZipSR(base, page_mode="states_only", pin_memory=False, lazy_skip_cold_experts=True)
+    pager = ExpertPagedZipSR(
+        base, page_mode="states_only", pin_memory=False, lazy_skip_cold_experts=True
+    )
     g = torch.zeros_like(moe)
     g[0] = torch.randn_like(g[0])
     g[2] = torch.randn_like(g[2])
@@ -376,7 +427,12 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
 
     # Unimplemented modes fail closed with NotImplementedError; weights_and_states (BF16) is enabled in v0.2.0.dev7.
     _ws_pager = ExpertPagedZipSR(
-        ZipSRAdamW([nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))], warn_untagged_params=False, use_triton=False, expert_chunked_3d=True),
+        ZipSRAdamW(
+            [nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))],
+            warn_untagged_params=False,
+            use_triton=False,
+            expert_chunked_3d=True,
+        ),
         page_mode="weights_and_states",
         defer_hook_attach=True,
         pin_memory=False,
@@ -384,13 +440,21 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
     assert _ws_pager.page_mode == "weights_and_states"
     with pytest.raises(NotImplementedError, match="BF16 cold weights"):
         ExpertPagedZipSR(
-            ZipSRAdamW([nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))], warn_untagged_params=False, use_triton=False),
+            ZipSRAdamW(
+                [nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))],
+                warn_untagged_params=False,
+                use_triton=False,
+            ),
             page_mode="weights_and_states",
             cold_weight_dtype="fp8_e4m3",
         )
     with pytest.raises(NotImplementedError, match="nvme_spill_dir"):
         ExpertPagedZipSR(
-            ZipSRAdamW([nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))], warn_untagged_params=False, use_triton=False),
+            ZipSRAdamW(
+                [nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))],
+                warn_untagged_params=False,
+                use_triton=False,
+            ),
             page_mode="states_only",
             nvme_spill_dir="/tmp/unimplemented_nvme_spill",
         )
@@ -398,7 +462,11 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
     # Fail-closed MemoryError when states_only persistent bytes > budget and nvme_spill_dir is None.
     with pytest.raises(MemoryError, match="nvme_spill_dir"):
         ExpertPagedZipSR(
-            ZipSRAdamW([nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))], warn_untagged_params=False, use_triton=False),
+            ZipSRAdamW(
+                [nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))],
+                warn_untagged_params=False,
+                use_triton=False,
+            ),
             page_mode="states_only",
             host_ram_budget_gb=1e-6,
             nvme_spill_dir=None,
@@ -406,7 +474,7 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
 
 
 def test_rt12_fixes_and_public_graduation() -> None:
-    assert zipsr_adamw.__version__ == "0.2.0"
+    assert zipsr_adamw.__version__ == "0.2.2"
     for sym in (
         "HostPolyakEMA",
         "ExpertPagedZipSR",
@@ -416,12 +484,20 @@ def test_rt12_fixes_and_public_graduation() -> None:
         "validate_or_rescale_ema_norm_for_world_size",
     ):
         assert sym in zipsr_adamw.__all__, f"Missing public export: {sym}"
-    assert FSDP2StepInBackwardController in (zipsr_adamw.FSDP2StepInBackwardController, zdist.FSDP2StepInBackwardController)
-    assert ZeroSyncInBackwardClipper in (zipsr_adamw.ZeroSyncInBackwardClipper, zdist.ZeroSyncInBackwardClipper)
+    assert FSDP2StepInBackwardController in (
+        zipsr_adamw.FSDP2StepInBackwardController,
+        zdist.FSDP2StepInBackwardController,
+    )
+    assert ZeroSyncInBackwardClipper in (
+        zipsr_adamw.ZeroSyncInBackwardClipper,
+        zdist.ZeroSyncInBackwardClipper,
+    )
 
     # RT-12 #1: step_with_probe subclass byte accounting includes ema_grad_norm (4B) + ema_norm_step (8B) = 12B.
     p = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
-    opt = ZipSRAdamW([p], lr=1e-3, state_format="subclass", use_triton=False, warn_untagged_params=False)
+    opt = ZipSRAdamW(
+        [p], lr=1e-3, state_format="subclass", use_triton=False, warn_untagged_params=False
+    )
     p.grad = torch.randn_like(p)
     probe_no_ema = opt.step_with_probe()
     opt.state[p]["ema_grad_norm"] = torch.tensor(1.5, dtype=torch.float32)
@@ -437,17 +513,23 @@ def test_rt12_fixes_and_public_graduation() -> None:
     assert opt.state[p]["ema_norm_step"].dtype is torch.int64
 
     sd_bad_dt = copy.deepcopy(sd_ok)
-    next(iter(sd_bad_dt["state"].values()))["ema_grad_norm"] = torch.tensor(1.0, dtype=torch.float16)
+    next(iter(sd_bad_dt["state"].values()))["ema_grad_norm"] = torch.tensor(
+        1.0, dtype=torch.float16
+    )
     with pytest.raises(ValueError, match="dtype mismatch"):
         opt.load_state_dict(sd_bad_dt)
 
     sd_bad_step_dt = copy.deepcopy(sd_ok)
-    next(iter(sd_bad_step_dt["state"].values()))["ema_norm_step"] = torch.tensor(1, dtype=torch.int32)
+    next(iter(sd_bad_step_dt["state"].values()))["ema_norm_step"] = torch.tensor(
+        1, dtype=torch.int32
+    )
     with pytest.raises(ValueError, match="dtype mismatch"):
         opt.load_state_dict(sd_bad_step_dt)
 
     sd_bad_ndim = copy.deepcopy(sd_ok)
-    next(iter(sd_bad_ndim["state"].values()))["ema_grad_norm"] = torch.tensor([1.0], dtype=torch.float32)
+    next(iter(sd_bad_ndim["state"].values()))["ema_grad_norm"] = torch.tensor(
+        [1.0], dtype=torch.float32
+    )
     with pytest.raises(ValueError, match="0-D"):
         opt.load_state_dict(sd_bad_ndim)
 
@@ -455,11 +537,19 @@ def test_rt12_fixes_and_public_graduation() -> None:
     sd_ws = copy.deepcopy(sd_ok)
     sd_ws["zipsr_meta"]["ema_world_size"] = 4
     with pytest.raises(ValueError, match="world_size mismatch"):
-        validate_or_rescale_ema_norm_for_world_size(copy.deepcopy(sd_ws), target_world_size=1, mode="raise")
-    sd_rescaled = validate_or_rescale_ema_norm_for_world_size(copy.deepcopy(sd_ws), target_world_size=1, mode="rescale")
-    assert float(next(iter(sd_rescaled["state"].values()))["ema_grad_norm"].item()) == pytest.approx(3.0, rel=1e-6)
+        validate_or_rescale_ema_norm_for_world_size(
+            copy.deepcopy(sd_ws), target_world_size=1, mode="raise"
+        )
+    sd_rescaled = validate_or_rescale_ema_norm_for_world_size(
+        copy.deepcopy(sd_ws), target_world_size=1, mode="rescale"
+    )
+    assert float(
+        next(iter(sd_rescaled["state"].values()))["ema_grad_norm"].item()
+    ) == pytest.approx(3.0, rel=1e-6)
     assert sd_rescaled["zipsr_meta"]["ema_world_size"] == 1
-    sd_reset = validate_or_rescale_ema_norm_for_world_size(copy.deepcopy(sd_ws), target_world_size=1, mode="reset")
+    sd_reset = validate_or_rescale_ema_norm_for_world_size(
+        copy.deepcopy(sd_ws), target_world_size=1, mode="reset"
+    )
     assert "ema_grad_norm" not in next(iter(sd_reset["state"].values()))
 
     with (
@@ -532,7 +622,9 @@ def test_v020dev3_real_2026_moe_grouping_f01_f05() -> None:
             self.self_attn = nn.Module()
             self.self_attn.q_gate_proj = nn.Linear(16, 32, bias=False)
 
-    def _group_map(q_groups: list[dict[str, object]], f_groups: list[dict[str, object]]) -> dict[str, dict[str, object]]:
+    def _group_map(
+        q_groups: list[dict[str, object]], f_groups: list[dict[str, object]]
+    ) -> dict[str, dict[str, object]]:
         out: dict[str, dict[str, object]] = {}
         for grp in q_groups + f_groups:
             names = grp["param_names"]
@@ -568,7 +660,13 @@ def test_v020dev3_real_2026_moe_grouping_f01_f05() -> None:
     # Also verify bare untagged conv1d [8192,1,4] & 5D [1152,3,2,16,16] rejected even with expert_chunked_3d=True.
     bare_conv = nn.Parameter(torch.zeros(8192, 1, 4, dtype=torch.bfloat16))
     bare_5d = nn.Parameter(torch.zeros(1152, 3, 2, 16, 16, dtype=torch.bfloat16))
-    bare_opt = ZipSRAdamW([bare_conv, bare_5d], lr=1e-3, use_triton=False, expert_chunked_3d=True, warn_untagged_params=False)
+    bare_opt = ZipSRAdamW(
+        [bare_conv, bare_5d],
+        lr=1e-3,
+        use_triton=False,
+        expert_chunked_3d=True,
+        warn_untagged_params=False,
+    )
     bare_pager = ExpertPagedZipSR(bare_opt, page_mode="states_only", pin_memory=False)
     assert bare_opt._should_use_moe3d(bare_conv, bare_opt.param_groups[0]) is False
     assert bare_opt._should_use_moe3d(bare_5d, bare_opt.param_groups[0]) is False
@@ -593,10 +691,13 @@ def test_v020dev3_real_2026_moe_grouping_f01_f05() -> None:
         assert pager._is_moe_grouped_param(p, grp) is True
 
     # Direct helper check on synthetic 3D position table with non-expert module.
-    assert is_moe_grouped_tensor(
-        "vision_tower.patch_embedder.position_embedding_table",
-        model.vision_tower.patch_embedder.position_embedding_table,
-    ) is False
+    assert (
+        is_moe_grouped_tensor(
+            "vision_tower.patch_embedder.position_embedding_table",
+            model.vision_tower.patch_embedder.position_embedding_table,
+        )
+        is False
+    )
 
     # F-02 + F-03 + F-04: cautious exemptions (incl. arbitrary nn.Embedding name).
     for ex_name in (

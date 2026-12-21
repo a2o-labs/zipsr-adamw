@@ -1,7 +1,5 @@
 # zipsr-adamw
 
-**[Docs & `llms.txt`](https://a2o-labs.github.io/zipsr-adamw/)** · **[Benchmarks](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks)** · **[PyPI](https://pypi.org/project/zipsr-adamw/)**
-
 Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`NF4` first moment + preconditioner-space `Dyn4` second moment with block-128 scaling), Triton v3 fused kernels for CUDA and ROCm, zero-graph-break chunked linear cross-entropy, and PyTorch distributed integrations.
 
 Licensed under Apache-2.0 (`requires-python>=3.10`, core runtime dependency: `torch>=2.4` only — no `numpy`, no `triton`, and no C++ extensions required for import or CPU execution).
@@ -78,7 +76,46 @@ pip install "zipsr-adamw[scaling]"
 
 > **ROCm & Intel XPU Warning**: On AMD ROCm systems, **do NOT** run `pip install "zipsr-adamw[triton]"`; PyPI `triton>=3.0` can overwrite `pytorch-triton-rocm`. Use the Triton wheel bundled with your ROCm PyTorch installation. On Intel XPU with PyTorch `>=2.10+xpu`, use `triton-xpu` from the PyTorch `/whl/xpu` index (not legacy `pytorch-triton-xpu`).
 
-## What's New in `v0.2.0` GA (`M2.1`–`M2.6`)
+## What's New in `v0.2.2` GA (`emb_state_mode="row_v_int8_m"` + `preset="rlvr"` + Hardening)
+
+> **Release Status (`v0.2.2` GA)**: Closes all `12/12` `redteam-v022-inc` audit items (`RT022-01..12`), all `5/5` live AMD RX 7800 XT defects caught on `v0.2.2.dev0`, and productizes **`emb_state_mode="row_v_int8_m"`** (alias `"row_v_fp32_m_int8"`) + one-line **`preset="rlvr"`** via the dedicated kernel `zipsr_adamw.kernels.triton_emb_rowv`. See `RELEASE_NOTES_v0.2.2.md` for full closure tables and details.
+> - **Low-memory RLVR embeddings (`emb_state_mode="row_v_int8_m"`)**: Row-level FP32 `v_row` (`4/d B/p`) + block-128 symmetric INT8 RTN `m` (`1.03125 B/p`) stored under collision-free Schema v2 keys (`v_row`, `m_q_i8`, `m_scale_i8`), optional backward-compatible `emb_state_mode` metadata, safe 64-bit indexing for `>2.14B`-elem vocab tables, and zero-`.item()` `step_ptr` + finite/positive `lr_scale` early-return guard.
+> - **One-line `preset="rlvr"`**: Available on `build_zipsr_adamw`, `ZipSRTRLConfig`, `build_verl_tier0_config`, and `ZipSRVerlAdamW` (`mode="bf16_int8_kahan"`, `use_cautious=False`, `emb_state_mode="row_v_int8_m"`, overridable per argument).
+
+```python
+from zipsr_adamw import build_zipsr_adamw
+
+bundle = build_zipsr_adamw(model, preset="rlvr", lr=5e-6)
+```
+
+### Verified `google/gemma-4-E2B-it` 7-Arm Matched-Seed RLVR (GRPO)
+
+Measured on **NVIDIA RTX PRO 6000 Blackwell Server Edition** (`torch 2.14.1+cu130`, `seed=42`, `40` steps, `G=4`, `lr=5e-6`, `beta_kl=0.01`, `GSM8K dev_100` base `64%`, `2,751,463,424` detached embedding params, `softcap=30.0`, `nf=0`):
+
+| Optimizer Arm | GSM8K `dev_100` | Δ pp | Reward (`f10→l10`) | Opt GiB | Emb B/p | Eff B/p | Total Resv GiB | `opt_ms` | `w_dL2` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `fp32_adamw_fused` | **89%** | +25 | `0.3312 → 0.6813` | `34.486` | `8.000` | `12.000` | `93.746` | `89.79` | `1.426` |
+| `zipsr_kahan_emb_rowv_m8_nocaut` (**`preset="rlvr"`**) | **85%** | +21 | `0.3125 → 0.5750` | **`6.252`** (`5.52×`) | **`1.032`** | `4.639` | `68.725` (`-25.02`) | **`48.39`** (`1.86×`) | `1.106` |
+| `zipsr_kahan_v030` | `83%` | +19 | `0.3063 → 0.4000` | `6.330` | `1.063` | `4.657` | `74.582` | `45.55` | `1.141` |
+| `zipsr_kahan_emb_rowv_m8` | `82%` | +18 | `0.3187 → 0.4375` | `6.252` | `1.032` | `4.639` | `66.750` | `50.33` | `1.172` |
+| `zipsr_sr_emb_rowv_m8` | `80%` | +16 | `0.3312 → 0.5750` | `4.504` | `1.032` | `4.234` | `60.639` | `47.50` | `3.587` |
+| `zipsr_adamw_v030` | `80%` | +16 | `0.2812 → 0.5062` | `4.582` | `1.063` | `4.252` | `73.273` | `42.61` | `3.539` |
+| `bf16_rtn_adamw` | `74%` | +10 | `0.2875 → 0.3500` | `34.486` | `8.000` | `10.000` | `71.168` | `225.10` | `0.246` |
+
+## Prior Release: `v0.2.1` GA (`Stage 0` + Single-Node/2-Rank `M3.1`–`M3.4` Preview)
+
+> **Release Status (`v0.2.1` GA)**: Relabeled from `0.3.0.dev4` / `0.3.0rc1` receipt provenance after closing all `10/10` `redteam-v021` blockers (`RT021-01..10`). Ships `Stage 0` + experimental single-node/2-rank-certified `M3.1`–`M3.4` preview APIs + Gemma-4 RLVR + 124M `Emb32` benchmarks; reserves `v0.3.0` for multi-node 16–32 GPU IB NDR (`3.2 Tbps`) / RoCE `M3.5` validation. See `RELEASE_NOTES_v0.2.1.md` for full tables and provenance notes.
+> - **`Stage 0` (`RT20-20`)**: Unified `_dtensor.py`, modular `optim.py` (`843 L`) / `kernels/triton_v3.py` (`732 L`), single-source calculator (`zipsr-calc --check-html-sync`).
+> - **`M3.1` Preview (`triton_fp8_epilogue.py`, `integrations/fp8_cache.py`)**: Single-pass BF16-SR + FP8/MXFP8 epilogue cache (`mxfp8_ue8m0_rowwise`/`dual`, `fp8_rowwise`/`tensorwise`), `torchao` `RCEIL` bit-exact (`0 mm`), `delayed_scale_deq_max=2000.0`, `lm_head` excluded, single-GPU fail-closed (`allow_shadow_cache=True` opt-in).
+> - **`M3.2` Preview (`distributed/async_dcp.py`)**: Non-blocking pinned-slab Async DCP, persistent per-device `d2h_stream`, H2 fence on `step()` & `step_single_param()`, dedicated `gloo` `_ckpt_pg`, and `ema_grad_norm`-safe `N → N-k` elastic shrink (incl. 2D TP `Shard(1)`).
+> - **`M3.3` Preview (`distributed/mesh4d.py`, `distributed/replica_patrol.py`)**: 4D `[E,2,F,D]` MoE, collective-safe `clip_grad_norm_4d_mesh`, and `HSDPReplicaHashPatrol` (`SplitMix64` XOR, `dp_rep_src0=None`, FP8 invalidation).
+> - **`M3.4` Preview (`monitor.py`, `kernels/triton_moe3d.py`)**: Zero-sync `8 KB` GPU ring `ZipSRMonitor` + `triton_moe3d` `capturable=True` `custom_op` (200-step CUDAGraph & HIPGraph PASS).
+> - **RLVR & Tail-Averaging**: `chunked_per_token_logps_and_entropy(..., logit_softcapping=...)` and `HostPolyakEMA(..., restore_row_rms=False)`.
+> - **Gemma-4-E2B-it 4-Arm RLVR (GSM8K `dev_100`, base `64.0%`)**: `fp32_adamw_fused` `89.0%` (`12.0 B/p`, `89.8 ms`), **`zipsr_kahan` `83.0%` (`4.657 B/p`, `45.6 ms` = `1.97×`, `w_dL2 3.10×` lower than SR)**, `zipsr_sr` `80.0%` (`4.252 B/p`, `42.6 ms` = `2.11×`), `bf16_rtn` `74.0%` (`10.0 B/p`, `98.8%` weights frozen).
+> - **RX 7800 XT Default `Emb32` `opt.step()`**: **`3.71 ms` vs `8.75 ms` (`2.359×`)**, `0.89` vs `2.05 GiB`.
+> - **124M From-Scratch `Emb32=True` 4k (`2.10B` tok, G4 SM120, `emb_state_fp32=False`)**: `raw` `val=3.5221 / LAMBADA PPL=140.31` → `ema99_rmst_fp32` **`val=3.5102 / PPL=128.80`** → `polyak_rmst_fp32` **`PPL=125.81 (-14.49 PPL, -4.36 from RMS-T alone)`** (`0 B` GPU VRAM, `0` nonfinite; honestly remains above legacy L4 4k raw `3.514691 / 118.7234` + RX 7800 XT tail-500s `HostPolyakEMA` resume `3.507267 / 115.1476` & FP32 `109.22` with 4-bit embedding moments).
+
+## Prior Release: `v0.2.0` GA (`M2.1`–`M2.6`)
 
 > **Release Status (`v0.2.0` GA)**: Built cleanly on top of `v0.1.3` GA. Adds:
 > - **`M2.6` (`LayerPagedZipSR` + `ZipSRHostOptimizer` MegaTrain Orthogonal Plugin)**: `src/zipsr_adamw/distributed/layer_pager.py` (`estimate_megatrain_vs_zipsr_host_ram()` + `LayerPagedZipSR` streaming transformer layers from 4KB-aligned host slabs with deferred updates, `use_reentrant=False|True` checkpointing, eval safety, `assign=True` & DDP guards) and duck-typed `src/zipsr_adamw/integrations/megatrain.py` (`ZipSRHostOptimizer` + `attach_zipsr_to_megatrain()` replacing `12.0 B/p` FP32 CPU master + AdamW with `3.0625 B/p` masterless BF16 + 4-bit host state, turning `176 GB` host RAM from `14B OOM` into `50B+`; zero eager `infinity`/`megatrain` deps). See `docs/upstream_prs/megatrain_pr.md`.
@@ -165,11 +202,11 @@ optimizer.step()
 optimizer.zero_grad(set_to_none=True)
 ```
 
-## Known Limitations (`0.2.0`)
+## Known Limitations (`0.2.2`)
 
 - When `promote_embeddings=True` / `promote_norms=True` is combined with `cast_2d_to_bf16=True`, run forward passes under `torch.amp.autocast(..., dtype=torch.bfloat16)` (or pass `cast_2d_to_bf16=False`) to avoid FP32-embedding into BF16-linear dtype mismatches.
-- `ExpertPagedZipSR` supports both `page_mode="states_only"` and `page_mode="weights_and_states"` (BF16 cold weights preserving exact `theta_t == q_t` masterless SR, optional spare-VRAM LRU cache, and `grad_accum`-amortized sparse paging) with host RAM budget enforcement; `nvme_spill_dir` and `cold_weight_dtype="fp8_e4m3"` fail closed with `NotImplementedError`.
-- Grouped 3D/4D MoE Triton kernels (`launch_zipsr_moe3d_step`) do not yet support `capturable=True` or Tensor `lr` (fail closed with `ValueError`); use `lr_scale` for lagged clipping / NaN fusing.
+- `ExpertPagedZipSR` supports both `page_mode="states_only"` and `page_mode="weights_and_states"` (BF16 cold weights preserving exact `theta_t == q_t` masterless SR, optional spare-VRAM LRU cache, and `grad_accum`-amortized sparse paging) with host RAM budget enforcement. `cold_weight_dtype="fp8_e4m3"` is intentionally blocked as a masterless-SR safety guardrail (to accelerate FP8/MXFP8 GEMMs without corrupting BF16 SR masterless updates, use the `M3.1` single-pass read-only epilogue cache in `zipsr_adamw.integrations.fp8_cache`). `nvme_spill_dir` is an explicit low-priority non-goal (`3.0625 B/p` already fits `50B` models in `143.8 GiB` RAM and `Qwen3-30B-A3B` in `93.5 GB`).
+- When using `M3.1` `mxfp8_ue8m0_*` epilogue modes alongside `torchao 0.10.0`, note that `torchao`'s `to_mx` defaults to `ScaleCalculationMode.FLOOR` whereas `mxfp8_ue8m0_*` follows OCP `RCEIL` power-of-two scaling; single-GPU non-`WeightWithDynamicFloat8CastTensor` `Float8Linear`/`MXLinear` modules fail closed unless `allow_shadow_cache=True` is passed explicitly, and `attach_te_fp8_epilogue` supports exact per-step block-scaled `mxfp8_ue8m0_rowwise` / `mxfp8_ue8m0_dual` modes.
 - Live hardware verification on Intel XPU (`torch.xpu` + `triton-xpu`) and AMD CDNA3 (`gfx942`/`gfx950`) awaits external hardware windows.
 - `ZipsrEmb32StepController(..., step_in_backward=True)` auto-installs backward hooks, flushes leftover microstep grads in `controller.step()`, and requires `controller.step()` between final microsteps. It rejects `DDP` / multi-rank non-DTensor models, `DTensor` sharded parameters (use `FSDP2StepInBackwardController` for FSDP2), `DDPTransientFP32GradController` hooks, and `GradScaler`. Synchronous global `max_grad_norm` is incompatible with `step_in_backward=True`; pass `lagged_global_clip=True` with `max_grad_norm > 0` for single-GPU zero-host-sync lagged-step global norm clipping.
 - `fsdp2_unshard=True` in `chunked_linear_cross_entropy` and `chunked_per_token_logps_and_entropy` defers resharding until post-backward when `torch.is_grad_enabled()`. For multi-call loss+logps sharing one unshard/reshard, use `ZipSRFSDP2LMHead.unsharded_context()`.
@@ -178,35 +215,6 @@ optimizer.zero_grad(set_to_none=True)
 - `use_transient_fp32_grad="auto"` activates transient FP32 gradient accumulation only when `grad_accum >= 5`; for sensitive SFT/RLVR `ga=2..4` microbatching (avoiding BF16 in-place accumulation drift), explicitly pass `transient_fp32_min_grad_accum=2` or `use_transient_fp32_grad=True`. `scale_grads_by_inv_ga` defaults to `False` (expecting pre-divided `(loss / grad_accum).backward()`); `ZipsrEmb32StepController` emits a one-time first-step `UserWarning` confirming the active scaling contract whenever `grad_accum > 1` with transient FP32 accumulation enabled.
 - `ZipSRAdamW(model)` and `ZipSRAdamW(model.named_parameters())` auto-apply Emb32/LN32 and cautious-exemption grouping without mutating parameter dtypes in-place; raw multi-tensor `ZipSRAdamW(model.parameters())` calls emit a one-time `UserWarning` unless `warn_untagged_params=False`.
 - Single-GPU `ZipsrEmb32StepController(..., step_in_backward=True, max_grad_norm=1.0, lagged_global_clip=True)` enables zero-host-sync lagged-step global norm clipping (optional `lagged_clip_ema_beta`), reusing the Triton `lr_scale_t` kernel path without eager fallback.
-
-## Optimizer Comparison
-
-| Optimizer | Weight Precision | 2D Matrix Persistent Bytes/Param | Core Runtime Deps | Native ROCm Triton v3 | FSDP2 / DTensor / DCP |
-| :--- | :---: | :---: | :--- | :---: | :---: |
-| `torch.optim.AdamW(fused=True)` | FP32 (or BF16+FP32 master) | `12.0`–`16.0` B/p (FP32 master + m + v) | PyTorch | PyTorch built-in | Yes |
-| `bitsandbytes` 8-bit AdamW | FP32/BF16 | `~6.0`–`10.0` B/p (depends on master weights) | PyTorch + native CUDA/ROCm lib | Varies by build | Partial |
-| **`zipsr-adamw` (`bf16_sr_noeco`)** | **Masterless BF16 (SR)** | **`3.0625` B/p** (`2.0 + 0.5 + 0.5 + 0.0625`) | **`torch>=2.4` only** | **Yes (`gfx1101` verified `2.523x`)** | **Yes (`2->1` resharding)** |
-
-Verified pure-default AMD Radeon RX 7800 XT (`gfx1101`, ROCm `6.4`, PyTorch `2.9.1+rocm6.4`, Triton `3.5.1`, `warmup=20`, `iters=50`): `GPT2_124M_equiv` (`124.4M` params) runs in **`3.5879 ms`** vs `9.0507 ms` `AdamW(fused=True)` (**`2.523x` speedup**, live alloc `0.7519` vs `1.8573 GiB`), and `ModernLlama_125M_equiv` (`134.1M` params) runs in **`3.8936 ms`** vs `9.3641 ms` (**`2.405x` speedup**, live alloc `0.7433` vs `2.0035 GiB`) with `waves_per_eu=2`, `blocks_per_program_mt=4`, and `0` register spills. Verified raw telemetry JSONs are published at [lngel/zipsr-adamw-benchmarks](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks).
-
-## FAQ
-
-1. **How does `zipsr-adamw` reduce AdamW memory to `3.0625` B/p without FP32 master weights?**
-   On large 2D BF16 weight matrices, `bf16_sr_noeco` keeps `2.0 B/p` BF16 weights updated with unbiased 64-bit Philox stochastic rounding, `0.5 B/p` packed `NF4` first moment (`m`), `0.5 B/p` packed preconditioner-space `Dyn4` second moment (`v`), and `0.0625 B/p` FP32 block-128 scales (`3.0625 B/p` total persistent state).
-2. **Does `zipsr-adamw` run natively on AMD ROCm GPUs?**
-   Yes. Its Triton v3 kernels target both CUDA and AMD ROCm natively with architecture-aware `BackendProfile` defaults (verified on RX 7800 XT `gfx1101`, ROCm `6.4`, `0` VGPR/SGPR spills). On ROCm, keep the bundled `pytorch-triton-rocm` package instead of installing PyPI `zipsr-adamw[triton]`.
-3. **How do I install `zipsr-adamw` with CUDA vs ROCm vs CPU-only PyTorch?**
-   Run `pip install zipsr-adamw` for CPU/pure PyTorch (`torch>=2.4` only), `pip install "zipsr-adamw[triton]"` on NVIDIA CUDA, and avoid the `[triton]` extra on AMD ROCm. On Intel XPU (`PyTorch >= 2.10+xpu`), install `triton-xpu` from the PyTorch `/whl/xpu` index.
-4. **Is `zipsr-adamw` compatible with PyTorch `FSDP2`, `DTensor`, and `DCP`?**
-   Yes. `ZipSRState4Bit` wraps packed 4-bit moments for `DTensor` sharding and PyTorch Distributed Checkpoint (`DCP`), verified with `0.0` max diff on `2->1` resharding and uneven `[191, 128]` `full_tensor()` gathering across `2 x Tesla T4` NCCL.
-
-## Citation & Related Work
-
-See [CITATION.cff](./CITATION.cff) for software citation metadata. Related published A2O Labs papers on deterministic GPU replay and optimizer precision dynamics:
-
-- [arXiv:2610.38169](https://arxiv.org/abs/2610.38169) — Active-row deterministic embedding backward reduction replay
-- [arXiv:2610.40485](https://arxiv.org/abs/2610.40485) — Precision walls and Adam epsilon floor dynamics
-- [arXiv:2611.01868](https://arxiv.org/abs/2611.01868) — Power-law matrix sensing spectral dynamics
 
 ## Verification
 

@@ -22,6 +22,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from ._dtensor import unwrap_local as _unwrap_local
+
 DEFAULT_EXEMPT_CAUTIOUS_PATTERNS: tuple[str, ...] = (
     "lm_head",
     "embed_tokens",
@@ -85,7 +87,11 @@ def _is_conv_param_name(name: str, param: torch.Tensor) -> bool:
                 return False
             return True
         # Match Conv2d patch embeddings (`patch_embed.proj.weight`) identically across model and named_parameters().
-        if param.ndim >= 3 and parent == "proj" and ("patch_embed" in segs or "patch_embedder" in segs):
+        if (
+            param.ndim >= 3
+            and parent == "proj"
+            and ("patch_embed" in segs or "patch_embedder" in segs)
+        ):
             return True
     if param.ndim >= 3 and _name_matches_patterns(name, _CONV_NAME_TOKENS):
         return True
@@ -127,6 +133,15 @@ _MOE_GROUPED_PREFIXES: tuple[str, ...] = (
     "experts_",
 )
 
+_MOE_GROUPED_LEAF_TOKENS: frozenset[str] = frozenset(
+    {
+        "w13",
+        "w2",
+        "gate_up_proj",
+        "down_proj",
+    }
+)
+
 _NORM_CLASS_NAMES: frozenset[str] = frozenset(
     {
         "LayerNorm",
@@ -152,10 +167,12 @@ _EMBED_NAME_TOKENS: tuple[str, ...] = (
     "ngram_embedding",
     "position_embedding_table",
     "tok_embeddings",
+    "tok_emb",
     "word_embeddings",
     "position_embeddings",
     "token_embedding",
     "pos_embedding",
+    "pos_emb",
 )
 
 
@@ -187,10 +204,12 @@ _DIRECT_EMBED_PARAM_TOKENS: tuple[str, ...] = (
     "ngram_embedding",
     "position_embedding_table",
     "tok_embeddings",
+    "tok_emb",
     "word_embeddings",
     "position_embeddings",
     "token_embedding",
     "pos_embedding",
+    "pos_emb",
 )
 
 _NORM_NAME_TOKENS: tuple[str, ...] = (
@@ -246,10 +265,15 @@ def is_moe_grouped_tensor(
     *,
     block_size: int = 128,
 ) -> bool:
-    """Return True only for grouped 3D/4D MoE expert tensors (never conv/embed/vision tensors)."""
-    if param.ndim not in (3, 4):
+    """Return True only for grouped 3D/4D MoE expert tensors (never conv/embed/vision tensors).
+
+    For 4D `DTensor` shards (including `E_loc == 1` when `E == ep * edp_shard`), inspects the
+    local shard shape `(E_loc, 2, F, D)` via `_dtensor.unwrap_local`.
+    """
+    p_local = _unwrap_local(param)
+    if p_local.ndim not in (3, 4):
         return False
-    expert_numel = math.prod(param.shape[1:])
+    expert_numel = math.prod(int(d) for d in p_local.shape[1:])
     if expert_numel < int(block_size):
         return False
     if module is not None:
@@ -270,7 +294,10 @@ def is_moe_grouped_tensor(
     if _name_matches_patterns(name, _MOE_GROUPED_NAME_PATTERNS):
         return True
     segs = tuple(seg for seg in str(name).lower().split(".") if seg)
-    return any(seg.startswith(_MOE_GROUPED_PREFIXES) for seg in segs)
+    if any(seg.startswith(_MOE_GROUPED_PREFIXES) for seg in segs):
+        return True
+    # Match TorchTitan/HF fused grouped leaves (e.g. `layers.0.w13.weight`, `layers.0.w2.weight`).
+    return any(seg in _MOE_GROUPED_LEAF_TOKENS for seg in segs[-2:])
 
 
 def _is_norm_param_name(name: str) -> bool:
@@ -398,7 +425,9 @@ def promote_embeddings_and_norms_to_fp32(
                     if promote_dtypes and p.is_floating_point() and p.dtype != torch.float32:
                         p.data = p.data.to(dtype=torch.float32)
                     norm_ids.add(pid)
-        elif promote_embeddings and mod_name and _name_matches_patterns(mod_name, _EMBED_NAME_TOKENS):
+        elif (
+            promote_embeddings and mod_name and _name_matches_patterns(mod_name, _EMBED_NAME_TOKENS)
+        ):
             for p in module.parameters(recurse=False):
                 if not p.requires_grad:
                     continue
@@ -415,7 +444,9 @@ def promote_embeddings_and_norms_to_fp32(
             pid = id(p)
             if pid in seen:
                 continue
-            if promote_embeddings and _name_matches_patterns(param_name, _DIRECT_EMBED_PARAM_TOKENS):
+            if promote_embeddings and _name_matches_patterns(
+                param_name, _DIRECT_EMBED_PARAM_TOKENS
+            ):
                 seen.add(pid)
                 if promote_dtypes and p.is_floating_point() and p.dtype != torch.float32:
                     p.data = p.data.to(dtype=torch.float32)
@@ -450,9 +481,15 @@ def _build_groups_from_named_params(
     conv_ids: set[int] | None = None,
     moe_grouped_ids: dict[int, bool] | None = None,
     block_size: int = 128,
+    emb_state_mode: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    from .kernels.triton_emb_rowv import normalize_emb_state_mode
+
+    canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(
+        emb_state_mode, emb_state_fp32=emb_state_fp32
+    )
     buckets: dict[
-        tuple[bool, bool, bool, bool, bool, bool, bool],
+        tuple[bool, bool, bool, bool, bool, bool, bool, bool],
         tuple[list[torch.Tensor], list[str]],
     ] = {}
     seen_ids: set[int] = set()
@@ -473,14 +510,33 @@ def _build_groups_from_named_params(
             or (mod is not None and isinstance(mod, _CONV_MODULES))
             or _is_conv_param_name(name, p)
         )
-        is_exempt = is_emb or is_conv or is_ssm or (pid in exempt_ids) or _name_matches_exempt_cautious(name, pats)
+        is_exempt = (
+            is_emb
+            or is_conv
+            or is_ssm
+            or (pid in exempt_ids)
+            or _name_matches_exempt_cautious(name, pats)
+        )
         if moe_grouped_ids is not None and pid in moe_grouped_ids:
-            is_moe_grouped = bool(moe_grouped_ids[pid]) and (not is_emb) and (not is_norm) and (not is_conv)
-        else:
-            is_moe_grouped = (not is_emb) and (not is_norm) and (not is_conv) and is_moe_grouped_tensor(
-                str(name), p, mod, block_size=block_size
+            is_moe_grouped = (
+                bool(moe_grouped_ids[pid]) and (not is_emb) and (not is_norm) and (not is_conv)
             )
-        is_fp32_state = bool(is_norm or is_conv or is_ssm or (p.ndim < 2) or (is_emb and emb_state_fp32))
+        else:
+            is_moe_grouped = (
+                (not is_emb)
+                and (not is_norm)
+                and (not is_conv)
+                and is_moe_grouped_tensor(str(name), p, mod, block_size=block_size)
+            )
+        is_emb_rowv = bool(is_emb and canon_emb_mode == "row_v_int8_m" and p.ndim >= 2)
+        is_fp32_state = bool(
+            is_norm
+            or is_conv
+            or is_ssm
+            or (p.ndim < 2)
+            or (is_emb and eff_emb_fp32)
+            or (is_emb and canon_emb_mode == "row_v_int8_m" and p.ndim < 2)
+        )
         is_1d_or_bias = p.ndim < 2 or name.endswith(".bias")
         use_decay = (not is_norm) and (not is_ssm) and (not (no_decay_1d and is_1d_or_bias))
         is_fp32_grp = is_emb or is_norm or is_ssm
@@ -497,6 +553,7 @@ def _build_groups_from_named_params(
             is_exempt,
             is_fp32_state,
             is_moe_grouped,
+            is_emb_rowv,
         )
         if key not in buckets:
             buckets[key] = ([], [])
@@ -516,6 +573,7 @@ def _build_groups_from_named_params(
         is_exempt,
         is_fp32_state,
         is_moe_grouped,
+        is_emb_rowv,
     ), (params, names) in buckets.items():
         if not params:
             continue
@@ -532,6 +590,8 @@ def _build_groups_from_named_params(
             "cautious_exempt": bool(is_exempt),
             "is_moe_grouped": bool(is_moe_grouped),
         }
+        if is_emb_rowv:
+            grp["emb_row_v_int8_m"] = True
         if is_fp32_grp:
             fp32_groups.append(grp)
         else:
@@ -550,6 +610,7 @@ def split_zipsr_named_params(
     promote_embeddings: bool = True,
     promote_norms: bool = True,
     emb_state_fp32: bool = False,
+    emb_state_mode: str | None = None,
     exempt_cautious_patterns: Sequence[str] | None = None,
     no_decay_1d: bool = True,
     block_size: int = 128,
@@ -591,6 +652,7 @@ def split_zipsr_named_params(
         betas=betas,
         eps=eps,
         emb_state_fp32=emb_state_fp32,
+        emb_state_mode=emb_state_mode,
         pats=pats,
         no_decay_1d=no_decay_1d,
         block_size=block_size,
@@ -609,6 +671,7 @@ def split_zipsr_param_groups(
     promote_norms: bool = True,
     promote_dtypes: bool = True,
     emb_state_fp32: bool = False,
+    emb_state_mode: str | None = None,
     exempt_cautious_patterns: Sequence[str] | None = None,
     no_decay_1d: bool = True,
     block_size: int = 128,
@@ -657,6 +720,7 @@ def split_zipsr_param_groups(
         betas=betas,
         eps=eps,
         emb_state_fp32=emb_state_fp32,
+        emb_state_mode=emb_state_mode,
         pats=pats,
         no_decay_1d=no_decay_1d,
         param_module_map=param_module_map,
