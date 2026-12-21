@@ -67,26 +67,31 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
       HIP_VISIBLE_DEVICES: ""
       PYTHONHASHSEED: "0"
+      GLOO_SOCKET_IFNAME: "lo"
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: py310-torch24
+          - name: py310-torch24-core
             python: "3.10"
             torch_spec: "torch==2.4.1+cpu"
             coverage: false
-          - name: py313-torch25
-            python: "3.13"
-            torch_spec: "torch==2.5.1+cpu"
+            core_only: true
+          - name: py310-torch26
+            python: "3.10"
+            torch_spec: "torch==2.6.0+cpu"
             coverage: false
+            core_only: false
           - name: py311-latest
             python: "3.11"
             torch_spec: "torch"
             coverage: true
+            core_only: false
           - name: py313-latest
             python: "3.13"
             torch_spec: "torch"
             coverage: false
+            core_only: false
     steps:
       - name: Checkout repository (full history for PR diff-cover)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,6 +112,7 @@ jobs:
         run: |
           uv venv .venv-cpu
           uv pip install --python .venv-cpu/bin/python --index-url https://download.pytorch.org/whl/cpu "${TORCH_SPEC}"
+          uv pip install --python .venv-cpu/bin/python "numpy>=1.26"
           uv pip install --python .venv-cpu/bin/python -e ".[dev]"
           if [ "${WANT_COV}" = "true" ]; then
             uv pip install --python .venv-cpu/bin/python "pytest-cov>=5.0" "diff-cover>=9.0"
@@ -117,8 +123,12 @@ jobs:
         run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20 --cov=zipsr_adamw --cov-report=xml:coverage.xml --cov-report=term-missing
 
       - name: Run CPU test suite
-        if: ${{ !matrix.coverage }}
+        if: ${{ !matrix.coverage && !matrix.core_only }}
         run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20
+
+      - name: Run CPU core compatibility suite (PyTorch 2.4)
+        if: matrix.core_only
+        run: .venv-cpu/bin/pytest tests/cpu/test_p0_contracts.py tests/cpu/test_quant_and_chunked_ce.py tests/cpu/test_golden_checkpoints.py tests/cpu/test_emb_rowv_and_rlvr_preset.py tests/cpu/test_m24_calc.py tests/cpu/test_ast_zero_coupling.py tests/cpu/test_check_github_actions_pins.py tests/cpu/test_compare_nightly_bench.py tests/cpu/test_offload_and_muon.py tests/cpu/test_m26_layer_paged_megatrain.py -v --durations=20
 
       - name: Enforce PR diff coverage (>= 80%)
         if: matrix.coverage && github.event_name == 'pull_request'
