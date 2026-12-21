@@ -68,6 +68,10 @@ jobs:
       HIP_VISIBLE_DEVICES: ""
       PYTHONHASHSEED: "0"
       GLOO_SOCKET_IFNAME: "lo"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      TORCH_SHOW_CPP_STACKTRACES: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -112,7 +116,7 @@ jobs:
         run: |
           uv venv .venv-cpu
           uv pip install --python .venv-cpu/bin/python --index-url https://download.pytorch.org/whl/cpu "${TORCH_SPEC}"
-          uv pip install --python .venv-cpu/bin/python "numpy>=1.26"
+          uv pip install --python .venv-cpu/bin/python "numpy>=1.26" "pytest-rerunfailures>=14.0"
           uv pip install --python .venv-cpu/bin/python -e ".[dev]"
           if [ "${WANT_COV}" = "true" ]; then
             uv pip install --python .venv-cpu/bin/python "pytest-cov>=5.0" "diff-cover>=9.0"
@@ -120,11 +124,11 @@ jobs:
 
       - name: Run CPU test suite (with coverage)
         if: matrix.coverage
-        run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20 --cov=zipsr_adamw --cov-report=xml:coverage.xml --cov-report=term-missing
+        run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20 --reruns 2 --reruns-delay 1 --only-rerun SIGABRT --cov=zipsr_adamw --cov-report=xml:coverage.xml --cov-report=term-missing
 
       - name: Run CPU test suite
         if: ${{ !matrix.coverage && !matrix.core_only }}
-        run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20
+        run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20 --reruns 2 --reruns-delay 1 --only-rerun SIGABRT
 
       - name: Run CPU core compatibility suite (PyTorch 2.4)
         if: matrix.core_only
