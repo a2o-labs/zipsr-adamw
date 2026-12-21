@@ -43,8 +43,31 @@ _FORBIDDEN_STRINGS = (
 )
 
 
+_FORBIDDEN_TOPLEVEL_OPTIONAL_DEPS = (
+    "axolotl",
+    "vllm",
+    "sglang",
+    "safetensors",
+    "bitsandbytes",
+    "trl",
+    "verl",
+    "torchao",
+    "infinity",
+    "megatrain",
+)
+
+
 def _iter_python_files(root: Path) -> list[Path]:
     return sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+
+
+def _iter_text_files(root: Path) -> list[Path]:
+    exts = {".py", ".md", ".html", ".yaml", ".yml"}
+    return sorted(
+        p
+        for p in root.rglob("*")
+        if p.is_file() and "__pycache__" not in p.parts and p.suffix.lower() in exts
+    )
 
 
 def test_core_ast_zero_forbidden_imports_or_sys_path() -> None:
@@ -72,13 +95,50 @@ def test_core_ast_zero_forbidden_imports_or_sys_path() -> None:
     assert not violations, f"Forbidden AST imports/calls: {violations}"
 
 
+def test_core_ast_zero_eager_optional_framework_imports() -> None:
+    violations: list[str] = []
+    for path in _iter_python_files(SRC_ROOT):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for stmt in tree.body:
+            # Top-level imports and module-level try/except imports must stay lazy.
+            nodes_to_check: list[ast.stmt] = [stmt]
+            if isinstance(stmt, ast.Try):
+                nodes_to_check.extend(stmt.body)
+                nodes_to_check.extend(stmt.orelse)
+            for node in nodes_to_check:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        if top in _FORBIDDEN_TOPLEVEL_OPTIONAL_DEPS:
+                            violations.append(f"{path}:{node.lineno}: eager top-level import {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    if top in _FORBIDDEN_TOPLEVEL_OPTIONAL_DEPS:
+                        violations.append(f"{path}:{node.lineno}: eager top-level from {node.module}")
+    assert not violations, f"Forbidden eager optional framework imports: {violations}"
+
+
 def test_repo_zero_internal_tokens() -> None:
     violations: list[str] = []
-    scan_roots = [SRC_ROOT, REPO_ROOT / "examples", REPO_ROOT / "benchmarks", REPO_ROOT / "tests"]
+    scan_roots = [
+        SRC_ROOT,
+        REPO_ROOT / "examples",
+        REPO_ROOT / "benchmarks",
+        REPO_ROOT / "tests",
+        REPO_ROOT / "docs",
+    ]
     for root in scan_roots:
-        for path in _iter_python_files(root):
+        if not root.exists():
+            continue
+        for path in _iter_text_files(root):
             text = path.read_text(encoding="utf-8")
             for tok in _FORBIDDEN_STRINGS:
                 if tok in text:
                     violations.append(f"{path}: contains {tok!r}")
+    readme = REPO_ROOT / "README.md"
+    if readme.is_file():
+        rtext = readme.read_text(encoding="utf-8")
+        for tok in _FORBIDDEN_STRINGS:
+            if tok in rtext:
+                violations.append(f"{readme}: contains {tok!r}")
     assert not violations, f"Forbidden internal tokens: {violations}"

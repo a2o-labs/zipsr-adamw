@@ -40,16 +40,22 @@ from ..quant import (
     quantize_nf4_block128,
 )
 
-try:
-    from torchao.utils import (
-        TorchAOBaseTensor as _OptionalTorchAOBase,  # type: ignore[import-not-found]
-    )
 
-    _BaseTensorClass: type[torch.Tensor] = _OptionalTorchAOBase
-    TORCHAO_BASE_AVAILABLE = True
-except ImportError:
-    _BaseTensorClass = torch.Tensor
-    TORCHAO_BASE_AVAILABLE = False
+def _resolve_torchao_base() -> tuple[type[torch.Tensor], bool]:
+    # Never eagerly trigger a third-party `torchao` import at module load time.
+    if "torchao" in sys.modules:
+        try:
+            from torchao.utils import (
+                TorchAOBaseTensor as _OptionalTorchAOBase,  # type: ignore[import-not-found]
+            )
+
+            return _OptionalTorchAOBase, True
+        except ImportError:
+            pass
+    return torch.Tensor, False
+
+
+_BaseTensorClass, TORCHAO_BASE_AVAILABLE = _resolve_torchao_base()
 
 _VALID_KINDS = ("nf4", "dyn4")
 aten = torch.ops.aten

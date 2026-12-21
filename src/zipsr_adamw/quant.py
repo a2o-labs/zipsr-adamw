@@ -99,7 +99,7 @@ def _mul_hi_lo_u32(a: torch.Tensor, b: int) -> tuple[torch.Tensor, torch.Tensor]
 
 
 def philox4x32(
-    seed: int,
+    seed: int | torch.Tensor,
     offsets: torch.Tensor,
     *,
     step_counter: int | torch.Tensor = 0,
@@ -107,7 +107,7 @@ def philox4x32(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pure-PyTorch 64-bit-key, 64-bit-offset Philox-4x32 counter-based PRNG.
 
-    - Uses the full 64-bit `seed` across both key words `(k0, k1)`.
+    - Uses the full 64-bit `seed` (scalar `int` or per-element `int64` Tensor) across `(k0, k1)`.
     - Preserves full 64-bit `offsets` across `(ctr0, ctr1)`.
     - Mixes `step_counter` (int or 0-D device Tensor, zero `.item()` sync) into `(ctr2, ctr3)`
       so `capturable=True` replays advance RNG streams on-device without reusing draws.
@@ -125,8 +125,13 @@ def philox4x32(
         st_int = int(step_counter)
         ctr2 = torch.full_like(ctr0, st_int & _U32_MASK)
         ctr3 = torch.full_like(ctr0, (st_int >> 32) & _U32_MASK)
-    k0 = int(seed) & _U32_MASK
-    k1 = (int(seed) >> 32) & _U32_MASK
+    if isinstance(seed, torch.Tensor):
+        s_i64 = seed.to(device=offsets.device, dtype=torch.int64)
+        k0 = s_i64 & _U32_MASK
+        k1 = (s_i64 >> 32) & _U32_MASK
+    else:
+        k0 = int(seed) & _U32_MASK
+        k1 = (int(seed) >> 32) & _U32_MASK
 
     for r in range(n_rounds):
         hi0, lo0 = _mul_hi_lo_u32(ctr0, _PHILOX_M0)

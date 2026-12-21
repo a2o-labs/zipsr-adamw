@@ -30,6 +30,7 @@ Key invariants:
 from __future__ import annotations
 
 import contextlib
+import math
 import warnings
 from collections.abc import Iterator
 from typing import Any, Literal
@@ -148,6 +149,8 @@ class ZeroSyncInBackwardClipper:
         self,
         g_local: torch.Tensor,
         opt_state: dict[str, Any],
+        *,
+        world_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         dev = g_local.device
         g_f32 = g_local.detach().to(dtype=torch.float32)
@@ -168,10 +171,17 @@ class ZeroSyncInBackwardClipper:
             ema_step = torch.zeros((), dtype=torch.int64, device=dev)
             step_slot = ema_step
             opt_state["ema_norm_step"] = step_slot
+        eff_ws = (
+            int(world_size)
+            if world_size is not None
+            else (int(dist.get_world_size()) if (dist.is_available() and dist.is_initialized()) else 1)
+        )
+        opt_state["ema_world_size"] = eff_ws
 
-        step_next = ema_step + 1
+        step_inc = is_fin.to(dtype=torch.int64)
+        step_next = ema_step + step_inc
         step_slot.copy_(step_next.to(device=step_slot.device, dtype=step_slot.dtype))
-        is_step1 = step_next == 1
+        is_step1 = is_fin & (step_next == 1)
         in_warmup = step_next <= self.ema_warmup_steps
 
         thresh = self.ema_clip_mult * torch.clamp(ema_prev, min=self.ema_min_norm)
@@ -182,11 +192,13 @@ class ZeroSyncInBackwardClipper:
         ema_target_post = torch.where(is_fin, torch.minimum(g_norm, thresh), ema_prev)
         ema_target = torch.where(in_warmup, ema_target_warm, ema_target_post)
         ema_step1 = torch.where(is_fin, g_norm, torch.full_like(g_norm, self.ema_min_norm))
-        ema_next = torch.where(
+        ema_next_cand = torch.where(
             is_step1,
             ema_step1,
             self.ema_beta * ema_prev + (1.0 - self.ema_beta) * ema_target,
         )
+        # Strict IEEE-754 hold on non-finite steps (avoids 0.9*x + 0.1*x 1-ULP drift).
+        ema_next = torch.where(is_fin, ema_next_cand, ema_prev)
         ema_slot.copy_(ema_next.to(device=ema_slot.device, dtype=ema_slot.dtype))
 
         clipped = (g_f32 * scale).to(dtype=g_local.dtype)
@@ -199,6 +211,7 @@ class ZeroSyncInBackwardClipper:
         *,
         opt_state: dict[str, Any] | None = None,
         mode_override: ClipMode | None = None,
+        world_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Clip local shard gradient with zero host sync; returns `(clipped_grad, is_finite_0d)`."""
         mode: ClipMode = self.clip_mode if mode_override is None else mode_override
@@ -210,7 +223,7 @@ class ZeroSyncInBackwardClipper:
         if mode == "ema_norm":
             if opt_state is None:
                 opt_state = {}
-            return self._clip_ema_norm(g_loc, opt_state)
+            return self._clip_ema_norm(g_loc, opt_state, world_size=world_size)
         if mode == "per_param_norm":
             assert self.per_param_clip_norm is not None
             g_f32 = g_loc.detach().to(dtype=torch.float32)
@@ -341,7 +354,7 @@ class FSDP2StepInBackwardController:
         if isinstance(root_module, ddp_cls) or any(isinstance(m, ddp_cls) for m in root_module.modules()):
             raise ValueError(
                 "DDP fires post_accumulate_grad_hook before bucket all-reduce. "
-                "Use FSDP2 (fully_shard) or ZipSRDDPController without step_in_backward."
+                "Use FSDP2 (fully_shard) or DDPTransientFP32GradController without step_in_backward."
             )
 
         # Guard #5: must be FSDP2 module
@@ -376,13 +389,23 @@ class FSDP2StepInBackwardController:
 
         self._all_params: list[nn.Parameter] = unique_params
 
-        # Guard #6: Double CPU offload conflict
+        # Guard #6: Double CPU offload conflict (allow pure-CPU gloo where params live on CPU natively).
         has_cpu_params = any(_unwrap_local(p).device.type == "cpu" for p in self._all_params)
-        if isinstance(optimizer, CPUOffloadZipSR) and has_cpu_params:
+        is_cpu_mesh = any(
+            _is_dtensor(p) and getattr(p.device_mesh, "device_type", "") == "cpu"
+            for p in self._all_params
+        )
+        is_pure_cpu_gloo = is_cpu_mesh or (
+            dist.is_available()
+            and dist.is_initialized()
+            and dist.get_backend(group=self.process_group) == "gloo"
+            and not (torch.cuda.is_available() or (hasattr(torch, "xpu") and torch.xpu.is_available()))
+        )
+        if isinstance(optimizer, CPUOffloadZipSR) and has_cpu_params and not is_pure_cpu_gloo:
             raise ValueError(
-                "Cannot combine FSDP2 CPUOffloadPolicy with ZipSRCPUOffloadWrapper; choose one offload layer."
+                "Cannot combine FSDP2 CPUOffloadPolicy with CPUOffloadZipSR; choose one offload layer."
             )
-        if has_cpu_params and not isinstance(optimizer, CPUOffloadZipSR):
+        if has_cpu_params and not isinstance(optimizer, CPUOffloadZipSR) and not is_pure_cpu_gloo:
             warnings.warn(
                 "FSDP2 CPUOffloadPolicy with post_accumulate_grad_hooks forces synchronous "
                 "non_blocking=False D2H copies per parameter in PyTorch FSDP2.",
@@ -453,6 +476,8 @@ class FSDP2StepInBackwardController:
 
         self._hook_handles: list[Any] = []
         self._step_enabled: bool = False
+        self._awaiting_finish_step: bool = False
+        self._sync_stack: list[bool] = []
         self._stepped_this_iter: set[int] = set()
         self._last_optim_event: Any = None
         self._last_optim_events: dict[tuple[str, int], Any] = {}
@@ -492,12 +517,27 @@ class FSDP2StepInBackwardController:
                     )
 
         pid = id(sharded_param)
+        if pid in self._stepped_this_iter:
+            return
         p_loc = _unwrap_local(sharded_param)
         g_loc = _unwrap_local(grad)
         dev = p_loc.device
         mode_p = self._param_clip_mode.get(pid, self.clipper.clip_mode)
 
         use_separate_stream = isinstance(self.optimizer, CPUOffloadZipSR) and is_accelerator_tensor(p_loc)
+        # Compute per-param Shard(0) degree (supports 2D HSDP (Replicate, Shard(0))).
+        eff_ws = 1
+        if _is_dtensor(sharded_param):
+            mesh = getattr(sharded_param, "device_mesh", None)
+            pls = getattr(sharded_param, "placements", ())
+            if mesh is not None and pls:
+                shard_deg = 1
+                for m_dim, pl in enumerate(pls):
+                    if type(pl).__name__ == "Shard" and int(pl.dim) == 0:
+                        shard_deg *= int(mesh.size(m_dim))
+                eff_ws = max(1, shard_deg)
+        elif dist.is_available() and dist.is_initialized():
+            eff_ws = int(dist.get_world_size(group=self.process_group))
         if use_separate_stream:
             mod = get_device_module(dev)
             rs_stream = mod.current_stream(dev)
@@ -508,7 +548,7 @@ class FSDP2StepInBackwardController:
             with mod.stream(optim_stream):
                 opt_st = self.optimizer.state.setdefault(sharded_param, {})
                 clipped_g, is_fin = self.clipper.clip(
-                    sharded_param, grad, opt_state=opt_st, mode_override=mode_p
+                    sharded_param, grad, opt_state=opt_st, mode_override=mode_p, world_size=eff_ws
                 )
                 cnt = self._get_nonfinite_counter(dev)
                 cnt.add_((~is_fin).to(dtype=torch.int64))
@@ -527,7 +567,7 @@ class FSDP2StepInBackwardController:
                 g_loc.record_stream(mod.current_stream(dev))
             opt_st = self.optimizer.state.setdefault(sharded_param, {})
             clipped_g, is_fin = self.clipper.clip(
-                sharded_param, grad, opt_state=opt_st, mode_override=mode_p
+                sharded_param, grad, opt_state=opt_st, mode_override=mode_p, world_size=eff_ws
             )
             cnt = self._get_nonfinite_counter(dev)
             cnt.add_((~is_fin).to(dtype=torch.int64))
@@ -566,21 +606,50 @@ class FSDP2StepInBackwardController:
     @contextlib.contextmanager
     def microstep_context(self, microstep_idx: int) -> Iterator[None]:
         """Toggle FSDP2 `set_requires_gradient_sync` and hook stepping across `grad_accum`."""
-        is_final = int(microstep_idx) == (self.grad_accum - 1)
+        ms_i = int(microstep_idx)
+        if not (0 <= ms_i < self.grad_accum):
+            raise ValueError(f"microstep_idx must be in [0, {self.grad_accum}), got {microstep_idx}")
+        is_final = ms_i == (self.grad_accum - 1)
+        if is_final and self._awaiting_finish_step:
+            raise RuntimeError(
+                "FSDP2StepInBackwardController detected consecutive final microsteps without "
+                "an intervening finish_step(); call finish_step() after each optimizer step."
+            )
         prev_enabled = self._step_enabled
+        # Preserve outer requires_gradient_sync state across nested contexts (do not clobber no_sync()).
+        prev_sync = self._sync_stack[-1] if self._sync_stack else True
+        if not self._sync_stack:
+            get_st = getattr(self.root_module, "_get_fsdp_state", None)
+            if callable(get_st):
+                try:
+                    pg = get_st()._fsdp_param_group
+                    if pg is not None and hasattr(pg, "reduce_grads"):
+                        prev_sync = bool(pg.reduce_grads)
+                except Exception:
+                    pass
+        self._sync_stack.append(is_final)
         self._step_enabled = is_final
         self.root_module.set_requires_gradient_sync(is_final)  # type: ignore[operator]
         try:
             yield
         except BaseException:
-            # Clean up partial backward state so the next clean step cannot trip false NaN errors.
+            # Clean up unstepped grads and partial backward state so next clean step never corrupts.
+            for p in self._all_params:
+                if id(p) not in self._stepped_this_iter and p.grad is not None:
+                    p.grad = None
             self._stepped_this_iter.clear()
+            self._awaiting_finish_step = False
             if self._local_nonfinite_count is not None:
                 self._local_nonfinite_count.zero_()
             raise
+        else:
+            if is_final:
+                self._awaiting_finish_step = True
         finally:
             self._step_enabled = prev_enabled
-            self.root_module.set_requires_gradient_sync(True)  # type: ignore[operator]
+            if self._sync_stack:
+                self._sync_stack.pop()
+            self.root_module.set_requires_gradient_sync(prev_sync)  # type: ignore[operator]
 
     def finish_step(self) -> dict[str, Any]:
         """Flush deferred tied params, register post-optim event, and run 1-scalar health check."""
@@ -639,10 +708,106 @@ class FSDP2StepInBackwardController:
             }
         finally:
             self._step_enabled = False
+            self._awaiting_finish_step = False
             self._stepped_this_iter.clear()
+
+
+def validate_or_rescale_ema_norm_for_world_size(
+    state_dict: dict[str, Any],
+    *,
+    target_world_size: int,
+    source_world_size: int | None = None,
+    mode: Literal["rescale", "reset", "raise"] = "rescale",
+) -> dict[str, Any]:
+    """Handle shard-local `ema_grad_norm` across FSDP2 DCP resharding world-size changes.
+
+    Because `||g_shard||_2` scales approximately as `sqrt(W_src / W_dst)` under `Shard(0)`,
+    resuming an `ema_norm` checkpoint on a different `world_size` rescales `ema_grad_norm`
+    by `sqrt(W_src / W_dst)` (or resets/raises per `mode`).
+    """
+    if int(target_world_size) < 1:
+        raise ValueError(f"target_world_size must be >= 1, got {target_world_size}")
+    if source_world_size is not None and int(source_world_size) < 1:
+        raise ValueError(f"source_world_size must be >= 1, got {source_world_size}")
+    if mode not in ("rescale", "reset", "raise"):
+        raise ValueError(f"Unsupported mode={mode!r}; expected 'rescale', 'reset', or 'raise'.")
+
+    meta = state_dict.get("zipsr_meta")
+    state_map = state_dict.get("state", {})
+    has_ema = any(
+        isinstance(st, dict) and "ema_grad_norm" in st
+        for st in state_map.values()
+    )
+    if not has_ema:
+        return state_dict
+
+    recorded_ws: int | None = None
+    if isinstance(meta, dict) and meta.get("ema_world_size") is not None:
+        recorded_ws = int(meta["ema_world_size"])
+    per_param_ws = sorted({
+        int(st["ema_world_size"])
+        for st in state_map.values()
+        if isinstance(st, dict) and "ema_grad_norm" in st and st.get("ema_world_size") is not None
+    })
+    if recorded_ws is None and len(per_param_ws) == 1:
+        recorded_ws = per_param_ws[0]
+
+    # Guard against accidental double-rescaling when caller passes explicit source_world_size twice.
+    if (
+        source_world_size is not None
+        and recorded_ws is not None
+        and int(recorded_ws) == int(target_world_size)
+        and int(recorded_ws) != int(source_world_size)
+    ):
+        return state_dict
+
+    src_ws = source_world_size
+    if src_ws is None:
+        if recorded_ws is not None:
+            src_ws = recorded_ws
+        elif len(per_param_ws) > 1:
+            raise ValueError(
+                f"Conflicting per-param ema_world_size values in checkpoint: {per_param_ws}. "
+                "Pass source_world_size=... explicitly."
+            )
+    if src_ws is None:
+        if mode == "raise":
+            raise ValueError(
+                "Checkpoint contains shard-local ema_grad_norm but lacks ema_world_size metadata. "
+                "Pass source_world_size=... explicitly or use mode='reset'/'rescale'."
+            )
+        return state_dict
+    if int(src_ws) < 1:
+        raise ValueError(f"source_world_size must be >= 1, got {src_ws}")
+    if int(src_ws) == int(target_world_size):
+        return state_dict
+
+    if mode == "raise":
+        raise ValueError(
+            f"DCP ema_grad_norm world_size mismatch: checkpoint={src_ws} vs target={target_world_size}. "
+            "Pass mode='rescale' or mode='reset' to adapt shard-local EMA gradient norms."
+        )
+
+    scale = math.sqrt(float(src_ws) / float(target_world_size))
+    for st in state_map.values():
+        if not isinstance(st, dict) or "ema_grad_norm" not in st:
+            continue
+        ema_t = st["ema_grad_norm"]
+        if isinstance(ema_t, torch.Tensor):
+            if mode == "rescale":
+                st["ema_grad_norm"] = ema_t.detach().to(dtype=torch.float32) * scale
+                st["ema_world_size"] = int(target_world_size)
+            else:
+                st.pop("ema_grad_norm", None)
+                st.pop("ema_norm_step", None)
+                st.pop("ema_world_size", None)
+    if isinstance(meta, dict):
+        meta["ema_world_size"] = int(target_world_size)
+    return state_dict
 
 
 __all__ = [
     "FSDP2StepInBackwardController",
     "ZeroSyncInBackwardClipper",
+    "validate_or_rescale_ema_norm_for_world_size",
 ]

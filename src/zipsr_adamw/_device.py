@@ -15,11 +15,97 @@
 
 from __future__ import annotations
 
+import weakref
 from typing import Any
 
 import torch
 
 _XPU_TRITON_PROBE_RESULT: bool | None = None
+_CPU_MIRROR_MESH_CACHE: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+_CPU_MIRROR_MESH_FALLBACK: dict[tuple[Any, ...], Any] = {}
+
+
+def contiguous_stride(shape: tuple[int, ...] | torch.Size) -> tuple[int, ...]:
+    """Return row-major contiguous strides for `shape`."""
+    n = len(shape)
+    if n == 0:
+        return ()
+    st = [1] * n
+    for i in range(n - 2, -1, -1):
+        st[i] = st[i + 1] * int(shape[i + 1])
+    return tuple(st)
+
+
+def cpu_mirror_mesh(mesh: Any) -> Any:
+    """Return a CPU `DeviceMesh` mirroring `mesh` (0 B accelerator VRAM) for host/DCP DTensors."""
+    if mesh is None:
+        return None
+    if str(getattr(mesh, "device_type", "")) == "cpu":
+        return mesh
+    try:
+        cached = _CPU_MIRROR_MESH_CACHE.get(mesh)
+        if cached is not None:
+            return cached
+    except TypeError:
+        cached = None
+    mesh_t = getattr(mesh, "mesh", None)
+    if mesh_t is None:
+        return None
+    if isinstance(mesh_t, torch.Tensor):
+        mesh_cpu = mesh_t.detach().to(device="cpu")
+        mesh_key = (tuple(mesh_cpu.shape), tuple(mesh_cpu.reshape(-1).tolist()))
+    else:
+        mesh_cpu = torch.as_tensor(mesh_t, device="cpu")
+        mesh_key = (tuple(mesh_cpu.shape), tuple(mesh_cpu.reshape(-1).tolist()))
+    dim_names = getattr(mesh, "mesh_dim_names", None)
+    dim_key = tuple(dim_names) if dim_names is not None else None
+    fb_key = (mesh_key, dim_key)
+    if fb_key in _CPU_MIRROR_MESH_FALLBACK:
+        return _CPU_MIRROR_MESH_FALLBACK[fb_key]
+    try:
+        from torch.distributed.device_mesh import DeviceMesh
+
+        out = DeviceMesh("cpu", mesh_cpu, mesh_dim_names=dim_names)
+    except Exception:
+        return None
+    try:
+        _CPU_MIRROR_MESH_CACHE[mesh] = out
+    except TypeError:
+        _CPU_MIRROR_MESH_FALLBACK[fb_key] = out
+    return out
+
+
+def wrap_host_tensor_for_dtensor(
+    local_cpu: torch.Tensor,
+    ref_param: torch.Tensor,
+    *,
+    global_shape: tuple[int, ...] | torch.Size | None = None,
+    placements: Any = None,
+) -> torch.Tensor:
+    """Wrap a CPU local tensor as a `0 B`-VRAM CPU `DTensor` mirroring `ref_param`."""
+    mesh = getattr(ref_param, "device_mesh", None)
+    pls = getattr(ref_param, "placements", None) if placements is None else placements
+    if mesh is None or pls is None:
+        return local_cpu
+    cpu_mesh = cpu_mirror_mesh(mesh)
+    if cpu_mesh is None:
+        return local_cpu
+    try:
+        from torch.distributed.tensor import DTensor
+    except ImportError:
+        from torch.distributed._tensor import DTensor  # type: ignore[no-redef]
+    if global_shape is None:
+        g_shape = tuple(int(s) for s in ref_param.shape)
+    else:
+        g_shape = tuple(int(s) for s in global_shape)
+    return DTensor.from_local(
+        local_cpu,
+        device_mesh=cpu_mesh,
+        placements=pls,
+        run_check=False,
+        shape=torch.Size(g_shape),
+        stride=contiguous_stride(g_shape),
+    )
 
 
 def is_xpu_available() -> bool:

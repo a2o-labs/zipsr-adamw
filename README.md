@@ -1,6 +1,6 @@
 # zipsr-adamw
 
-**[Docs & `llms.txt`](https://a2o-labs.github.io/zipsr-adamw/)** · **[PyPI (`v0.1.1`)](https://pypi.org/project/zipsr-adamw/)** · **[Hardware Benchmarks (Hugging Face)](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks)** · **[CITATION.cff](./CITATION.cff)**
+**[Docs & `llms.txt`](https://a2o-labs.github.io/zipsr-adamw/)** · **[Benchmarks](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks)** · **[PyPI](https://pypi.org/project/zipsr-adamw/)**
 
 Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`NF4` first moment + preconditioner-space `Dyn4` second moment with block-128 scaling), Triton v3 fused kernels for CUDA and ROCm, zero-graph-break chunked linear cross-entropy, and PyTorch distributed integrations.
 
@@ -78,7 +78,67 @@ pip install "zipsr-adamw[scaling]"
 
 > **ROCm & Intel XPU Warning**: On AMD ROCm systems, **do NOT** run `pip install "zipsr-adamw[triton]"`; PyPI `triton>=3.0` can overwrite `pytorch-triton-rocm`. Use the Triton wheel bundled with your ROCm PyTorch installation. On Intel XPU with PyTorch `>=2.10+xpu`, use `triton-xpu` from the PyTorch `/whl/xpu` index (not legacy `pytorch-triton-xpu`).
 
-## What's New in `v0.1.1`
+## What's New in `v0.2.0` GA (`M2.1`–`M2.6`)
+
+> **Release Status (`v0.2.0` GA)**: Built cleanly on top of `v0.1.3` GA. Adds:
+> - **`M2.6` (`LayerPagedZipSR` + `ZipSRHostOptimizer` MegaTrain Orthogonal Plugin)**: `src/zipsr_adamw/distributed/layer_pager.py` (`estimate_megatrain_vs_zipsr_host_ram()` + `LayerPagedZipSR` streaming transformer layers from 4KB-aligned host slabs with deferred updates, `use_reentrant=False|True` checkpointing, eval safety, `assign=True` & DDP guards) and duck-typed `src/zipsr_adamw/integrations/megatrain.py` (`ZipSRHostOptimizer` + `attach_zipsr_to_megatrain()` replacing `12.0 B/p` FP32 CPU master + AdamW with `3.0625 B/p` masterless BF16 + 4-bit host state, turning `176 GB` host RAM from `14B OOM` into `50B+`; zero eager `infinity`/`megatrain` deps). See `docs/upstream_prs/megatrain_pr.md`.
+> - **`M2.1` (`ExpertPagedZipSR(page_mode="weights_and_states")`)**: reversible `attach_dual_paged_moe_hooks` relocating 3D/4D `is_moe_grouped` expert weights to 4096-byte aligned pinned host memory (BF16 cold-weight default preserving exact `theta_t == q_t` masterless SR; `fp8_e4m3` disabled), router-aware `_PagedMoEExpertsFn` with zero saved weights in `ctx`, `grad_ckpt=True` single-layer double-forward reuse (`<= 1` pinned layer), spare-VRAM `ExpertLRUCache`, `grad_accum`-amortized sparse paging, cold-expert bit-exact `Lazy-Step`, and `state_dict`/`load_state_dict` hooks substituting full `[E, *inner]` tensors.
+> - **`M2.4` (`zipsr-calc` CLI + Static Calculator + Live-Main PR Packages)**: `src/zipsr_adamw/cli/calc.py` (`[project.scripts] zipsr-calc`), zero-CDN `docs/calculator/index.html`, and live-main-compliant `docs/upstream_prs/{axolotl_pr,hf_trl_issue_and_pr,pytorch_ao_rfc,verl_v1_pr}.md`.
+> - **`M2.2` (`zipsr-convert` CLI)**: bidirectional `from-adamw`, `from-bnb`, `from-torchao`, `to-adamw`, and `export-hf` (pure-PyTorch `bitsandbytes` / `torchao` zero-omitting-qmap dequant, deterministic NF4 & sqrt-preconditioner Dyn4 RTN, exact `step` preservation, `kahan_i8` residual folding, tied-weight dedup, soft `safetensors` import, `--streaming`, `--dry-run`, `--verify`).
+> - **`M2.5` (`MuonWithZipSRAux` `int8_block128` + BF16 SR, opt-in)**: row-wise block-128 symmetric INT8 RTN momentum (`3.03125 B/p` 2D trunk; `muon_momentum_mode="fp32"` remains default until GPU `KILL-MM-2` `< +0.025` clears), Philox-7 BF16 SR weight writeback, `DTensor` `Shard(0)` wrapping, `e8m0` opt-in knob, `moonlight` LR scaling, and `zipsr_muon_meta` validation. Strictly zero 4-bit Muon momentum (`NEG-MM-01`) and standard quintic Newton-Schulz only (`GINV-01`).
+> - **`M2.3` (`ZipSRWeightSync` in `zipsr_adamw.integrations.rlvr_sync`)**: lazy zero-copy BF16 weight push for `vLLM V1` / `SGLang` (`colocate_ipc` & `nccl_bucketed`), unbiased Philox-7 `sr_cast_fp32_to_bf16` for promoted FP32 `Emb32`/`LN32` (`~14–15%` on 152k-vocab models), tied `lm_head` dedup, FSDP2 layerwise unshard/reshard, and fused/per-expert 3D MoE weight mapping.
+
+## Prior Release: `v0.1.3` GA
+
+> **Release Status (`v0.1.3` GA)**: `v0.1.3` resolves all 16 `redteam-v013` findings (`RT13-01 .. RT13-16`), adds the 4096-byte aligned contiguous pinned slab pool (`_AlignedSlabPool`) for `CPUOffloadZipSR` / `ExpertPagedZipSR` with ring-buffered async D2H writeback, changes `HostPolyakEMA` default to `update_every=10` (alias `update_interval`), and adds `benchmarks/bsz_crossover_bench.py` (with Blackwell SM120 crossover measurements below). `Eigen-SWA` is not included in this release.
+
+- **Graduated `v0.1.3` Moat Pillars & Public Top-Level API**:
+  - `HostPolyakEMA`: strict `0 B` GPU VRAM pinned-host FP32 EMA / Polyak window / SWA averager with default **`update_every=10`** (`update_interval` alias, amortizing host D2H sync wait `~10x` on `3B+` models), CPU-mirror `DTensor` DCP adapter (`as_dcp_stateful()` with fixed-slot stacked `[window_size, *shape]` `window_bufs` + `window_valid_len` for `2->2` / `2->1` real `dcp.save`/`dcp.load`), partial-swap rollback in `swap_for_eval()`, `close()`-in-swap guard, `_slot_free` deadlock guard, validated `load_state_dict()`, non-finite chunk skip, and `step=` deduplication.
+  - Coalesced-128 `triton_moe3d` grouped-expert kernel + `ExpertPagedZipSR` (default `expert_chunked_3d=True`, `page_mode="states_only"`): 4096-byte aligned contiguous `_AlignedSlabPool` with ring-buffered async D2H writeback (no per-parameter blocking `ev_d2h.synchronize()`), `prefetch_param()` / `flush_async()` / `clear_staging_cache()`, explicit `device_slab_bytes` / `host_slab_bytes` reporting, `torch.optim.Optimizer` inheritance (`LRScheduler` & `get_optimizer_state_dict` compatible), CPU-mirror `DTensor` state wrapping, `NaN`/`+Inf` `lr_scale` guards, `E=0`/`lr_scale=0` step parity, expanded `moe` / `expert_*` / `experts_*` grouping, and `0`-match `UserWarning`.
+  - `FSDP2StepInBackwardController` (graduated public API alongside `ZeroSyncInBackwardClipper` and `validate_or_rescale_ema_norm_for_world_size()`): zero-collective analytical `_should_use_fp32_state` (no uneven-shard hangs, topology-invariant `2->4` DCP resharding), `DTensor`-wrapped MoE3D & `kahan_i8` under both `state_format="packed"` and `"subclass"`, deferred `ZipSRFSDP2LMHead.unsharded_context()` supporting multi-loss sequential & post-exit `.backward()`, `_awaiting_finish_step` guard, per-param `Shard(0)` HSDP `ema_world_size`, IEEE-754 zero-ULP `NaN` hold in `_clip_ema_norm`, and double-rescale guard.
+  - Hybrid-SSM / Conv / `LFM2.5` grouping hardening: `_is_conv_param_name` keeps 1D/squeezed-2D conv kernels and `*_conv1d` depthwise weights FP32 + cautious-exempt while restoring 2D `conv.in_proj`/`out_proj` to 4-bit; 2D Mamba-1 / Jamba `A_log` & `dt_bias` stay FP32 + `wd=0.0` + exempt; `p._zipsr_name` is attached automatically; `split_zipsr_named_params` and `is_moe_grouped_tensor` are exported at top level.
+- **Verified Real-Hardware Evidence (pre-`rc2` baseline runs)**:
+  - **AMD RX 7800 XT (124M `4,000s` / `2.1B` tok)**: tail-stage `HostPolyakEMA` (`0.00 GiB` GPU VRAM delta, `-0.013%` steady overhead) reduced `LAMBADA PPL` **`120.5262 -> 115.1476` (`-5.38`)**, `FineWeb val_loss` `3.516295 -> 3.507267`, `4-bench macro_acc` **`0.385025` vs FP32 AdamW `0.381347`**, BF16-rounded Polyak `115.1918` (preserves nearly 100% of gain).
+  - **NVIDIA RTX PRO 6000 Blackwell SM120**: `MiniCPM5-15B-A2.5B` default `ExpertPagedZipSR` (`62.47%` cold-expert skip, `gpu_state_bytes=0`, loss `11.21 -> 6.53`); `LFM2.5-24B-A2B` `step_in_backward` + conv fix (`503.5M -> 184.3K` FP32 conv params, `~3.49 GB` optimizer state saved, `48.65 / 50.90 GiB` peak, loss `11.80 -> 1.78`, `32.04%` cold skip).
+  - **Kaggle `2xT4` NCCL**: `v0.2.0.dev5` code parity certified `GO` (2-rank FSDP2 `HostPolyakEMA` `shadows_all_cpu=true`, `0 B` CUDA delta, DCP `2->2` & `2->1` `0.0` diff).
+- **Operational Guidance (`3B+` models & `NaN` fusing)**:
+  - `HostPolyakEMA` now defaults to **`update_every=10`** (`update_interval` alias) and warns on `>=2 GiB` accelerator models if `update_every=1` is passed (on `4.17B` `Nanbeige4.3-3B` at `update_every=1`, synchronous wait added `540.6 ms/step` on G4; interval updates amortize host D2H + CPU FP32 accumulation cost `~10x–50x` while preserving `0 B` GPU VRAM).
+  - Automatic `NaN` step-fusing (`lr_scale=0.0` protecting `m_scale`/`v_scale` from `torch.clamp(NaN, ...)` propagation) requires `ZipsrEmb32StepController` or `FSDP2StepInBackwardController`; raw `ZipSRAdamW.step()` does not filter non-finite gradients automatically.
+- **Wave A & Framework Integration Hardening**:
+  - `MuonWithZipSRAux` supports LoRA-only / pure-2D models (`aux_optimizer=None`), routes `lora_a`/`lora_b`/`a_log`/`dt_bias` to aux, warns on mixed-dtype promotion (`promote_dtypes` kwarg), exposes unified `{"state", "param_groups"}` in `state_dict()`, routes `add_param_group()` cleanly, and honors `load_hparams=False` + `muon_kind` checks.
+  - `match_titan_param_group` passes `promote_dtypes=False`, `emb_state_fp32`, and `block_size`; `ZipSRTitanOptimizer` allows Intel `xpu`; `ZipSRVerlAdamW` warns on mixed-dtype promotion; `ZipSRAxolotlPlugin` & `ZipSRTRLConfig` auto-select `ExpertPagedZipSR` when offloading with `expert_chunked_3d=True`.
+
+## Small-Batch vs. Large-Batch Crossover
+
+Run `python benchmarks/bsz_crossover_bench.py --preset 3.5b` (or `6.7b`) to measure both regimes:
+
+- **Small-to-medium micro-batch (`BS = 1..4`, SFT / RLVR / local 16–24 GB GPUs)**: ZipSR-AdamW wins on low step latency and zero PCIe streaming tax (`3.15–3.23 B/p` resident vs `12–16 B/p` for FP32-master AdamW).
+- **Large micro-batch (`BS = 16..64`, pretraining / high-VRAM GPUs)**: the saved `~9 B/p` optimizer memory can be traded for larger micro-batches, longer sequence lengths, or disabling `+33%` activation recomputation (`grad_ckpt=False`).
+
+Measured on **NVIDIA RTX PRO 6000 Blackwell Server Edition** (`94.97 GiB` usable, `seq_len=1024`, `zipsr-adamw 0.1.3rc1`, `torch 2.14.1+cu130`, `triton 3.8.0`):
+
+| Model (`n_params`) | `BS` | `grad_ckpt` | `AdamW(fused)` (`12.00 B/p`, `tok/s` / `GiB` / `opt`) | `ZipSRAdamW` (`3.11–3.13 B/p`, `tok/s` / `GiB` / `opt`) | End-to-End Delta |
+| --- | ---: | :---: | :---: | :---: | :--- |
+| ModernLlama 3.48B (`3.02B`) | 1 | `False` | `6,017.7` / `51.10 GiB` / `57.59 ms` | **`9,956.3`** / **`23.56 GiB`** / `19.20 ms` | **`1.65x`**, `-27.54 GiB` (`opt 3.00x`) |
+| ModernLlama 3.48B (`3.02B`) | 4 | `False` | `10,354.6` / `62.26 GiB` / `57.56 ms` | **`12,808.9`** / **`34.47 GiB`** / `19.22 ms` | **`1.24x`**, `-27.79 GiB` |
+| ModernLlama 3.48B (`3.02B`) | 16 | `False` | `OOM` | **`12,751.3`** / `90.78 GiB` / `19.24 ms` | **`+31.6%`** vs `AdamW ckpt=True bs=16` |
+| ModernLlama 3.48B (`3.02B`) | 64 | `False` | `OOM` (skipped) | `OOM` | — |
+| ModernLlama 3.48B (`3.02B`) | 1 | `True` | `5,107.0` / `46.52 GiB` / `57.55 ms` | **`8,373.0`** / **`20.57 GiB`** / `19.17 ms` | **`1.64x`**, `-25.95 GiB` |
+| ModernLlama 3.48B (`3.02B`) | 4 | `True` | `8,569.0` / `47.50 GiB` / `57.55 ms` | **`10,541.1`** / **`22.05 GiB`** / `19.20 ms` | **`1.23x`**, `-25.45 GiB` |
+| ModernLlama 3.48B (`3.02B`) | 16 | `True` | `9,689.6` / `49.25 GiB` / `57.53 ms` | **`10,332.2`** / **`29.90 GiB`** / `19.24 ms` | **`1.07x`**, `-19.35 GiB` |
+| ModernLlama 3.48B (`3.02B`) | 64 | `True` | `10,332.2` / `80.94 GiB` / `57.54 ms` | **`10,668.9`** / **`58.48 GiB`** / `19.31 ms` | **`+3.3%`**, `-22.46 GiB` (`opt 2.98x`) |
+| ModernLlama 6.74B (`5.93B`) | 1 | `False` | `3,412.3` / `92.09 GiB` / `113.25 ms` | **`5,957.3`** / **`46.53 GiB`** / `37.27 ms` | **`1.75x`**, `-45.56 GiB` (`opt 3.04x`) |
+| ModernLlama 6.74B (`5.93B`) | 4 | `False` | `OOM` | **`7,316.0`** / **`58.24 GiB`** / `37.28 ms` | **`+31.2%`** vs `AdamW ckpt=True bs=16` (`-35.36 GiB`) |
+| ModernLlama 6.74B (`5.93B`) | 16 | `False` | `OOM` (skipped) | `OOM` | — |
+| ModernLlama 6.74B (`5.93B`) | 64 | `False` | `OOM` (skipped) | `OOM` (skipped) | — |
+| ModernLlama 6.74B (`5.93B`) | 1 | `True` | `2,861.0` / `91.70 GiB` / `113.22 ms` | **`4,984.4`** / **`40.19 GiB`** / `37.25 ms` | **`1.74x`**, `-51.50 GiB` |
+| ModernLlama 6.74B (`5.93B`) | 4 | `True` | `4,780.9` / `90.64 GiB` / `113.24 ms` | **`5,988.7`** / **`40.53 GiB`** / `37.28 ms` | **`1.25x`**, `-50.11 GiB` |
+| ModernLlama 6.74B (`5.93B`) | 16 | `True` | `5,577.5` / `93.59 GiB` / `113.23 ms` | **`5,958.2`** / **`54.23 GiB`** / `37.45 ms` | **`1.07x`**, `-39.36 GiB` |
+| ModernLlama 6.74B (`5.93B`) | 64 | `True` | `OOM` | **`6,038.7`** / `93.94 GiB` / `37.42 ms` | Only arm fitting `bs=64` |
+
+*(Note: `torchao 4-bit` was not part of this two-arm Blackwell crossover sweep; exact `n_params` are tied-head configurations `3,015,355,392` and `5,933,109,248`.)*
+
+## Prior Highlights (`v0.1.1`)
 
 - **ROCm RDNA3/4 & CDNA3 + Intel `torch.xpu` Backend Profiles**: Hardware-aware Triton v3 launch defaults (`num_warps=1`, `num_stages=1`, `waves_per_eu=2` strictly on `IS_HIP`, `blocks_per_program_mt=4`, uncapped `mt_max_numel`), explicit `LUT_CACHE_MOD=".ca"` preserved across CUDA/ROCm/XPU (avoiding `triton-xpu` `.cg` bypass), scalar 64-bit SGPR block bases + `_philox4x32_scalar_hi`, and race-free `_mt_cache` LRU (`128` entries, stream-keyed).
 - **Verified Hardware Gains (`v0.1.1`)**:
@@ -105,16 +165,19 @@ optimizer.step()
 optimizer.zero_grad(set_to_none=True)
 ```
 
-## Known Limitations (`v0.1.1`)
+## Known Limitations (`0.2.0`)
 
 - When `promote_embeddings=True` / `promote_norms=True` is combined with `cast_2d_to_bf16=True`, run forward passes under `torch.amp.autocast(..., dtype=torch.bfloat16)` (or pass `cast_2d_to_bf16=False`) to avoid FP32-embedding into BF16-linear dtype mismatches.
-- Direction #3 (`FSDP2StepInBackwardController` and `ZeroSyncInBackwardClipper`) is deferred out of the top-level `v0.1.1` API to `v0.2` (remains internal under `zipsr_adamw.distributed.fsdp2_controller` while GA/offload/multi-GPU checks finalize).
+- `ExpertPagedZipSR` supports both `page_mode="states_only"` and `page_mode="weights_and_states"` (BF16 cold weights preserving exact `theta_t == q_t` masterless SR, optional spare-VRAM LRU cache, and `grad_accum`-amortized sparse paging) with host RAM budget enforcement; `nvme_spill_dir` and `cold_weight_dtype="fp8_e4m3"` fail closed with `NotImplementedError`.
+- Grouped 3D/4D MoE Triton kernels (`launch_zipsr_moe3d_step`) do not yet support `capturable=True` or Tensor `lr` (fail closed with `ValueError`); use `lr_scale` for lagged clipping / NaN fusing.
 - Live hardware verification on Intel XPU (`torch.xpu` + `triton-xpu`) and AMD CDNA3 (`gfx942`/`gfx950`) awaits external hardware windows.
-- `step_in_backward=True` auto-installs backward hooks in `ZipsrEmb32StepController.__init__` and flushes leftover microstep grads in `controller.step()`, but remains structurally incompatible with global `max_grad_norm`, `DTensor` sharded parameters, `DDPTransientFP32GradController` hooks, and `GradScaler`.
-- `fsdp2_unshard=True` in `chunked_linear_cross_entropy` and `chunked_per_token_logps_and_entropy` wraps only forward chunk execution; preventing repeated FSDP2 resharding during `loss.backward()` requires configuring `set_reshard_after_forward(False)` outside the loss call.
+- `ZipsrEmb32StepController(..., step_in_backward=True)` auto-installs backward hooks, flushes leftover microstep grads in `controller.step()`, and requires `controller.step()` between final microsteps. It rejects `DDP` / multi-rank non-DTensor models, `DTensor` sharded parameters (use `FSDP2StepInBackwardController` for FSDP2), `DDPTransientFP32GradController` hooks, and `GradScaler`. Synchronous global `max_grad_norm` is incompatible with `step_in_backward=True`; pass `lagged_global_clip=True` with `max_grad_norm > 0` for single-GPU zero-host-sync lagged-step global norm clipping.
+- `fsdp2_unshard=True` in `chunked_linear_cross_entropy` and `chunked_per_token_logps_and_entropy` defers resharding until post-backward when `torch.is_grad_enabled()`. For multi-call loss+logps sharing one unshard/reshard, use `ZipSRFSDP2LMHead.unsharded_context()`.
 - Hugging Face `Trainer(optimizer_cls_and_kwargs=...)` does not pass `model` or parameter names to `Optimizer.__init__`; pass `optimizers=(make_zipsr_factory(model, ...), None)` or subclass `Trainer.create_optimizer(self)` for full Emb32/LN32 and untied-`lm_head`/router protection.
 - `load_state_dict` uses Schema v2 (`zipsr_meta`) and fails closed on header/dtype mismatch; use `migrate_v1_state_dict()` to upgrade legacy Schema v1 (`"m"`/`"v"`) checkpoints.
-- `use_transient_fp32_grad="auto"` activates transient FP32 gradient accumulation only when `grad_accum >= 5`; `scale_grads_by_inv_ga` defaults to `False`.
+- `use_transient_fp32_grad="auto"` activates transient FP32 gradient accumulation only when `grad_accum >= 5`; for sensitive SFT/RLVR `ga=2..4` microbatching (avoiding BF16 in-place accumulation drift), explicitly pass `transient_fp32_min_grad_accum=2` or `use_transient_fp32_grad=True`. `scale_grads_by_inv_ga` defaults to `False` (expecting pre-divided `(loss / grad_accum).backward()`); `ZipsrEmb32StepController` emits a one-time first-step `UserWarning` confirming the active scaling contract whenever `grad_accum > 1` with transient FP32 accumulation enabled.
+- `ZipSRAdamW(model)` and `ZipSRAdamW(model.named_parameters())` auto-apply Emb32/LN32 and cautious-exemption grouping without mutating parameter dtypes in-place; raw multi-tensor `ZipSRAdamW(model.parameters())` calls emit a one-time `UserWarning` unless `warn_untagged_params=False`.
+- Single-GPU `ZipsrEmb32StepController(..., step_in_backward=True, max_grad_norm=1.0, lagged_global_clip=True)` enables zero-host-sync lagged-step global norm clipping (optional `lagged_clip_ema_beta`), reusing the Triton `lr_scale_t` kernel path without eager fallback.
 
 ## Optimizer Comparison
 

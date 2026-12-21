@@ -371,6 +371,7 @@ def _philox4x32_scalar_hi(
     c2_scalar,
     c3_scalar,
     N_ROUNDS: tl.constexpr,
+    VEC_LEN: tl.constexpr = 64,
 ):
     """Bit-exact Random123 Philox-4x32 keeping `(c1, c2, c3)` as SGPR scalars in round 0."""
     M0: tl.constexpr = 0xD2511F53
@@ -384,17 +385,17 @@ def _philox4x32_scalar_hi(
     k1 = ((seed_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
 
     # Round 0: c0_vec is vector, (c1, c2, c3) are scalar SGPRs (no hoisted vector counters).
-    m0_vec = tl.full([64], M0, dtype=tl.uint32)
-    m1_vec = tl.full([64], M1, dtype=tl.uint32)
+    m0_vec = tl.full([VEC_LEN], M0, dtype=tl.uint32)
+    m1_vec = tl.full([VEC_LEN], M1, dtype=tl.uint32)
     hi0 = tl.umulhi(c0_vec, m0_vec)
     lo0 = c0_vec * m0_vec
     p1_s = c2_scalar.to(tl.uint64) * M1_U64
     hi1_s = (p1_s >> 32).to(tl.uint32)
     lo1_s = (p1_s & 0xFFFFFFFF).to(tl.uint32)
 
-    z64 = tl.zeros([64], dtype=tl.uint32)
-    ctr0 = (hi1_s ^ c1_scalar ^ k0) + z64
-    ctr1 = lo1_s + z64
+    z_vec = tl.zeros([VEC_LEN], dtype=tl.uint32)
+    ctr0 = (hi1_s ^ c1_scalar ^ k0) + z_vec
+    ctr1 = lo1_s + z_vec
     ctr2 = hi0 ^ c3_scalar ^ k1
     ctr3 = lo0
 

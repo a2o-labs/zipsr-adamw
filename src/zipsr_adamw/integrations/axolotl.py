@@ -19,15 +19,8 @@ import types
 from typing import Any
 
 from ..distributed.cpu_offload import CPUOffloadZipSR
+from ..distributed.expert_pager import ExpertPagedZipSR
 from .hf_trainer import ZipSROptimizerFactory, compute_chunked_ce_loss
-
-try:
-    from axolotl.integrations.base import (
-        BasePlugin as _AxolotlBasePlugin,  # type: ignore[import-not-found]
-    )
-except ImportError:
-    class _AxolotlBasePlugin:  # type: ignore[no-redef]
-        """Minimal stand-in when optional `axolotl` package is not installed."""
 
 
 def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
@@ -36,26 +29,57 @@ def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
     return getattr(cfg, key, default)
 
 
-class ZipSRAxolotlPlugin(_AxolotlBasePlugin):
-    """Axolotl `BasePlugin` registering `zipsr_adamw` / `zipsr_adamw_4bit` and optional chunked CE."""
+def _has_explicit_zipsr_config(cfg: Any) -> bool:
+    if bool(_cfg_get(cfg, "zipsr_enabled", False)):
+        return True
+    keys = cfg.keys() if isinstance(cfg, dict) else vars(cfg).keys() if hasattr(cfg, "__dict__") else ()
+    return any(str(k).startswith("zipsr_") for k in keys)
+
+
+def get_axolotl_base_plugin_cls() -> type[Any]:
+    """Lazily import `axolotl.integrations.base.BasePlugin` without eager top-level coupling."""
+    try:
+        from axolotl.integrations.base import (
+            BasePlugin as _AxolotlBasePlugin,  # type: ignore[import-not-found]
+        )
+
+        return _AxolotlBasePlugin
+    except ImportError:
+        return object
+
+
+class ZipSRAxolotlPlugin:
+    """Axolotl plugin registering `zipsr_adamw` / `zipsr_adamw_4bit` (plus `adamw_torch` + `zipsr_*`)."""
 
     SUPPORTED_OPTIMIZERS = ("zipsr_adamw", "zipsr_adamw_4bit")
 
     def get_input_args(self) -> dict[str, Any]:
         """Return plugin config fields accepted inside Axolotl YAML."""
         return {
+            "zipsr_enabled": False,
             "zipsr_use_cautious": True,
             "zipsr_weight_mode": "bf16_sr_noeco",
             "zipsr_state_format": "auto",
             "zipsr_chunked_ce": True,
             "zipsr_chunk_size": 2048,
             "zipsr_cpu_offload": False,
+            "zipsr_expert_chunked_3d": False,
+            "zipsr_expert_paged": None,
+            "zipsr_page_mode": "states_only",
+            "zipsr_hot_cache_experts": 0,
+            "zipsr_lazy_expert_step": True,
         }
 
     def create_optimizer(self, cfg: Any, trainer: Any) -> Any | None:
-        """Instantiate `ZipSRAdamW` (or `CPUOffloadZipSR`) when configured in `cfg.optimizer`."""
+        """Instantiate `ZipSRAdamW` (or `CPUOffloadZipSR` / `ExpertPagedZipSR`).
+
+        Activates on `optimizer: zipsr_adamw` / `zipsr_adamw_4bit`, OR on unpatched Axolotl
+        when `optimizer: adamw_torch` is paired with `zipsr_enabled: true` or any `zipsr_*` key.
+        """
         opt_name = str(_cfg_get(cfg, "optimizer", "") or "").lower()
-        if opt_name not in self.SUPPORTED_OPTIMIZERS:
+        if opt_name not in self.SUPPORTED_OPTIMIZERS and not (
+            opt_name == "adamw_torch" and _has_explicit_zipsr_config(cfg)
+        ):
             return None
         extra_kwargs = dict(_cfg_get(cfg, "optimizer_kwargs", None) or {})
         factory = ZipSROptimizerFactory(
@@ -64,11 +88,27 @@ class ZipSRAxolotlPlugin(_AxolotlBasePlugin):
             cautious_2d_only=extra_kwargs.pop("cautious_2d_only", True),
             emb_state_fp32=extra_kwargs.pop("emb_state_fp32", False),
             state_format=extra_kwargs.pop("state_format", _cfg_get(cfg, "zipsr_state_format", "auto")),
+            expert_chunked_3d=extra_kwargs.pop(
+                "expert_chunked_3d", _cfg_get(cfg, "zipsr_expert_chunked_3d", False)
+            ),
+            lazy_expert_step=extra_kwargs.pop(
+                "lazy_expert_step", _cfg_get(cfg, "zipsr_lazy_expert_step", True)
+            ),
             **extra_kwargs,
         )
         opt: Any = factory(trainer.model, getattr(trainer, "args", cfg))
         if bool(_cfg_get(cfg, "zipsr_cpu_offload", False)):
-            opt = CPUOffloadZipSR(opt)
+            ep_cfg = _cfg_get(cfg, "zipsr_expert_paged", None)
+            use_paged = bool(ep_cfg) if ep_cfg is not None else bool(opt.expert_chunked_3d)
+            if use_paged:
+                opt = ExpertPagedZipSR(
+                    opt,
+                    model=trainer.model,
+                    page_mode=str(_cfg_get(cfg, "zipsr_page_mode", "states_only")),
+                    hot_cache_experts=int(_cfg_get(cfg, "zipsr_hot_cache_experts", 0)),
+                )
+            else:
+                opt = CPUOffloadZipSR(opt)
         trainer.optimizer = opt
         return opt
 

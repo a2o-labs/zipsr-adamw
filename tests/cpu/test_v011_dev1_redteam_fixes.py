@@ -172,15 +172,16 @@ def test_rt02_emb_state_fp32_false_uncapped_mt_and_hip_waves_per_eu(monkeypatch:
         def run(*args: Any, **kwargs: Any) -> None:
             _ = args, kwargs
 
-    assert triton_v3._supports_hip_launch_kwarg(_VarKwKernel, "waves_per_eu") is True
-    kw_hip = triton_v3.triton_launch_kwargs("cuda:0", kernel_fn=_VarKwKernel)
-    assert kw_hip.get("waves_per_eu") == 2
-    monkeypatch.setattr(torch.version, "hip", None, raising=False)
-    triton_v3._BACKEND_PROFILE_CACHE.clear()
-    kw_xpu = triton_v3.triton_launch_kwargs("xpu:0", kernel_fn=_VarKwKernel)
-    assert "waves_per_eu" not in kw_xpu
-    kw_cuda = triton_v3.triton_launch_kwargs("cuda:0", kernel_fn=_VarKwKernel)
-    assert "waves_per_eu" not in kw_cuda
+    with patch("zipsr_adamw.kernels.triton_v3.TRITON_ZIPSR_AVAILABLE", True):
+        assert triton_v3._supports_hip_launch_kwarg(_VarKwKernel, "waves_per_eu") is True
+        kw_hip = triton_v3.triton_launch_kwargs("cuda:0", kernel_fn=_VarKwKernel)
+        assert kw_hip.get("waves_per_eu") == 2
+        monkeypatch.setattr(torch.version, "hip", None, raising=False)
+        triton_v3._BACKEND_PROFILE_CACHE.clear()
+        kw_xpu = triton_v3.triton_launch_kwargs("xpu:0", kernel_fn=_VarKwKernel)
+        assert "waves_per_eu" not in kw_xpu
+        kw_cuda = triton_v3.triton_launch_kwargs("cuda:0", kernel_fn=_VarKwKernel)
+        assert "waves_per_eu" not in kw_cuda
     triton_v3._BACKEND_PROFILE_CACHE.clear()
 
 
@@ -331,11 +332,15 @@ def test_rt06_cpu_offload_zero_lr_and_xpu_probe_no_perm_latch(monkeypatch: pytes
             calls["n"] += 1
             return types.SimpleNamespace(backend="xpu")
 
+    fake_triton = sys.modules.get("triton") or types.ModuleType("triton")
+    fake_runtime = sys.modules.get("triton.runtime") or types.ModuleType("triton.runtime")
     fake_drv = types.ModuleType("triton.runtime.driver")
     fake_drv.active = _FakeActive()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "triton", fake_triton)
+    monkeypatch.setitem(sys.modules, "triton.runtime", fake_runtime)
     monkeypatch.setitem(sys.modules, "triton.runtime.driver", fake_drv)
-    if "triton.runtime" in sys.modules:
-        monkeypatch.setattr(sys.modules["triton.runtime"], "driver", fake_drv, raising=False)
+    monkeypatch.setattr(fake_triton, "runtime", fake_runtime, raising=False)
+    monkeypatch.setattr(fake_runtime, "driver", fake_drv, raising=False)
     assert _device._triton_xpu_probe_ok() is True
     assert calls["n"] == 1
     assert _device._triton_xpu_probe_ok() is True
@@ -499,12 +504,12 @@ def test_rt09_causal_shift_guard_k0_grad_and_trl_class_cache(monkeypatch: pytest
 
 
 def test_rt11_rt13_packaging_mixin_and_fsdp2_hardening() -> None:
-    """RT-11 & RT-13/RT-10: version dev1, org URLs, mixin safe default, Direction #3 deferred."""
-    assert zipsr_adamw.__version__ == "0.1.1"
-    assert "FSDP2StepInBackwardController" not in zipsr_adamw.__all__
-    assert "ZeroSyncInBackwardClipper" not in zipsr_adamw.__all__
-    assert "FSDP2StepInBackwardController" not in zdist.__all__
-    assert "ZeroSyncInBackwardClipper" not in zdist.__all__
+    """RT-11 & RT-13/RT-10: version 0.1.3, org URLs, mixin safe default, Direction #3 graduated."""
+    assert zipsr_adamw.__version__ == "0.2.0"
+    assert "FSDP2StepInBackwardController" in zipsr_adamw.__all__
+    assert "ZeroSyncInBackwardClipper" in zipsr_adamw.__all__
+    assert "FSDP2StepInBackwardController" in zdist.__all__
+    assert "ZeroSyncInBackwardClipper" in zdist.__all__
     assert ZipSRTrainerMixin.zipsr_optimizer_overrides is None
 
     sec_txt = (_PKG_ROOT / "SECURITY.md").read_text()

@@ -27,11 +27,16 @@ import torch
 import torch.nn as nn
 
 from ..grouping import (
+    _CONV_MODULES,
     _DIRECT_EMBED_PARAM_TOKENS,
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
+    _build_groups_from_named_params,
+    _is_conv_param_name,
+    _is_norm_param_name,
     _name_matches_patterns,
     is_1d_norm_module,
     is_embedding_module,
+    is_moe_grouped_tensor,
     match_exempt_cautious_names,
 )
 from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
@@ -40,6 +45,8 @@ from ..optim import ZipSRAdamW
 _PARAM_NAME_ATTR = "_zipsr_param_name"
 _PARAM_IS_EMB_ATTR = "_zipsr_is_emb"
 _PARAM_IS_NORM_ATTR = "_zipsr_is_norm"
+_PARAM_IS_CONV_ATTR = "_zipsr_is_conv"
+_PARAM_IS_MOE_GROUPED_ATTR = "_zipsr_is_moe_grouped"
 
 
 def build_verl_tier0_config(
@@ -86,10 +93,18 @@ def tag_verl_model_for_zipsr(module: nn.Module) -> int:
             (parent_mod is not None and is_embedding_module(parent_mod, parent_name))
             or _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS)
         )
-        is_norm = (parent_mod is not None and is_1d_norm_module(parent_mod)) or (p.ndim < 2)
+        is_norm = (parent_mod is not None and is_1d_norm_module(parent_mod)) or (
+            p.ndim <= 1 and _is_norm_param_name(name)
+        )
+        is_conv = (parent_mod is not None and isinstance(parent_mod, _CONV_MODULES)) or _is_conv_param_name(
+            name, p
+        )
+        is_moe = (not is_emb) and (not is_norm) and (not is_conv) and is_moe_grouped_tensor(name, p, parent_mod)
         setattr(p, _PARAM_NAME_ATTR, name)
         setattr(p, _PARAM_IS_EMB_ATTR, bool(is_emb))
         setattr(p, _PARAM_IS_NORM_ATTR, bool(is_norm))
+        setattr(p, _PARAM_IS_CONV_ATTR, bool(is_conv))
+        setattr(p, _PARAM_IS_MOE_GROUPED_ATTR, bool(is_moe))
         tagged += 1
     return tagged
 
@@ -136,58 +151,75 @@ class ZipSRVerlAdamW(ZipSRAdamW):
             all_tagged = bool(p_list) and all(hasattr(p, _PARAM_NAME_ATTR) for p in p_list)
             if all_tagged:
                 named_params = [(str(getattr(p, _PARAM_NAME_ATTR)), p) for p in p_list]
+                pats = tuple(exempt_cautious_patterns)
                 exempt_names = match_exempt_cautious_names(
-                    [n for n, _ in named_params], patterns=exempt_cautious_patterns
+                    [n for n, _ in named_params], patterns=pats
                 )
-                # Bucket identically to `split_zipsr_param_groups`:
-                # (is_emb, is_norm, use_decay, is_exempt) -> (params, names)
-                buckets: dict[tuple[bool, bool, bool, bool], tuple[list[torch.Tensor], list[str]]] = {}
+                emb_ids: set[int] = set()
+                norm_ids: set[int] = set()
+                conv_ids: set[int] = set()
+                moe_grouped_ids: dict[int, bool] = {}
+                promoted_any = False
+                has_non_fp32 = False
                 for name, p in named_params:
                     if not p.requires_grad:
                         continue
+                    pid = id(p)
                     is_emb = bool(getattr(p, _PARAM_IS_EMB_ATTR, False))
                     is_norm = bool(getattr(p, _PARAM_IS_NORM_ATTR, False))
-                    is_exempt = name in exempt_names
-                    if is_exempt:
-                        exempt_ids.add(id(p))
-                    keep_fp32 = (promote_embeddings and is_emb) or (promote_norms and is_norm) or (p.ndim < 2)
-                    no_decay = is_norm or p.ndim < 2 or name.endswith(".bias") or name == "bias"
-                    use_decay = not no_decay
+                    is_conv = bool(getattr(p, _PARAM_IS_CONV_ATTR, False))
+                    if is_emb and promote_embeddings:
+                        emb_ids.add(pid)
+                    if is_norm and promote_norms:
+                        norm_ids.add(pid)
+                    if is_conv:
+                        conv_ids.add(pid)
+                    moe_grouped_ids[pid] = bool(getattr(p, _PARAM_IS_MOE_GROUPED_ATTR, False))
+                    if is_emb or is_conv or name in exempt_names:
+                        exempt_ids.add(pid)
+                    keep_fp32 = (promote_embeddings and is_emb) or (promote_norms and is_norm)
                     if keep_fp32:
                         if p.is_floating_point() and p.dtype != torch.float32:
                             p.data = p.data.to(dtype=torch.float32)
-                    else:
-                        is_lora = _name_matches_patterns(name, ("lora_a", "lora_b"))
-                        if (
-                            mode != "fp32_master"
-                            and cast_2d_to_bf16
-                            and not is_lora
-                            and p.is_floating_point()
-                            and p.dtype == torch.float32
-                        ):
-                            p.data = p.data.to(dtype=torch.bfloat16)
-                    bkey = (is_emb, is_norm, use_decay, is_exempt)
-                    if bkey not in buckets:
-                        buckets[bkey] = ([], [])
-                    buckets[bkey][0].append(p)
-                    buckets[bkey][1].append(name)
+                            promoted_any = True
+                    elif (
+                        mode != "fp32_master"
+                        and cast_2d_to_bf16
+                        and p.ndim >= 2
+                        and not is_conv
+                        and not _name_matches_patterns(name, ("lora_a", "lora_b"))
+                        and p.is_floating_point()
+                        and p.dtype == torch.float32
+                    ):
+                        p.data = p.data.to(dtype=torch.bfloat16)
+                    if p.is_floating_point() and p.dtype != torch.float32:
+                        has_non_fp32 = True
 
-                groups: list[dict[str, Any]] = []
-                for (is_emb, is_norm, use_decay, is_exempt), (g_params, g_names) in buckets.items():
-                    if not g_params:
-                        continue
-                    groups.append(
-                        {
-                            "params": g_params,
-                            "param_names": g_names,
-                            "weight_decay": float(weight_decay) if use_decay else 0.0,
-                            "zipsr_emb": bool(is_emb),
-                            "zipsr_norm": bool(is_norm),
-                            "fp32_state": bool(is_norm or (is_emb and emb_state_fp32)),
-                            "cautious_exempt": bool(is_exempt),
-                        }
+                if promoted_any and has_non_fp32:
+                    warnings.warn(
+                        "ZipSRVerlAdamW promoted embedding/norm parameters to FP32 while leaving "
+                        "other trainable weights in non-FP32 (e.g. BF16). Run forward passes under "
+                        "torch.amp.autocast(..., dtype=torch.bfloat16) or pass promote_embeddings=False/promote_norms=False.",
+                        UserWarning,
+                        stacklevel=2,
                     )
-                final_params = groups
+
+                quant_groups, fp32_groups = _build_groups_from_named_params(
+                    named_params,
+                    emb_ids,
+                    norm_ids,
+                    exempt_ids,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    betas=betas,
+                    eps=eps,
+                    emb_state_fp32=emb_state_fp32,
+                    pats=pats,
+                    no_decay_1d=True,
+                    conv_ids=conv_ids,
+                    moe_grouped_ids=moe_grouped_ids,
+                )
+                final_params = quant_groups + fp32_groups
             else:
                 if eff_use_cautious:
                     if require_param_names_for_cautious:

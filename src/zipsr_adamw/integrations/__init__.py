@@ -11,51 +11,61 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Framework integration adapters for TorchTitan, Accelerate, HF Trainer, TRL, verl, Axolotl, and LLaMA-Factory."""
+"""Framework integration adapters for TorchTitan, Accelerate, HF Trainer, TRL, verl, Axolotl, and LLaMA-Factory.
 
-from .accelerate import AccelerateZipSRBridge
-from .axolotl import ZipSRAxolotlPlugin
-from .hf_trainer import (
-    ZipSROptimizerFactory,
-    ZipSRTrainerMixin,
-    compute_chunked_ce_loss,
-    make_zipsr_factory,
-    resolve_base_and_lm_head,
-)
-from .llamafactory import (
-    build_llamafactory_zipsr_optimizer,
-    patch_llamafactory_custom_trainer,
-)
-from .muon import MuonWithZipSRAux, newton_schulz_5, split_muon_and_zipsr_param_groups
-from .torchtitan import ZipSRTitanConfig, ZipSRTitanOptimizer
-from .trl import ZipSRTRLConfig, make_zipsr_grpo_trainer_cls, make_zipsr_sft_trainer_cls
-from .verl import (
-    ZipSRVerlAdamW,
-    build_verl_tier0_config,
-    tag_verl_model_for_zipsr,
-    verl_chunked_logps_entropy,
-)
+Uses lazy PEP 562 `__getattr__` so importing `zipsr_adamw` or `zipsr_adamw.integrations`
+never eagerly imports optional third-party frameworks (`axolotl`, `vllm`, `sglang`, `trl`, `verl`).
+"""
 
-__all__ = [
-    "AccelerateZipSRBridge",
-    "MuonWithZipSRAux",
-    "ZipSRAxolotlPlugin",
-    "ZipSROptimizerFactory",
-    "ZipSRTRLConfig",
-    "ZipSRTitanConfig",
-    "ZipSRTitanOptimizer",
-    "ZipSRTrainerMixin",
-    "ZipSRVerlAdamW",
-    "build_llamafactory_zipsr_optimizer",
-    "build_verl_tier0_config",
-    "compute_chunked_ce_loss",
-    "make_zipsr_factory",
-    "make_zipsr_grpo_trainer_cls",
-    "make_zipsr_sft_trainer_cls",
-    "newton_schulz_5",
-    "patch_llamafactory_custom_trainer",
-    "resolve_base_and_lm_head",
-    "split_muon_and_zipsr_param_groups",
-    "tag_verl_model_for_zipsr",
-    "verl_chunked_logps_entropy",
-]
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+_EXPORTS: dict[str, tuple[str, str]] = {
+    "AccelerateZipSRBridge": (".accelerate", "AccelerateZipSRBridge"),
+    "FlattenedTensorMetadata": (".tensor_bucket", "FlattenedTensorMetadata"),
+    "MuonWithZipSRAux": (".muon", "MuonWithZipSRAux"),
+    "ZipSRAxolotlPlugin": (".axolotl", "ZipSRAxolotlPlugin"),
+    "ZipSRFlattenedTensorBucket": (".tensor_bucket", "ZipSRFlattenedTensorBucket"),
+    "ZipSRHostOptimizer": (".megatrain", "ZipSRHostOptimizer"),
+    "ZipSROptimizerFactory": (".hf_trainer", "ZipSROptimizerFactory"),
+    "ZipSRTRLConfig": (".trl", "ZipSRTRLConfig"),
+    "ZipSRTitanConfig": (".torchtitan", "ZipSRTitanConfig"),
+    "ZipSRTitanOptimizer": (".torchtitan", "ZipSRTitanOptimizer"),
+    "ZipSRTrainerMixin": (".hf_trainer", "ZipSRTrainerMixin"),
+    "ZipSRVerlAdamW": (".verl", "ZipSRVerlAdamW"),
+    "ZipSRWeightSync": (".rlvr_sync", "ZipSRWeightSync"),
+    "attach_zipsr_to_megatrain": (".megatrain", "attach_zipsr_to_megatrain"),
+    "build_llamafactory_zipsr_optimizer": (".llamafactory", "build_llamafactory_zipsr_optimizer"),
+    "build_verl_tier0_config": (".verl", "build_verl_tier0_config"),
+    "compute_chunked_ce_loss": (".hf_trainer", "compute_chunked_ce_loss"),
+    "default_moe_weight_mapper": (".rlvr_sync", "default_moe_weight_mapper"),
+    "make_zipsr_factory": (".hf_trainer", "make_zipsr_factory"),
+    "make_zipsr_grpo_trainer_cls": (".trl", "make_zipsr_grpo_trainer_cls"),
+    "make_zipsr_sft_trainer_cls": (".trl", "make_zipsr_sft_trainer_cls"),
+    "newton_schulz_5": (".muon", "newton_schulz_5"),
+    "patch_llamafactory_custom_trainer": (".llamafactory", "patch_llamafactory_custom_trainer"),
+    "resolve_base_and_lm_head": (".hf_trainer", "resolve_base_and_lm_head"),
+    "split_muon_and_zipsr_param_groups": (".muon", "split_muon_and_zipsr_param_groups"),
+    "sr_cast_fp32_to_bf16": (".rlvr_sync", "sr_cast_fp32_to_bf16"),
+    "tag_verl_model_for_zipsr": (".verl", "tag_verl_model_for_zipsr"),
+    "verl_chunked_logps_entropy": (".verl", "verl_chunked_logps_entropy"),
+}
+
+__all__ = sorted(_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    spec = _EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    mod = importlib.import_module(mod_name, __name__)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(list(globals().keys()) + __all__)

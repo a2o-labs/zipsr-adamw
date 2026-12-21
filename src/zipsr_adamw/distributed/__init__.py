@@ -11,20 +11,54 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Distributed state subclasses and DDP transient FP32 communication hooks."""
+"""Distributed state subclasses, host/expert offloaders, and step-in-backward controllers.
 
-from .cpu_offload import CPUOffloadZipSR
-from .ddp_controller import DDPTransientFP32GradController
-from .state_subclass import (
-    TORCHAO_BASE_AVAILABLE,
-    ZipSRState4Bit,
-    wrap_local_state_for_dtensor,
-)
+Uses lazy PEP 562 `__getattr__` to avoid circular imports with `optim.py` and keep
+`import zipsr_adamw` lightweight.
+"""
 
-__all__ = [
-    "CPUOffloadZipSR",
-    "DDPTransientFP32GradController",
-    "TORCHAO_BASE_AVAILABLE",
-    "ZipSRState4Bit",
-    "wrap_local_state_for_dtensor",
-]
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+_EXPORTS: dict[str, tuple[str, str]] = {
+    "CPUOffloadZipSR": (".cpu_offload", "CPUOffloadZipSR"),
+    "DDPTransientFP32GradController": (".ddp_controller", "DDPTransientFP32GradController"),
+    "DualPagedMoEHandle": (".moe_weight_hooks", "DualPagedMoEHandle"),
+    "ExpertLRUCache": (".moe_weight_hooks", "ExpertLRUCache"),
+    "ExpertPagedZipSR": (".expert_pager", "ExpertPagedZipSR"),
+    "FSDP2StepInBackwardController": (".fsdp2_controller", "FSDP2StepInBackwardController"),
+    "LayerPagedZipSR": (".layer_pager", "LayerPagedZipSR"),
+    "TORCHAO_BASE_AVAILABLE": (".state_subclass", "TORCHAO_BASE_AVAILABLE"),
+    "ZeroSyncInBackwardClipper": (".fsdp2_controller", "ZeroSyncInBackwardClipper"),
+    "ZipSRState4Bit": (".state_subclass", "ZipSRState4Bit"),
+    "attach_dual_paged_moe_hooks": (".moe_weight_hooks", "attach_dual_paged_moe_hooks"),
+    "estimate_megatrain_vs_zipsr_host_ram": (
+        ".layer_pager",
+        "estimate_megatrain_vs_zipsr_host_ram",
+    ),
+    "estimate_moe_host_ram_bytes": (".expert_pager", "estimate_moe_host_ram_bytes"),
+    "validate_or_rescale_ema_norm_for_world_size": (
+        ".fsdp2_controller",
+        "validate_or_rescale_ema_norm_for_world_size",
+    ),
+    "wrap_local_state_for_dtensor": (".state_subclass", "wrap_local_state_for_dtensor"),
+}
+
+__all__ = sorted(_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    spec = _EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    mod = importlib.import_module(mod_name, __name__)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(list(globals().keys()) + __all__)

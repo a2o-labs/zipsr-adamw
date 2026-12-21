@@ -185,6 +185,8 @@ def make_zipsr_factory(
     capturable: bool = False,
     global_seed: int = 0,
     state_format: str = "packed",
+    expert_chunked_3d: bool = False,
+    lazy_expert_step: bool = True,
 ) -> tuple[type[ZipSRAdamW], dict[str, Any]] | ZipSRAdamW:
     """Build a model-aware `ZipSRAdamW`, or return `(ZipSRAdamW, kwargs)` when `model is None`.
 
@@ -213,6 +215,8 @@ def make_zipsr_factory(
         "capturable": bool(capturable),
         "global_seed": int(global_seed),
         "state_format": state_format,
+        "expert_chunked_3d": bool(expert_chunked_3d),
+        "lazy_expert_step": bool(lazy_expert_step),
     }
     if model is None:
         warnings.warn(

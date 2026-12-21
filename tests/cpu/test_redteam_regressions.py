@@ -462,7 +462,7 @@ def _dtensor_p1_04_worker(rank: int, world_size: int, port: int, q: mp.Queue) ->
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size)
     try:
         mesh = init_device_mesh("cpu", (world_size,))
-        full_w = torch.randn(190, 64, dtype=torch.bfloat16)
+        full_w = torch.randn(190, 128, dtype=torch.bfloat16)
         dt_uneven = nn.Parameter(distribute_tensor(full_w, mesh, [Shard(0)]))
         cfg = ZipSRTitanConfig(use_triton=False)
         assert cfg.state_format == "auto"

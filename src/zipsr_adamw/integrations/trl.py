@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
 from ..distributed.cpu_offload import CPUOffloadZipSR
+from ..distributed.expert_pager import ExpertPagedZipSR
 from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
 from ..optim import build_zipsr_adamw
 from .hf_trainer import compute_chunked_ce_loss, resolve_base_and_lm_head
@@ -45,6 +46,9 @@ class ZipSRTRLConfig:
     use_chunked_ce: bool = True
     chunk_size: int = 2048
     cpu_offload: bool = False
+    expert_paged: bool | None = None
+    page_mode: Literal["states_only", "weights_and_states"] = "states_only"
+    hot_cache_experts: int = 0
     zipsr_kwargs: dict[str, Any] = field(default_factory=dict)
 
 
@@ -74,7 +78,16 @@ def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> An
         )
         opt: Any = bundle.optimizer
         if cfg.cpu_offload:
-            opt = CPUOffloadZipSR(opt)
+            use_paged = bool(cfg.expert_paged) if cfg.expert_paged is not None else bool(opt.expert_chunked_3d)
+            if use_paged:
+                opt = ExpertPagedZipSR(
+                    opt,
+                    model=trainer.model,
+                    page_mode=cfg.page_mode,
+                    hot_cache_experts=int(cfg.hot_cache_experts),
+                )
+            else:
+                opt = CPUOffloadZipSR(opt)
         trainer.optimizer = opt
     return trainer.optimizer
 

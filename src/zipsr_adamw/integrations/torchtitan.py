@@ -44,9 +44,9 @@ from ..quant import ADAMW4BIT_BLOCK_SIZE
 def _check_supported_accelerator() -> None:
     if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "current_accelerator"):
         acc = torch.accelerator.current_accelerator()
-        if acc is not None and acc.type not in ("cuda", "cpu"):
+        if acc is not None and acc.type not in ("cuda", "xpu", "cpu"):
             raise RuntimeError(
-                f"ZipSRTitanOptimizer currently supports 'cuda' (incl. ROCm) and 'cpu', got {acc.type!r}"
+                f"ZipSRTitanOptimizer currently supports 'cuda' (incl. ROCm), 'xpu', and 'cpu', got {acc.type!r}"
             )
 
 
@@ -75,6 +75,8 @@ class ZipSRTitanConfig:
     global_seed: int = 0
     state_format: str = "auto"
     block_size: int = ADAMW4BIT_BLOCK_SIZE
+    expert_chunked_3d: bool = False
+    lazy_expert_step: bool = True
 
     def build(
         self,
@@ -131,6 +133,8 @@ class ZipSRTitanOptimizer(ZipSRAdamW):
             sharded_optimizer=sharded,
             rank=rank,
             state_format=config.state_format,
+            expert_chunked_3d=config.expert_chunked_3d,
+            lazy_expert_step=config.lazy_expert_step,
         )
 
     def load_state_dict(
@@ -185,7 +189,10 @@ def match_titan_param_group(
         eps=config.eps,
         promote_embeddings=config.promote_embeddings,
         promote_norms=config.promote_norms,
+        promote_dtypes=False,
+        emb_state_fp32=config.emb_state_fp32,
         exempt_cautious_patterns=config.exempt_cautious_patterns,
+        block_size=config.block_size,
     )
     out: list[dict[str, Any]] = []
     for grp in quant_groups + fp32_groups:
