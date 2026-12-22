@@ -397,8 +397,8 @@ def test_redteam_v025_regressions() -> None:
     assert float(st8["step"].item()) == 0.0
 
     # RT2-1: unfreeze_module_for_zipsr must NOT re-promote giant repeating-block AdaLayerNorm*.
-    from zipsr_adamw.core.builder import unfreeze_module_for_zipsr
     from zipsr_adamw.fast_full_ft import enable_fast_full_ft
+    from zipsr_adamw.runtime.builder import unfreeze_module_for_zipsr
 
     class AdaLayerNormZero(nn.Module):
         def __init__(self) -> None:

@@ -31,6 +31,12 @@ from typing import Any
 import torch
 
 from ._device import get_device_module, safe_pin_memory
+from .core.plugin import (
+    ParamStepStats,
+    StepContext,
+    get_active_monitor_provider,
+    set_active_monitor_provider,
+)
 
 MONITOR_NUM_METRICS: int = 8
 
@@ -276,6 +282,82 @@ class ZipSRMonitor:
         self._unflushed_steps: int = 0
         self._flush_count: int = 0
         self._sink_history: list[dict[str, float]] = []
+        if get_active_monitor_provider() is None:
+            set_active_monitor_provider(_MONITOR_HOOK_PROVIDER)
+
+    name: str = "monitor"
+
+    def on_attach(self, optimizer: Any) -> None:
+        del optimizer
+        if get_active_monitor_provider() is None:
+            set_active_monitor_provider(_MONITOR_HOOK_PROVIDER)
+
+    def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
+        if not self.enabled:
+            return
+        if not getattr(optimizer, "_monitor_step_begun", False):
+            self.begin_step(step_ctx.step)
+
+    def on_param_post_step(
+        self,
+        optimizer: Any,
+        param: Any,
+        group: dict[str, Any],
+        stats: ParamStepStats | None,
+    ) -> None:
+        del optimizer, param, group
+        if not self.enabled or stats is None or stats.total_elems <= 0:
+            return
+        denom = float(stats.total_elems)
+        self.record_metrics(
+            sub_ulp_update_ratio=float(stats.sub_ulp_hits) / denom,
+            cautious_active_rate=float(stats.cautious_active) / denom,
+        )
+
+    def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
+        if not self.enabled:
+            return
+        if not bool(getattr(optimizer, "capturable", False)):
+            self.maybe_flush(step_ctx.step)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "ring_capacity": self.ring_capacity,
+            "flush_every": self.flush_every,
+            "enabled": self.enabled,
+            "last_flushed_step": self._last_flushed_step,
+            "unflushed_steps": self._unflushed_steps,
+            "flush_count": self._flush_count,
+            "ring": self.ring.detach().cpu().clone(),
+            "counts": self.counts.detach().cpu().clone(),
+            "step_ids": self.step_ids.detach().cpu().clone(),
+            "cursor": self.cursor.detach().cpu().clone(),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if "enabled" in state:
+            self.enabled = bool(state["enabled"])
+        if "flush_every" in state:
+            self.flush_every = int(state["flush_every"])
+        if "last_flushed_step" in state:
+            self._last_flushed_step = int(state["last_flushed_step"])
+        if "unflushed_steps" in state:
+            self._unflushed_steps = int(state["unflushed_steps"])
+        if "flush_count" in state:
+            self._flush_count = int(state["flush_count"])
+        if "ring" in state and isinstance(state["ring"], torch.Tensor):
+            self.ring.copy_(state["ring"].to(device=self.device, dtype=self.ring.dtype))
+        if "counts" in state and isinstance(state["counts"], torch.Tensor):
+            self.counts.copy_(state["counts"].to(device=self.device, dtype=self.counts.dtype))
+        if "step_ids" in state and isinstance(state["step_ids"], torch.Tensor):
+            self.step_ids.copy_(state["step_ids"].to(device=self.device, dtype=self.step_ids.dtype))
+        if "cursor" in state and isinstance(state["cursor"], torch.Tensor):
+            self.cursor.copy_(state["cursor"].to(device=self.device, dtype=self.cursor.dtype))
+
+    def on_detach(self, optimizer: Any) -> None:
+        del optimizer
+        if self.enabled:
+            self.drain()
 
     def add_sink(self, sink: Any) -> None:
         self.sinks.append(sink)
@@ -639,6 +721,46 @@ def finish_opt_monitor(
         and not bool(getattr(optimizer, "capturable", False))
     ):
         mon.maybe_flush(int(getattr(optimizer, "_monitor_step_idx", 0)))
+
+
+class _MonitorHookProvider:
+    """Default `MonitorHookProtocol` implementation registered by `zipsr_adamw.monitor`."""
+
+    def active_monitor_step(self, optimizer: Any) -> int | torch.Tensor:
+        return active_monitor_step(optimizer)
+
+    def begin_opt_monitor(self, optimizer: Any, *, fallback_monitor: Any = None) -> None:
+        begin_opt_monitor(optimizer, fallback_monitor=fallback_monitor)
+
+    def finish_opt_monitor(
+        self,
+        optimizer: Any,
+        use_flush: bool = True,
+        *,
+        fallback_monitor: Any = None,
+    ) -> None:
+        finish_opt_monitor(optimizer, use_flush=use_flush, fallback_monitor=fallback_monitor)
+
+    def record_optimizer_step_stats(
+        self,
+        monitor: Any,
+        *,
+        step: int | Any,
+        st: dict[str, Any] | None = None,
+        lr_scale: Any = None,
+        active_mask: Any = None,
+    ) -> None:
+        record_optimizer_step_stats(
+            monitor,
+            step=step,
+            st=st,
+            lr_scale=lr_scale,
+            active_mask=active_mask,
+        )
+
+
+_MONITOR_HOOK_PROVIDER = _MonitorHookProvider()
+set_active_monitor_provider(_MONITOR_HOOK_PROVIDER)
 
 
 __all__ = [

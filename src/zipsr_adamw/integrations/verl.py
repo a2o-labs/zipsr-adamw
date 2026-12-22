@@ -26,6 +26,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from ..core.runtime_meta import StagedParamTags, get_staged_param_tags, stage_param_tags
 from ..grouping import (
     _CONV_MODULES,
     _DIRECT_EMBED_PARAM_TOKENS,
@@ -41,12 +42,6 @@ from ..grouping import (
 )
 from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
 from ..optim import ZipSRAdamW
-
-_PARAM_NAME_ATTR = "_zipsr_param_name"
-_PARAM_IS_EMB_ATTR = "_zipsr_is_emb"
-_PARAM_IS_NORM_ATTR = "_zipsr_is_norm"
-_PARAM_IS_CONV_ATTR = "_zipsr_is_conv"
-_PARAM_IS_MOE_GROUPED_ATTR = "_zipsr_is_moe_grouped"
 
 
 def build_verl_tier0_config(
@@ -119,11 +114,16 @@ def tag_verl_model_for_zipsr(module: nn.Module) -> int:
             and (not is_conv)
             and is_moe_grouped_tensor(name, p, parent_mod)
         )
-        setattr(p, _PARAM_NAME_ATTR, name)
-        setattr(p, _PARAM_IS_EMB_ATTR, bool(is_emb))
-        setattr(p, _PARAM_IS_NORM_ATTR, bool(is_norm))
-        setattr(p, _PARAM_IS_CONV_ATTR, bool(is_conv))
-        setattr(p, _PARAM_IS_MOE_GROUPED_ATTR, bool(is_moe))
+        stage_param_tags(
+            p,
+            StagedParamTags(
+                name=name,
+                is_emb=bool(is_emb),
+                is_norm=bool(is_norm),
+                is_conv=bool(is_conv),
+                is_moe_grouped=bool(is_moe),
+            ),
+        )
         tagged += 1
     return tagged
 
@@ -182,9 +182,13 @@ class ZipSRVerlAdamW(ZipSRAdamW):
             final_params: Any = raw_items
         else:
             p_list: list[torch.Tensor] = raw_items  # type: ignore[assignment]
-            all_tagged = bool(p_list) and all(hasattr(p, _PARAM_NAME_ATTR) for p in p_list)
+            staged_list = [get_staged_param_tags(p) for p in p_list]
+            all_tagged = bool(p_list) and all(t is not None for t in staged_list)
             if all_tagged:
-                named_params = [(str(getattr(p, _PARAM_NAME_ATTR)), p) for p in p_list]
+                tags_by_pid = {
+                    id(p): t for p, t in zip(p_list, staged_list, strict=True) if t is not None
+                }
+                named_params = [(tags_by_pid[id(p)].name, p) for p in p_list]
                 pats = tuple(exempt_cautious_patterns)
                 exempt_names = match_exempt_cautious_names(
                     [n for n, _ in named_params], patterns=pats
@@ -199,16 +203,17 @@ class ZipSRVerlAdamW(ZipSRAdamW):
                     if not p.requires_grad:
                         continue
                     pid = id(p)
-                    is_emb = bool(getattr(p, _PARAM_IS_EMB_ATTR, False))
-                    is_norm = bool(getattr(p, _PARAM_IS_NORM_ATTR, False))
-                    is_conv = bool(getattr(p, _PARAM_IS_CONV_ATTR, False))
+                    tag = tags_by_pid[pid]
+                    is_emb = bool(tag.is_emb)
+                    is_norm = bool(tag.is_norm)
+                    is_conv = bool(tag.is_conv)
                     if is_emb and promote_embeddings:
                         emb_ids.add(pid)
                     if is_norm and promote_norms:
                         norm_ids.add(pid)
                     if is_conv:
                         conv_ids.add(pid)
-                    moe_grouped_ids[pid] = bool(getattr(p, _PARAM_IS_MOE_GROUPED_ATTR, False))
+                    moe_grouped_ids[pid] = bool(tag.is_moe_grouped)
                     if is_emb or is_conv or name in exempt_names:
                         exempt_ids.add(pid)
                     keep_fp32 = (promote_embeddings and is_emb) or (promote_norms and is_norm)

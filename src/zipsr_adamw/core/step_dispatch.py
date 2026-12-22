@@ -26,11 +26,6 @@ import torch
 import torch.nn as nn
 
 from .._dtensor import is_dtensor, unwrap_local, wrap_like_dtensor
-from ..distributed.state_subclass import (
-    ZipSRState4Bit,
-    is_zipsr_state_4bit,
-    wrap_local_state_for_dtensor,
-)
 from ..grouping import split_zipsr_named_params, split_zipsr_param_groups
 from ..kernels.backend import WEIGHT_MODE_BF16_INT8_KAHAN, resolve_backend_profile
 from ..kernels.triton_moe3d import (
@@ -38,9 +33,15 @@ from ..kernels.triton_moe3d import (
     init_moe3d_expert_state,
     launch_zipsr_moe3d_step,
 )
-from ..monitor import active_monitor_step, record_optimizer_step_stats
 from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
 from ..seed import to_signed_i64
+from .plugin import active_monitor_step, record_optimizer_step_stats
+from .runtime_meta import get_param_name
+from .state_subclass import (
+    ZipSRState4Bit,
+    is_zipsr_state_4bit,
+    wrap_local_state_for_dtensor,
+)
 
 
 def resolve_init_param_groups(
@@ -180,7 +181,7 @@ def record_odd_dim_fp32_fallback(optimizer: Any, p: torch.Tensor, n_local: int) 
     """Record odd-dim (`numel % block_size != 0`) FP32 fallback according to `warn_non_multiple`."""
     pid = id(p)
     p_local = unwrap_local(p)
-    name = str(getattr(p, "_zipsr_name", "") or f"shape{tuple(int(d) for d in p_local.shape)}")
+    name = get_param_name(p, optimizer) or f"shape{tuple(int(d) for d in p_local.shape)}"
     fmap: dict[int, tuple[str, int]] = optimizer._odd_dim_fp32_fallback_map
     if pid not in fmap:
         fmap[pid] = (name, int(n_local) * 8)
@@ -1167,7 +1168,7 @@ def apply_target_ema_fp32_param(
         from ..seed import derive_hsdp_sr_seed, extract_dtensor_shard_coord
 
         step_val = int(getattr(optimizer, "_global_step", 0))
-        fqn = str(getattr(p, "_zipsr_name", "") or getattr(target, "name", "") or id(p))
+        fqn = get_param_name(p, optimizer) or str(getattr(target, "name", "") or id(p))
         shard_coord = extract_dtensor_shard_coord(target.target_param)
         p_seed = derive_hsdp_sr_seed(
             int(getattr(optimizer, "global_seed", 0)), step_val, fqn, shard_coord

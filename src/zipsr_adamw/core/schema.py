@@ -25,7 +25,6 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from .._dtensor import unwrap_local
-from ..distributed.state_subclass import ZipSRState4Bit
 from ..kernels.backend import (
     WEIGHT_MODE_BF16_INT8_KAHAN,
     WEIGHT_MODE_BF16_RTN_ECO050,
@@ -34,6 +33,8 @@ from ..kernels.backend import (
 )
 from ..kernels.triton_moe3d import moe_expert_state_geometry
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
+from .runtime_meta import get_logical_shape
+from .state_subclass import ZipSRState4Bit
 
 ZIPSR_STATE_SCHEMA_VERSION: int = 2
 
@@ -107,9 +108,9 @@ def validate_group_hparams(group: dict[str, Any]) -> None:
 
 
 def resolve_logical_param_shape(p: torch.Tensor) -> tuple[int, ...]:
-    """Resolve local logical shape, honoring `_zipsr_logical_shape` on `(0,)` sentinels."""
+    """Resolve local logical shape, honoring sentinel logical-shape registry metadata."""
     p_local = unwrap_local(p)
-    raw_log_sh = getattr(p, "_zipsr_logical_shape", None)
+    raw_log_sh = get_logical_shape(p)
     if p_local.numel() == 0 and raw_log_sh:
         return tuple(int(d) for d in raw_log_sh)
     return tuple(int(d) for d in p_local.shape)

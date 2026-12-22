@@ -171,8 +171,11 @@ def test_layer_paged_zipsr_convergence_sentinels_and_detach() -> None:
     orig_shapes = {n: tuple(p.shape) for n, p in model.named_parameters()}
     orig_dtypes = {n: p.dtype for n, p in model.named_parameters()}
 
+    from zipsr_adamw.core.runtime_meta import get_layer_pager
+
     pager = LayerPagedZipSR(model, lr=3e-3, weight_decay=0.01, pin_memory=False, use_triton=False)
-    assert model._zipsr_layer_pager is pager
+    assert not hasattr(model, "_zipsr_layer_pager")
+    assert get_layer_pager(model) is pager
     # Eligible 2D trunk weights replaced with 0-element sentinels; Emb32/LN32 stay live FP32.
     assert model.embed_tokens.weight.numel() == 64 * 64
     assert model.embed_tokens.weight.dtype == torch.float32
@@ -219,6 +222,7 @@ def test_layer_paged_zipsr_convergence_sentinels_and_detach() -> None:
     paged_names = {n for n, p in model.named_parameters() if p in pager.host_weights}
     pager.detach_layer_hooks()
     assert not hasattr(model, "_zipsr_layer_pager")
+    assert get_layer_pager(model) is None
     for n, p in model.named_parameters():
         assert tuple(p.shape) == orig_shapes[n]
         expected_dt = torch.bfloat16 if n in paged_names else orig_dtypes[n]

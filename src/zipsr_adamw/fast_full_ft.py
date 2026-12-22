@@ -41,8 +41,9 @@ import torch
 import torch.nn as nn
 
 from ._device import get_device_module, safe_pin_memory
+from .core.runtime_meta import get_host_weight, get_layer_pager
 from .distributed.layer_pager import LayerPagedZipSR
-from .presets import build_zipsr_preset
+from .runtime.presets import build_zipsr_preset
 
 PackingBackend = Literal["flash_varlen", "flex_attention", "sdpa", "none"]
 LMHeadBackend = Literal["zipsr", "liger", "standard"]
@@ -174,9 +175,7 @@ def activation_offload_context(
         if tensor.is_sparse or tensor.is_meta:
             return tensor
         # Skip paged-weight materializations & stride-0 / expanded views (RT2-04/RT2-08).
-        if getattr(tensor, "_zipsr_layer_pager", None) is not None or hasattr(
-            tensor, "_zipsr_host_weight"
-        ):
+        if get_layer_pager(tensor) is not None or get_host_weight(tensor) is not None:
             return tensor
         nbytes = int(tensor.numel() * tensor.element_size())
         if nbytes == 0 or nbytes < threshold:
@@ -371,7 +370,7 @@ def enable_fast_full_ft(
     if gradient_checkpointing:
         _enable_grad_checkpointing(model)
 
-    from .presets import PRESET_CONFIGS, resolve_domain_preset
+    from .runtime.presets import PRESET_CONFIGS, resolve_domain_preset
 
     canon_preset = resolve_domain_preset(preset)
     pcfg = PRESET_CONFIGS[canon_preset]

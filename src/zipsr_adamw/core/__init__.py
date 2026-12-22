@@ -11,11 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Modular core internals for `ZipSRAdamW` (schema, CPU/eager kernels, dispatch, builder)."""
+"""Modular core internals for `ZipSRAdamW` (schema, CPU/eager kernels, dispatch, plugin, metadata)."""
 
 from __future__ import annotations
 
-from .builder import ZipSRBundle, build_zipsr_adamw
+from .plugin import ParamStepStats, StepContext, StepControllerProtocol, ZipSRPlugin
+from .runtime_meta import (
+    RuntimeAttachmentRegistry,
+    StagedParamTags,
+    get_param_name,
+    get_param_role_flags,
+    register_param_names_in_groups,
+)
 from .schema import (
     SUPPORTED_MODES,
     ZIPSR_STATE_SCHEMA_VERSION,
@@ -38,16 +45,23 @@ from .step_cpu import (
 )
 
 __all__ = [
+    "ParamStepStats",
+    "RuntimeAttachmentRegistry",
     "SUPPORTED_MODES",
+    "StagedParamTags",
+    "StepContext",
+    "StepControllerProtocol",
     "ZIPSR_STATE_SCHEMA_VERSION",
-    "ZipSRBundle",
+    "ZipSRPlugin",
     "apply_cautious_block128",
     "build_state_meta",
-    "build_zipsr_adamw",
     "deserialize_load_state_dict",
     "flush_fp32_foreach_bucket",
+    "get_param_name",
+    "get_param_role_flags",
     "is_zero_lr",
     "migrate_v1_state_dict",
+    "register_param_names_in_groups",
     "resolve_logical_param_shape",
     "serialize_state_dict",
     "step_fp32_state_param",

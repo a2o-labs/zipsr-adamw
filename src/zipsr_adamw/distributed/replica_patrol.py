@@ -35,6 +35,7 @@ import torch
 import torch.distributed as dist
 
 from .._dtensor import unwrap_local
+from ..core.plugin import ParamStepStats, StepContext
 from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton
 from ..seed import to_signed_i64
 
@@ -510,6 +511,60 @@ class HSDPReplicaHashPatrol:
             "resynced": resynced,
             "hashes": hashes.detach().clone(),
         }
+
+    name: str = "hsdp_replica_hash_patrol"
+
+    def on_attach(self, optimizer: Any) -> None:
+        del optimizer
+
+    def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
+        del optimizer, step_ctx
+
+    def on_param_post_step(
+        self,
+        optimizer: Any,
+        param: Any,
+        group: dict[str, Any],
+        stats: ParamStepStats | None,
+    ) -> None:
+        del optimizer, param, group, stats
+
+    def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
+        if self._closed:
+            return
+        params = [p for g in getattr(optimizer, "param_groups", ()) for p in g.get("params", ())]
+        self.step_patrol(step_ctx.step, params, optimizer=optimizer)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "patrol_interval": self.patrol_interval,
+            "on_drift": self.on_drift,
+            "drift_count": self.drift_count,
+            "resync_count": self.resync_count,
+            "patrols_run": self.patrols_run,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if "patrol_interval" in state:
+            self.patrol_interval = int(state["patrol_interval"])
+        if "on_drift" in state:
+            mode = str(state["on_drift"])
+            if mode not in ("broadcast_src0", "warn", "raise"):
+                raise ValueError(f"Invalid on_drift={mode!r}")
+            self.on_drift = mode  # type: ignore[assignment]
+        if "drift_count" in state:
+            self.drift_count = int(state["drift_count"])
+        if "resync_count" in state:
+            self.resync_count = int(state["resync_count"])
+        if "patrols_run" in state:
+            self.patrols_run = int(state["patrols_run"])
+
+    def on_detach(self, optimizer: Any) -> None:
+        if not self._closed:
+            params = [
+                p for g in getattr(optimizer, "param_groups", ()) for p in g.get("params", ())
+            ]
+            self._finalize_pending(params, optimizer=optimizer)
 
     def close(self) -> None:
         """Join any un-drained async patrol collective before process-group teardown (`RT030-11`)."""

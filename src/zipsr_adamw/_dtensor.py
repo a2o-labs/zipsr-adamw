@@ -47,8 +47,10 @@ def _contiguous_stride(shape: Sequence[int]) -> tuple[int, ...]:
 
 
 def global_shape(t: torch.Tensor) -> tuple[int, ...]:
-    """Return the canonical global tensor shape, honoring `_zipsr_logical_shape` sentinels."""
-    raw_log = getattr(t, "_zipsr_logical_shape", None)
+    """Return the canonical global tensor shape, honoring sentinel logical-shape metadata."""
+    from .core.runtime_meta import get_logical_shape
+
+    raw_log = get_logical_shape(t)
     if unwrap_local(t).numel() == 0 and raw_log:
         return tuple(int(d) for d in raw_log)
     return tuple(int(d) for d in t.shape)

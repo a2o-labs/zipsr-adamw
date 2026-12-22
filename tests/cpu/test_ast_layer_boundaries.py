@@ -27,7 +27,6 @@ _CORE_TOP_LEVEL_FILES = frozenset(
         "_dtensor.py",
         "grouping.py",
         "optim.py",
-        "presets.py",
         "quant.py",
         "seed.py",
     }
@@ -40,6 +39,7 @@ _RUNTIME_TOP_LEVEL_FILES = frozenset(
         "ema.py",
         "fast_full_ft.py",
         "monitor.py",
+        "presets.py",
     }
 )
 
@@ -52,26 +52,11 @@ _ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "cli": frozenset({"core", "losses", "delta", "runtime", "integrations", "cli"}),
 }
 
-# Wave 0 temporary ratchet keyed by (source_relpath, target_relpath) so line shifts
-# from type fixes never churn the allowlist. Wave 1 clears every entry below.
-_WAVE0_LEGACY_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("core/builder.py", "controller.py"),
-        ("core/builder.py", "distributed/ddp_controller.py"),
-        ("core/schema.py", "distributed/state_subclass.py"),
-        ("core/step_dispatch.py", "distributed/state_subclass.py"),
-        ("core/step_dispatch.py", "monitor.py"),
-        ("delta/apply.py", "distributed/state_subclass.py"),
-        ("optim.py", "controller.py"),
-        ("optim.py", "monitor.py"),
-        ("presets.py", "anchor.py"),
-        ("presets.py", "ema.py"),
-        ("presets.py", "integrations/target_ema.py"),
-    }
-)
+# Wave 1 R3 burned every legacy upward edge down to zero.
+_WAVE0_LEGACY_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
-# Wave 0 ratchet ceiling; tighten to < 8000 in Wave 3 after R1/R3/R5 complete.
-_WAVE0_CORE_LOC_MAX = 15000
+# Wave 1 ratchet ceiling; tighten to < 8000 in Wave 3 after R1/R3/R5 complete.
+_WAVE0_CORE_LOC_MAX = 14500
 
 
 def _iter_python_files(root: Path) -> list[Path]:
@@ -85,7 +70,7 @@ def _classify_layer(rel: str) -> str:
         return "losses"
     if rel.startswith("delta/"):
         return "delta"
-    if rel.startswith("distributed/") or rel in _RUNTIME_TOP_LEVEL_FILES:
+    if rel.startswith(("distributed/", "runtime/")) or rel in _RUNTIME_TOP_LEVEL_FILES:
         return "runtime"
     if rel.startswith("integrations/"):
         return "integrations"
@@ -188,5 +173,76 @@ def test_ast_unidirectional_layer_boundaries_and_core_loc() -> None:
     )
     assert not stale, f"Stale entries in _WAVE0_LEGACY_ALLOWLIST (remove resolved edges): {stale}"
     assert core_loc <= _WAVE0_CORE_LOC_MAX, (
-        f"core layer exceeded Wave 0 LOC ratchet ({_WAVE0_CORE_LOC_MAX}): {core_loc}"
+        f"core layer exceeded Wave 1 LOC ratchet ({_WAVE0_CORE_LOC_MAX}): {core_loc}"
+    )
+
+
+def _const_str_bindings(tree: ast.AST) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            if (
+                isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+                and node.value.value.startswith("_zipsr_")
+            ):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        out[tgt.id] = node.value.value
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Name)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+                and node.value.value.startswith("_zipsr_")
+            ):
+                out[node.target.id] = node.value.value
+    return out
+
+
+def test_ast_zero_zipsr_attr_writes_and_zero_method_type() -> None:
+    violations: list[str] = []
+    allowed_owned = {("integrations/trl.py", "_zipsr_cfg")}
+
+    for path in _iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=rel)
+        zipsr_consts = _const_str_bindings(tree)
+
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr.startswith("_zipsr_")
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+            ):
+                if (rel, node.attr) in allowed_owned:
+                    continue
+                violations.append(f"{rel}:{node.lineno}: attr write/del .{node.attr}")
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                if (
+                    isinstance(fn, ast.Name)
+                    and fn.id in ("setattr", "delattr")
+                    and len(node.args) >= 2
+                ):
+                    attr_arg = node.args[1]
+                    attr_name: str | None = None
+                    if (
+                        isinstance(attr_arg, ast.Constant)
+                        and isinstance(attr_arg.value, str)
+                        and attr_arg.value.startswith("_zipsr_")
+                    ):
+                        attr_name = attr_arg.value
+                    elif isinstance(attr_arg, ast.Name) and attr_arg.id in zipsr_consts:
+                        attr_name = zipsr_consts[attr_arg.id]
+                    if attr_name is not None and (rel, attr_name) not in allowed_owned:
+                        violations.append(f"{rel}:{node.lineno}: {fn.id}(..., {attr_name!r})")
+                if (isinstance(fn, ast.Attribute) and fn.attr == "MethodType") or (
+                    isinstance(fn, ast.Name) and fn.id == "MethodType"
+                ):
+                    violations.append(f"{rel}:{node.lineno}: MethodType call forbidden")
+
+    assert not violations, "Forbidden _zipsr_* attribute write(s) / MethodType:\n" + "\n".join(
+        sorted(violations)
     )

@@ -24,7 +24,8 @@ import torch.nn as nn
 from .._dtensor import is_dtensor as _is_dtensor
 from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
 from ..losses.chunked_ce import _is_plain_linear, chunked_linear_cross_entropy
-from ..optim import ZipSRAdamW, build_zipsr_adamw
+from ..optim import ZipSRAdamW
+from ..runtime.builder import build_zipsr_adamw
 
 _WARNED_SOFTCAP_FALLBACK: set[int] = set()
 

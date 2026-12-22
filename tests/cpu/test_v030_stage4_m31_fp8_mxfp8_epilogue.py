@@ -201,16 +201,19 @@ def test_shape_guards_and_optimizer_load_invalidation() -> None:
     assert int((tgt.row_data.view(torch.uint8) != ref_d.view(torch.uint8)).sum().item()) == 0
     assert int((tgt.row_scale != ref_s).sum().item()) == 0
 
+    from zipsr_adamw.core.runtime_meta import get_cached_fp8
+
     # Forward pre-hook exposes cached FP8 pair when fresh.
     _ = m(x)
-    assert m[0]._zipsr_cached_fp8 is not None
+    assert not hasattr(m[0], "_zipsr_cached_fp8")
+    assert get_cached_fp8(m[0]) is not None
 
     # load_state_dict invalidates optimizer FP8 freshness tags automatically.
     sd = opt.state_dict()
     opt.load_state_dict(sd)
     assert not tgt.is_fresh(1)
     _ = m(x)
-    assert m[0]._zipsr_cached_fp8 is None
+    assert get_cached_fp8(m[0]) is None
 
     # Model load_state_dict also invalidates tags automatically.
     opt.zero_grad()

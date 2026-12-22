@@ -1,0 +1,177 @@
+# Copyright 2026 ZipSR-AdamW Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""`ZipSRPlugin` extension protocol and zero-upward-coupling monitor/controller contracts."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
+
+
+@dataclass
+class StepContext:
+    """Eager outer-step context passed to `ZipSRPlugin` hooks (never traced into Triton)."""
+
+    step: int
+    loss: float | None = None
+    has_nonfinite: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ParamStepStats:
+    """Optional lightweight per-parameter statistics emitted to `ZipSRPlugin.on_param_post_step`."""
+
+    sub_ulp_hits: int = 0
+    total_elems: int = 0
+    cautious_active: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class ZipSRPlugin(Protocol):
+    """Composable optimizer extension protocol invoked at eager `step()` boundaries."""
+
+    name: str
+
+    def on_attach(self, optimizer: Any) -> None: ...
+
+    def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None: ...
+
+    def on_param_post_step(
+        self,
+        optimizer: Any,
+        param: Any,
+        group: dict[str, Any],
+        stats: ParamStepStats | None,
+    ) -> None: ...
+
+    def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None: ...
+
+    def state_dict(self) -> dict[str, Any]: ...
+
+    def load_state_dict(self, state: dict[str, Any]) -> None: ...
+
+    def on_detach(self, optimizer: Any) -> None: ...
+
+
+@runtime_checkable
+class StepControllerProtocol(Protocol):
+    """Typed contract implemented by `ZipsrEmb32StepController` / `GradPipeline`."""
+
+    def release_transient_grads(self, *, clear_native_grads: bool = True) -> None: ...
+
+
+@runtime_checkable
+class MonitorHookProtocol(Protocol):
+    """Callback bundle registered by `zipsr_adamw.monitor` so `core` never imports it."""
+
+    def active_monitor_step(self, optimizer: Any) -> int | Any: ...
+
+    def begin_opt_monitor(
+        self,
+        optimizer: Any,
+        *,
+        fallback_monitor: Any = None,
+    ) -> None: ...
+
+    def finish_opt_monitor(
+        self,
+        optimizer: Any,
+        use_flush: bool = True,
+        *,
+        fallback_monitor: Any = None,
+    ) -> None: ...
+
+    def record_optimizer_step_stats(
+        self,
+        monitor: Any,
+        *,
+        step: int | Any,
+        st: dict[str, Any] | None = None,
+        lr_scale: Any = None,
+        active_mask: Any = None,
+    ) -> None: ...
+
+
+_ACTIVE_MONITOR_PROVIDER: MonitorHookProtocol | None = None
+
+
+def set_active_monitor_provider(provider: MonitorHookProtocol | None) -> None:
+    """Register (or clear) the active monitor hook provider from `runtime`/`monitor`."""
+    global _ACTIVE_MONITOR_PROVIDER
+    _ACTIVE_MONITOR_PROVIDER = provider
+
+
+def get_active_monitor_provider() -> MonitorHookProtocol | None:
+    """Return the currently registered monitor hook provider (or `None`)."""
+    return _ACTIVE_MONITOR_PROVIDER
+
+
+def active_monitor_step(optimizer: Any) -> int | Any:
+    prov = _ACTIVE_MONITOR_PROVIDER
+    if prov is None:
+        return int(getattr(optimizer, "_monitor_step_idx", 0))
+    return prov.active_monitor_step(optimizer)
+
+
+def begin_opt_monitor(optimizer: Any, *, fallback_monitor: Any = None) -> None:
+    prov = _ACTIVE_MONITOR_PROVIDER
+    if prov is not None:
+        prov.begin_opt_monitor(optimizer, fallback_monitor=fallback_monitor)
+
+
+def finish_opt_monitor(
+    optimizer: Any,
+    use_flush: bool = True,
+    *,
+    fallback_monitor: Any = None,
+) -> None:
+    prov = _ACTIVE_MONITOR_PROVIDER
+    if prov is not None:
+        prov.finish_opt_monitor(optimizer, use_flush=use_flush, fallback_monitor=fallback_monitor)
+
+
+def record_optimizer_step_stats(
+    monitor: Any,
+    *,
+    step: int | Any,
+    st: dict[str, Any] | None = None,
+    lr_scale: Any = None,
+    active_mask: Any = None,
+) -> None:
+    prov = _ACTIVE_MONITOR_PROVIDER
+    if prov is not None:
+        prov.record_optimizer_step_stats(
+            monitor,
+            step=step,
+            st=st,
+            lr_scale=lr_scale,
+            active_mask=active_mask,
+        )
+
+
+__all__ = [
+    "MonitorHookProtocol",
+    "ParamStepStats",
+    "StepContext",
+    "StepControllerProtocol",
+    "ZipSRPlugin",
+    "active_monitor_step",
+    "begin_opt_monitor",
+    "finish_opt_monitor",
+    "get_active_monitor_provider",
+    "record_optimizer_step_stats",
+    "set_active_monitor_provider",
+]

@@ -44,12 +44,13 @@ from zipsr_adamw.integrations import (
 from zipsr_adamw.integrations import trl as zipsr_trl
 from zipsr_adamw.kernels import triton_v3
 from zipsr_adamw.losses.chunked_ce import chunked_per_token_logps_and_entropy
-from zipsr_adamw.optim import ZipSRAdamW, build_zipsr_adamw
+from zipsr_adamw.optim import ZipSRAdamW
 from zipsr_adamw.quant import (
     DYN4_LEVELS_TUPLE,
     dyn4_sr_prob_and_quant_l1_nodiv_cpu,
     dyn4_sr_prob_and_quant_lut_ref,
 )
+from zipsr_adamw.runtime.builder import build_zipsr_adamw
 
 _PKG_ROOT = pathlib.Path(__file__).resolve().parents[2]
 

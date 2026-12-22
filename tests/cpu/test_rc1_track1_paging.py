@@ -214,8 +214,11 @@ def test_rt20_04_auto_bind_bfloat16_alias_router_and_byte_reporting() -> None:
         pin_memory=False,
         use_triton=False,
     )
+    from zipsr_adamw.core.runtime_meta import get_expert_pager
+
     assert pager.cold_weight_dtype == "bf16"
-    assert getattr(m, "_zipsr_expert_pager", None) is pager
+    assert not hasattr(m, "_zipsr_expert_pager")
+    assert get_expert_pager(m) is pager
     expected_hw = sum(int(t.numel() * t.element_size()) for t in pager.host_weights.values())
     assert expected_hw > 0
 
@@ -248,6 +251,7 @@ def test_rt20_04_auto_bind_bfloat16_alias_router_and_byte_reporting() -> None:
 
     pager.detach_moe_hooks()
     assert not hasattr(m, "_zipsr_expert_pager")
+    assert get_expert_pager(m) is None
 
 
 def test_rt20_05_aligned_slab_pool_protects_pinned_slots_on_resize() -> None:

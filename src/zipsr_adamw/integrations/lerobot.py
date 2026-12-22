@@ -33,23 +33,17 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from ..core.builder import build_zipsr_adamw, unfreeze_module_for_zipsr
+from ..core.runtime_meta import get_staged_param_tags
 from ..ema import HostPolyakEMA
 from ..grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
     _build_groups_from_named_params,
-    is_modality_fp32_param_name,
     match_exempt_cautious_names,
     split_zipsr_named_params,
     tag_zipsr_param_groups,
 )
 from ..optim import ZipSRAdamW
-
-_PARAM_NAME_ATTR = "_zipsr_param_name"
-_PARAM_IS_EMB_ATTR = "_zipsr_is_emb"
-_PARAM_IS_NORM_ATTR = "_zipsr_is_norm"
-_PARAM_IS_CONV_ATTR = "_zipsr_is_conv"
-_PARAM_IS_MOE_GROUPED_ATTR = "_zipsr_is_moe_grouped"
+from ..runtime.builder import build_zipsr_adamw, unfreeze_module_for_zipsr
 
 _REGISTERED_LEROBOT_CLS: type[Any] | None = None
 _META_JSON_KEY = "_zipsr_meta_json"
@@ -59,13 +53,10 @@ _FLOAT_KEYS_KEY = "_zipsr_float_keys"
 
 
 def tag_lerobot_policy_for_zipsr(policy: nn.Module) -> int:
-    """Attach non-persistent ZipSR safety/modality tags onto every parameter of `policy`."""
+    """Stage non-persistent ZipSR safety tags for every parameter of `policy`."""
     from .verl import tag_verl_model_for_zipsr
 
-    count = tag_verl_model_for_zipsr(policy)
-    for name, p in policy.named_parameters():
-        p._zipsr_is_modality_fp32 = bool(is_modality_fp32_param_name(name))  # type: ignore[attr-defined]
-    return count
+    return tag_verl_model_for_zipsr(policy)
 
 
 def _is_safetensors_state_dict(sd: dict[str, Any]) -> bool:
@@ -99,7 +90,7 @@ def _pack_state_dict_for_safetensors(sd: dict[str, Any]) -> dict[str, Any]:
         for k, v in st.items():
             if isinstance(v, torch.Tensor):
                 # RT2-14: safetensors cannot serialize ZipSRState4Bit subclasses or DTensors.
-                from ..distributed.state_subclass import ZipSRState4Bit
+                from ..core.state_subclass import ZipSRState4Bit
 
                 if isinstance(v, ZipSRState4Bit) or hasattr(v, "to_local"):
                     raise TypeError(
@@ -254,16 +245,18 @@ def _groups_from_tagged_params(
     conv_ids: set[int] = set()
     moe_grouped_ids: dict[int, bool] = {}
     for idx, p in enumerate(params):
-        name = getattr(p, _PARAM_NAME_ATTR, f"param_{idx}")
+        tags = get_staged_param_tags(p)
+        name = tags.name if tags is not None else f"param_{idx}"
         named.append((name, p))
-        if getattr(p, _PARAM_IS_EMB_ATTR, False):
-            emb_ids.add(id(p))
-        if getattr(p, _PARAM_IS_NORM_ATTR, False):
-            norm_ids.add(id(p))
-        if getattr(p, _PARAM_IS_CONV_ATTR, False):
-            conv_ids.add(id(p))
-        if getattr(p, _PARAM_IS_MOE_GROUPED_ATTR, False):
-            moe_grouped_ids[id(p)] = True
+        if tags is not None:
+            if tags.is_emb:
+                emb_ids.add(id(p))
+            if tags.is_norm:
+                norm_ids.add(id(p))
+            if tags.is_conv:
+                conv_ids.add(id(p))
+            if tags.is_moe_grouped:
+                moe_grouped_ids[id(p)] = True
     exempt_names = match_exempt_cautious_names(
         [nm for nm, _p in named], DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
     )
@@ -366,7 +359,7 @@ def _build_lerobot_optimizer_from_params(
             **kwargs,
         )
 
-    if items and all(hasattr(p, _PARAM_NAME_ATTR) for p in items):
+    if items and all(get_staged_param_tags(p) is not None for p in items):
         grouped = _groups_from_tagged_params(
             items,
             lr=float(lr),

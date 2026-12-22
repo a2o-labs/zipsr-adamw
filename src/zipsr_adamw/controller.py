@@ -119,8 +119,8 @@ class ZipsrEmb32StepController:
         self._awaiting_step_finalize: bool = False
         self._final_step_touched_pids: set[int] = set()
         # Attach controller reference onto base optimizer so zero_grad() and dual-controller guards fire.
-        base_opt = getattr(optimizer, "base_optimizer", optimizer)
-        setattr(base_opt, "_step_controller", self)  # noqa: B010 -- temporary until Wave 1 R3
+        base_opt: Any = getattr(optimizer, "base_optimizer", optimizer)
+        base_opt._step_controller = self
 
         if self.step_in_backward:
             self._validate_step_in_backward()
@@ -316,7 +316,7 @@ class ZipsrEmb32StepController:
         )
         self._has_prev_norm = True
         self._last_lagged_norm_t = self._prev_norm_t.clone()
-        from .monitor import begin_opt_monitor
+        from .core.plugin import begin_opt_monitor
 
         mon = self.monitor if self.monitor is not None else getattr(self.optimizer, "monitor", None)
         if mon is not None and getattr(mon, "enabled", True):
@@ -699,7 +699,7 @@ class ZipsrEmb32StepController:
                     RuntimeWarning,
                     stacklevel=2,
                 )
-            from .monitor import finish_opt_monitor
+            from .core.plugin import finish_opt_monitor
 
             if hasattr(self.optimizer, "_global_step"):
                 self.optimizer._global_step = int(getattr(self.optimizer, "_global_step", 0)) + 1
@@ -710,7 +710,7 @@ class ZipsrEmb32StepController:
             )
             if mon_sib is not None and getattr(mon_sib, "enabled", True):
                 if not getattr(self.optimizer, "_monitor_step_begun", False):
-                    from .monitor import begin_opt_monitor
+                    from .core.plugin import begin_opt_monitor
 
                     begin_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
                 finish_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
@@ -727,7 +727,7 @@ class ZipsrEmb32StepController:
         if self.use_transient_fp32_grad and self._fp32_grads:
             self.sync_transient_to_params()
         grad_norm: torch.Tensor | None = None
-        from .monitor import begin_opt_monitor, finish_opt_monitor
+        from .core.plugin import begin_opt_monitor, finish_opt_monitor
 
         mon = self.monitor if self.monitor is not None else getattr(self.optimizer, "monitor", None)
         mon_on = mon is not None and getattr(mon, "enabled", True)

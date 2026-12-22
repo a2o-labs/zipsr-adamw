@@ -46,7 +46,8 @@ from .._device import (
     safe_pin_memory,
 )
 from .._dtensor import is_dtensor, unwrap_local
-from .state_subclass import ZipSRState4Bit, wrap_local_state_for_dtensor
+from ..core.runtime_meta import get_logical_shape
+from ..core.state_subclass import ZipSRState4Bit, wrap_local_state_for_dtensor
 
 logger = logging.getLogger(__name__)
 
@@ -584,7 +585,7 @@ class AsyncZipSRCheckpointAdapter:
     def _global_shape_for_param(self, p: nn.Parameter) -> tuple[int, ...]:
         sh = tuple(int(d) for d in p.shape)
         if not sh or sh == (0,):
-            ls = getattr(p, "_zipsr_logical_shape", None)
+            ls = get_logical_shape(p)
             if ls is not None and tuple(int(d) for d in ls) != (0,):
                 return tuple(int(d) for d in ls)
             pl, from_hw = _read_logical_param_tensor(p, self.optimizer)

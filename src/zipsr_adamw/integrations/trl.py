@@ -30,7 +30,7 @@ import torch
 from ..distributed.cpu_offload import CPUOffloadZipSR
 from ..distributed.expert_pager import ExpertPagedZipSR
 from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
-from ..optim import build_zipsr_adamw
+from ..runtime.builder import build_zipsr_adamw
 from .hf_trainer import compute_chunked_ce_loss, resolve_base_and_lm_head
 
 

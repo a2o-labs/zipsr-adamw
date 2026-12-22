@@ -38,6 +38,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from .._dtensor import unwrap_local as _unwrap_local
+from ..core.runtime_meta import get_param_name
 from ..grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
     _name_matches_exempt_cautious,
@@ -594,12 +595,12 @@ class MuonWithZipSRAux(Optimizer):
         pg["params"] = ps_list
         has_named = any("param_names" in g for g in self.param_groups)
         if pg.get("param_names") is None and has_named:
-            pg["param_names"] = [str(getattr(p, "_zipsr_name", "")) for p in ps_list]
+            pg["param_names"] = [get_param_name(p, pg) for p in ps_list]
 
         explicit_muon = pg.get("is_muon")
         if explicit_muon is None:
             # Auto-route: 2D non-excluded params -> Muon, else -> aux ZipSRAdamW.
-            names = pg.get("param_names") or [str(getattr(p, "_zipsr_name", "")) for p in ps_list]
+            names = pg.get("param_names") or [get_param_name(p, pg) for p in ps_list]
             route_muon = all(
                 p.is_floating_point()
                 and p.ndim == 2
@@ -745,7 +746,7 @@ class MuonWithZipSRAux(Optimizer):
                         p_name = (
                             str(names[idx])
                             if isinstance(names, list) and idx < len(names)
-                            else str(getattr(p, "_zipsr_name", f"muon_{idx}"))
+                            else (get_param_name(p, g) or f"muon_{idx}")
                         )
                         coords = extract_dtensor_shard_coord(p)
                         base_seed = derive_hsdp_sr_seed(self._global_seed, step_num, p_name, coords)
@@ -783,7 +784,7 @@ class MuonWithZipSRAux(Optimizer):
                     p_name = (
                         str(names[idx])
                         if isinstance(names, list) and idx < len(names)
-                        else str(getattr(p, "_zipsr_name", f"muon_{idx}"))
+                        else (get_param_name(p, g) or f"muon_{idx}")
                     )
                     coords = extract_dtensor_shard_coord(p)
                     base_seed = derive_hsdp_sr_seed(self._global_seed, step_num, p_name, coords)

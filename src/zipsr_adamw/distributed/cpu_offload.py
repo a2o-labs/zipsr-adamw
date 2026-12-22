@@ -43,8 +43,8 @@ from .._device import (
     wrap_host_tensor_for_dtensor,
 )
 from .._dtensor import unwrap_local as _unwrap_local
+from ..core.state_subclass import ZipSRState4Bit
 from ..optim import ZipSRAdamW
-from .state_subclass import ZipSRState4Bit
 
 SLAB_ALIGNMENT_BYTES: int = 4096
 

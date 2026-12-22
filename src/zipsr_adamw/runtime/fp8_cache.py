@@ -1,0 +1,851 @@
+# Copyright 2026 ZipSR-AdamW Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Zero-fork FP8 / MXFP8 epilogue cache registration for `torchao` and `TransformerEngine`.
+
+Strictly zero top-level imports of `torchao` or `transformer_engine`; optional
+frameworks are imported lazily only inside helper functions when active.
+
+Notes (`v0.2.1`):
+  - `mxfp8_ue8m0_*` emits round-up `RCEIL` UE8M0 exponents (`ceil(log2(amax / 448)) + 127`).
+    `torchao 0.10.0` `to_mx` defaults to `ScaleCalculationMode.FLOOR`; pass
+    `scale_calculation_mode=ScaleCalculationMode.RCEIL` when comparing bit-exact parity.
+  - `attach_te_fp8_epilogue` supports exact per-step block-scaled `mxfp8_ue8m0_rowwise` /
+    `mxfp8_ue8m0_dual` modes only (delayed-scale `fp8_rowwise` / `fp8_tensorwise` fail closed
+    because skipping TE `is_first_microbatch` would freeze `fp8_meta["scaling_fwd"]` history).
+  - Single-GPU non-FSDP `torchao` `Float8Linear` / `MXLinear` weights are plain tensors that
+    upstream `torchao` cannot intercept via `_zipsr_cached_fp8`; `attach_torchao_fp8_epilogue`
+    fails closed unless `allow_shadow_cache=True` is explicitly requested.
+"""
+
+from __future__ import annotations
+
+import inspect
+import warnings
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from .._dtensor import unwrap_local
+from ..core.plugin import ParamStepStats, StepContext
+from ..core.runtime_meta import (
+    clear_cached_fp8,
+    clear_step_provider,
+    get_step_provider,
+    set_cached_fp8,
+    set_step_provider,
+)
+from ..kernels.triton_fp8_epilogue import (
+    FP8_E4M3FN_MAX,
+    MXFP8_BLOCK_SIZE,
+    SUPPORTED_FP8_EPILOGUE_MODES,
+    validate_fp8_epilogue_shape,
+)
+
+_PRECOMPUTED_FP8_CLS_CACHE: dict[type[Any], type[Any]] = {}
+_TE_SUPPORTED_MODES: tuple[str, ...] = ("mxfp8_ue8m0_rowwise", "mxfp8_ue8m0_dual")
+
+
+def _require_fp8_dtype() -> torch.dtype:
+    dt = getattr(torch, "float8_e4m3fn", None)
+    if dt is None:
+        raise RuntimeError("This PyTorch build does not expose torch.float8_e4m3fn.")
+    return dt
+
+
+@dataclass
+class FP8EpilogueTarget:
+    """Registered output buffers and freshness tag for single-pass FP8/MXFP8 epilogue."""
+
+    param: torch.Tensor
+    mode: str
+    scale_is_inv: bool = False
+    fresh_step: int = -1
+    row_data: torch.Tensor | None = None
+    row_scale: torch.Tensor | None = None
+    col_data: torch.Tensor | None = None
+    col_scale: torch.Tensor | None = None
+    amax_buf: torch.Tensor | None = None
+    delayed_scale_update: bool = False
+    default_scale: float = 1.0
+    _on_fresh: list[Callable[[FP8EpilogueTarget, int], None]] = field(
+        default_factory=list, repr=False
+    )
+    _ao_base_cls: type[Any] | None = field(default=None, repr=False)
+    _ao_sub_cls: type[Any] | None = field(default=None, repr=False)
+    _ao_orig_cls: type[Any] | None = field(default=None, repr=False)
+    _ao_bound_loc: Any = field(default=None, repr=False)
+    _ao_optimizer: Any = field(default=None, repr=False)
+
+    def detach_ao_binding(self) -> None:
+        """Restore and release any currently bound dynamic-FP8 tensor subclass (`RT021-01`)."""
+        wl = self._ao_bound_loc
+        orig = self._ao_orig_cls
+        self._ao_bound_loc = None
+        self._ao_orig_cls = None
+        self._on_fresh.clear()
+        if wl is not None:
+            if hasattr(wl, "invalidate_zipsr_cache"):
+                wl.invalidate_zipsr_cache()
+            wl._precomputed_fp8_data = None
+            wl._precomputed_scale = None
+            clear_step_provider(wl)
+            if orig is not None:
+                wl.__class__ = orig
+
+    def invalidate(self) -> None:
+        """Mark cached FP8/MXFP8 buffers stale and scrub non-finite delayed scales (`RT021-04`)."""
+        self.fresh_step = -1
+        if self.delayed_scale_update:
+            def_sc = float(self.default_scale)
+            if self.row_scale is not None and self.row_scale.is_floating_point():
+                rs = self.row_scale
+                rs.copy_(torch.where(torch.isfinite(rs), rs, torch.full_like(rs, def_sc)))
+            if self.amax_buf is not None and self.amax_buf.is_floating_point():
+                ab = self.amax_buf
+                ab.copy_(torch.where(torch.isfinite(ab), ab, torch.full_like(ab, def_sc)))
+
+    def is_fresh(self, step: int) -> bool:
+        """Return True iff buffers were emitted at `step` (`>= 0`)."""
+        s = int(step)
+        return s >= 0 and self.fresh_step == s
+
+    def mark_fresh(self, step: int) -> None:
+        """Bump freshness tag to `step` and notify attached wrapper callbacks."""
+        self.fresh_step = int(step)
+        for cb in self._on_fresh:
+            cb(self, self.fresh_step)
+
+    def update_delayed_scale_from_amax(self) -> None:
+        """Update delayed-scale buffer from finite positive `amax_buf` entries (`RT021-04`)."""
+        if not self.delayed_scale_update or self.amax_buf is None or self.row_scale is None:
+            return
+        amax_f = self.amax_buf.to(dtype=torch.float32)
+        valid = torch.isfinite(amax_f) & (amax_f > 0.0)
+        safe_amax = torch.clamp(torch.where(valid, amax_f, torch.ones_like(amax_f)), min=1e-12)
+        computed_scale = (
+            (safe_amax / FP8_E4M3FN_MAX) if self.scale_is_inv else (FP8_E4M3FN_MAX / safe_amax)
+        )
+        cur_scale = self.row_scale.to(dtype=torch.float32)
+        fallback = torch.where(
+            torch.isfinite(cur_scale) & (cur_scale > 0.0),
+            cur_scale,
+            torch.full_like(cur_scale, float(self.default_scale)),
+        )
+        self.row_scale.copy_(
+            torch.where(valid, computed_scale, fallback).to(dtype=self.row_scale.dtype)
+        )
+
+    name: str = "fp8_epilogue_target"
+
+    def on_attach(self, optimizer: Any) -> None:
+        reg = _bind_optimizer_fp8_registry(optimizer)
+        reg[id(self.param)] = self
+        self._ao_optimizer = optimizer
+
+    def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
+        del optimizer, step_ctx
+
+    def on_param_post_step(
+        self,
+        optimizer: Any,
+        param: Any,
+        group: dict[str, Any],
+        stats: ParamStepStats | None,
+    ) -> None:
+        del optimizer, param, group, stats
+
+    def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
+        del optimizer, step_ctx
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "scale_is_inv": self.scale_is_inv,
+            "fresh_step": self.fresh_step,
+            "delayed_scale_update": self.delayed_scale_update,
+            "default_scale": self.default_scale,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if "mode" in state:
+            self.mode = str(state["mode"])
+        if "scale_is_inv" in state:
+            self.scale_is_inv = bool(state["scale_is_inv"])
+        if "fresh_step" in state:
+            self.fresh_step = int(state["fresh_step"])
+        if "delayed_scale_update" in state:
+            self.delayed_scale_update = bool(state["delayed_scale_update"])
+        if "default_scale" in state:
+            self.default_scale = float(state["default_scale"])
+
+    def on_detach(self, optimizer: Any) -> None:
+        reg = getattr(optimizer, "_fp8_epilogue_targets", None)
+        if isinstance(reg, dict) and reg.get(id(self.param)) is self:
+            reg.pop(id(self.param), None)
+        self.detach_ao_binding()
+        self.invalidate()
+
+
+class FP8EpilogueHandle:
+    """Lifecycle handle returned by `attach_torchao_fp8_epilogue` / `attach_te_fp8_epilogue`."""
+
+    def __init__(
+        self,
+        optimizer: Any,
+        targets: list[FP8EpilogueTarget],
+        hook_handles: list[Any],
+        *,
+        on_detach: list[Callable[[], None]] | None = None,
+    ) -> None:
+        self._optimizer = optimizer
+        self.targets: list[FP8EpilogueTarget] = list(targets)
+        self._hook_handles: list[Any] = list(hook_handles)
+        self._on_detach: list[Callable[[], None]] = list(on_detach or ())
+        self._detached: bool = False
+
+    def invalidate_all(self) -> None:
+        for t in self.targets:
+            t.invalidate()
+
+    def detach(self) -> None:
+        if self._detached:
+            return
+        self._detached = True
+        for h in self._hook_handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._hook_handles.clear()
+        reg = getattr(self._optimizer, "_fp8_epilogue_targets", None)
+        if isinstance(reg, dict):
+            for t in self.targets:
+                if reg.get(id(t.param)) is t:
+                    reg.pop(id(t.param), None)
+        for t in self.targets:
+            t.detach_ao_binding()
+        for fn in self._on_detach:
+            fn()
+        self.invalidate_all()
+
+
+def _current_param_step(optimizer: Any, param: torch.Tensor) -> int:
+    """Return per-parameter step (`RT030-15`/`RT021-04`) without forcing GPU `.item()` sync."""
+    host_map = getattr(optimizer, "_param_step_host", None)
+    if isinstance(host_map, dict) and id(param) in host_map:
+        return int(host_map[id(param)])
+    st_map = getattr(optimizer, "state", None)
+    st = st_map.get(param) if isinstance(st_map, dict) else None
+    if isinstance(st, dict) and "step" in st:
+        sv = st["step"]
+        if isinstance(sv, torch.Tensor):
+            if sv.device.type == "cpu":
+                return int(sv.item())
+            return int(getattr(optimizer, "_global_step", 0))
+        return int(sv)
+    return int(getattr(optimizer, "_global_step", 0))
+
+
+def _sync_ao_target(t: FP8EpilogueTarget, step: int) -> None:
+    """Sync precomputed FP8 cache onto the currently bound dynamic-FP8 tensor subclass."""
+    wl = t._ao_bound_loc
+    if wl is not None and t.row_data is not None and t.row_scale is not None:
+        wl.set_zipsr_precomputed(t.row_data, t.row_scale, step)
+
+
+def _bind_ao_loc_to_target(
+    w_loc: Any,
+    target: FP8EpilogueTarget,
+    optimizer: Any,
+    ao_base_cls: type[Any],
+    ao_sub_cls: type[Any],
+) -> None:
+    """Swap `w_loc.__class__` to `ao_sub_cls` and bind sync callback without capturing old tensors."""
+    orig_cls = w_loc.__class__
+    if not isinstance(w_loc, ao_sub_cls):
+        w_loc.__class__ = ao_sub_cls
+    target._ao_base_cls = ao_base_cls
+    target._ao_sub_cls = ao_sub_cls
+    target._ao_orig_cls = (
+        orig_cls if orig_cls is not ao_sub_cls else target._ao_orig_cls or ao_base_cls
+    )
+    target._ao_bound_loc = w_loc
+    target._ao_optimizer = optimizer
+    w_loc.attach_zipsr_cache(
+        data=target.row_data,
+        scale=target.row_scale,
+        get_step=lambda opt=optimizer, t=target: _current_param_step(opt, t.param),
+        step_tag=-1,
+    )
+    if _sync_ao_target not in target._on_fresh:
+        target._on_fresh.append(_sync_ao_target)
+
+
+def _rebind_target_if_assigned(
+    module: nn.Module,
+    target: FP8EpilogueTarget,
+    reg: dict[int, FP8EpilogueTarget],
+    *,
+    invalidate_on_change: bool = True,
+) -> bool:
+    """Re-bind `reg[id(module.weight)]` & dynamic-FP8 subclass after `load_state_dict(..., assign=True)` (`RT021-01`)."""
+    w_now = getattr(module, "weight", None)
+    if isinstance(w_now, torch.Tensor) and w_now is not target.param:
+        old_id = id(target.param)
+        if reg.get(old_id) is target:
+            reg.pop(old_id, None)
+        ao_base_cls = target._ao_base_cls
+        ao_sub_cls = target._ao_sub_cls
+        ao_opt = target._ao_optimizer
+        had_ao = target._ao_bound_loc is not None
+        if had_ao:
+            target.detach_ao_binding()
+        target.param = w_now
+        reg[id(w_now)] = target
+        new_loc = unwrap_local(w_now)
+        need_realloc = (
+            target.row_data is None
+            or target.row_scale is None
+            or tuple(int(d) for d in target.row_data.shape) != tuple(int(d) for d in new_loc.shape)
+            or target.row_data.device != new_loc.device
+        )
+        if (
+            had_ao
+            and ao_base_cls is not None
+            and ao_sub_cls is not None
+            and isinstance(new_loc, ao_base_cls)
+        ):
+            if need_realloc:
+                r_d, r_s, c_d, c_s, amax, delayed = _allocate_epilogue_buffers(
+                    new_loc, target.mode, scale_is_inv=target.scale_is_inv
+                )
+                target.row_data = r_d
+                target.row_scale = r_s
+                target.col_data = c_d
+                target.col_scale = c_s
+                target.amax_buf = amax
+                target.delayed_scale_update = delayed
+            _bind_ao_loc_to_target(new_loc, target, ao_opt, ao_base_cls, ao_sub_cls)
+        if invalidate_on_change:
+            target.invalidate()
+        return True
+    return False
+
+
+def _ao_attach_zipsr_cache(
+    self: Any,
+    *,
+    data: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+    get_step: Callable[[], int] | None = None,
+    step_tag: int = -1,
+) -> None:
+    self._precomputed_fp8_data = data
+    self._precomputed_scale = scale
+    self._fp8_step_tag = int(step_tag)
+    set_step_provider(self, get_step)
+
+
+def _ao_set_zipsr_precomputed(
+    self: Any,
+    data: torch.Tensor,
+    scale: torch.Tensor,
+    step_tag: int,
+) -> None:
+    self._precomputed_fp8_data = data
+    self._precomputed_scale = scale
+    self._fp8_step_tag = int(step_tag)
+
+
+def _ao_invalidate_zipsr_cache(self: Any) -> None:
+    self._fp8_step_tag = -1
+
+
+def _rebuild_precomputed_fp8_weight(
+    base_cls: type[Any],
+    raw_tensor: torch.Tensor,
+    state: dict[str, Any] | None = None,
+) -> Any:
+    """Module-level pickle factory rebuilding `_ZipSRPrecomputed_*` in fresh worker processes (`RT021-01`)."""
+    sub_cls = make_precomputed_fp8_weight_cls(base_cls)
+    obj = torch.Tensor._make_subclass(
+        sub_cls, raw_tensor, require_grad=bool(raw_tensor.requires_grad)
+    )
+    if state:
+        obj.__dict__.update(state)
+    obj._precomputed_fp8_data = None
+    obj._precomputed_scale = None
+    obj._fp8_step_tag = -1
+    clear_step_provider(obj)
+    return obj
+
+
+def make_precomputed_fp8_weight_cls(base_cls: type[Any]) -> type[Any]:
+    """Build cached, cross-process-picklable `ZipSRPrecomputedFloat8Weight(base_cls)`.
+
+    Inspects `base_cls.fsdp_pre_all_gather` signature to match both PyTorch 2.6+ 5-arg FSDP2
+    `(self, mesh, orig_size, contiguous_orig_stride, module, mp_policy)` and legacy 1-arg
+    `(self, mesh)` bases (`RT021-01`).
+    """
+    cached = _PRECOMPUTED_FP8_CLS_CACHE.get(base_cls)
+    if cached is not None:
+        return cached
+
+    base_fn = getattr(base_cls, "fsdp_pre_all_gather", None)
+    if base_fn is not None:
+        sig = inspect.signature(base_fn)
+        sig_params = list(sig.parameters.values())
+        is_5arg = len(sig_params) >= 6 or (len(sig_params) == 5 and sig_params[0].name != "self")
+    else:
+        is_5arg = False
+
+    def _build_ao_hit_metadata(pre_scale: torch.Tensor) -> Any | None:
+        try:
+            from torchao.float8.fsdp_utils import (
+                Float8AllGatherMetadata,
+            )
+        except Exception:
+            return (pre_scale,)
+        try:
+            return (Float8AllGatherMetadata(pre_scale),)
+        except TypeError:
+            return None
+
+    if is_5arg:
+
+        def _fsdp_pre_all_gather(
+            self: Any,
+            mesh: Any,
+            orig_size: Any,
+            contiguous_orig_stride: Any,
+            module: Any,
+            mp_policy: Any,
+        ) -> Any:
+            pre_data = getattr(self, "_precomputed_fp8_data", None)
+            pre_scale = getattr(self, "_precomputed_scale", None)
+            get_step = get_step_provider(self)
+            tag = getattr(self, "_fp8_step_tag", -1)
+            cur_step = int(get_step()) if get_step is not None else None
+            mesh_sz = int(mesh.size()) if hasattr(mesh, "size") else 1
+            even_dim0 = (
+                pre_data is not None
+                and orig_size is not None
+                and len(orig_size) >= 1
+                and int(pre_data.shape[0]) * mesh_sz == int(orig_size[0])
+            )
+            if (
+                pre_data is not None
+                and pre_scale is not None
+                and cur_step is not None
+                and tag == cur_step
+                and even_dim0
+            ):
+                meta = _build_ao_hit_metadata(pre_scale)
+                if meta is not None:
+                    return (pre_data,), meta
+            return base_cls.fsdp_pre_all_gather(
+                self, mesh, orig_size, contiguous_orig_stride, module, mp_policy
+            )
+    else:
+
+        def _fsdp_pre_all_gather(self: Any, mesh: Any) -> Any:  # type: ignore[misc]
+            pre_data = getattr(self, "_precomputed_fp8_data", None)
+            pre_scale = getattr(self, "_precomputed_scale", None)
+            get_step = get_step_provider(self)
+            tag = getattr(self, "_fp8_step_tag", -1)
+            cur_step = int(get_step()) if get_step is not None else None
+            if (
+                pre_data is not None
+                and pre_scale is not None
+                and cur_step is not None
+                and tag == cur_step
+            ):
+                return (pre_data,), (pre_scale,)
+            return base_cls.fsdp_pre_all_gather(self, mesh)
+
+    def _reduce_ex(self: Any, _proto: int) -> Any:
+        raw = torch.Tensor._make_subclass(
+            torch.Tensor, self.detach(), require_grad=bool(self.requires_grad)
+        )
+        state = {
+            k: v
+            for k, v in getattr(self, "__dict__", {}).items()
+            if k
+            not in (
+                "_precomputed_fp8_data",
+                "_precomputed_scale",
+                "_fp8_step_tag",
+                "_zipsr_" + "get_step",
+            )
+        }
+        return (_rebuild_precomputed_fp8_weight, (base_cls, raw, state))
+
+    cls_name = f"_ZipSRPrecomputed_{base_cls.__name__}"
+    sub_cls = type(
+        cls_name,
+        (base_cls,),
+        {
+            "__module__": __name__,
+            "__qualname__": cls_name,
+            "__doc__": "Skips `hp_tensor_and_scale_to_float8` when ZipSR epilogue cache is fresh.",
+            "__reduce_ex__": _reduce_ex,
+            "attach_zipsr_cache": _ao_attach_zipsr_cache,
+            "set_zipsr_precomputed": _ao_set_zipsr_precomputed,
+            "invalidate_zipsr_cache": _ao_invalidate_zipsr_cache,
+            "fsdp_pre_all_gather": _fsdp_pre_all_gather,
+        },
+    )
+    globals()[cls_name] = sub_cls
+    _PRECOMPUTED_FP8_CLS_CACHE[base_cls] = sub_cls
+    return sub_cls
+
+
+def _allocate_epilogue_buffers(
+    p_local: torch.Tensor,
+    mode: str,
+    *,
+    scale_is_inv: bool,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, bool
+]:
+    fp8_dt = _require_fp8_dtype()
+    dev = p_local.device
+    shape = tuple(int(d) for d in p_local.shape)
+    validate_fp8_epilogue_shape(mode, shape)
+    if mode == "mxfp8_ue8m0_rowwise":
+        r, c = shape
+        r_data = torch.empty((r, c), dtype=fp8_dt, device=dev)
+        r_scale = torch.full((r, c // MXFP8_BLOCK_SIZE), 127, dtype=torch.uint8, device=dev)
+        return r_data, r_scale, None, None, None, False
+    if mode == "mxfp8_ue8m0_dual":
+        r, c = shape
+        r_data = torch.empty((r, c), dtype=fp8_dt, device=dev)
+        r_scale = torch.full((r, c // MXFP8_BLOCK_SIZE), 127, dtype=torch.uint8, device=dev)
+        c_data = torch.empty((c, r), dtype=fp8_dt, device=dev)
+        c_scale = torch.full((c, r // MXFP8_BLOCK_SIZE), 127, dtype=torch.uint8, device=dev)
+        return r_data, r_scale, c_data, c_scale, None, False
+    if mode == "fp8_rowwise":
+        r, c = shape
+        r_data = torch.empty((r, c), dtype=fp8_dt, device=dev)
+        r_scale = torch.ones((r,), dtype=torch.float32, device=dev)
+        amax = torch.zeros((r,), dtype=torch.float32, device=dev)
+        return r_data, r_scale, None, None, amax, True
+    if mode == "fp8_tensorwise":
+        r_data = torch.empty(shape, dtype=fp8_dt, device=dev)
+        r_scale = torch.ones((1,), dtype=torch.float32, device=dev)
+        amax = torch.zeros((1,), dtype=torch.float32, device=dev)
+        return r_data, r_scale, None, None, amax, True
+    raise ValueError(f"Unsupported mode={mode!r}; expected one of {SUPPORTED_FP8_EPILOGUE_MODES}")
+
+
+def _default_torchao_predicate(module: nn.Module) -> bool:
+    """Match only real `torchao` FP8/MX linear layers — never plain `nn.Linear` (`lm_head`)."""
+    cls_name = module.__class__.__name__
+    w = getattr(module, "weight", None)
+    if not isinstance(w, torch.Tensor):
+        return False
+    w_loc = unwrap_local(w)
+    if w_loc.ndim != 2 or w_loc.dtype != torch.bfloat16:
+        return False
+    if "Float8Linear" in cls_name or "MXLinear" in cls_name:
+        return True
+    return type(w_loc).__name__ == "WeightWithDynamicFloat8CastTensor"
+
+
+def _default_te_predicate(module: nn.Module) -> bool:
+    if hasattr(module, "_fp8_workspaces"):
+        return True
+    cls_name = module.__class__.__name__
+    return cls_name in ("Linear", "GroupedLinear", "LayerNormLinear", "LayerNormMLP") and hasattr(
+        module, "weight"
+    )
+
+
+def _bind_optimizer_fp8_registry(optimizer: Any) -> dict[int, FP8EpilogueTarget]:
+    if not hasattr(optimizer, "_global_step"):
+        optimizer._global_step = 0
+    reg = getattr(optimizer, "_fp8_epilogue_targets", None)
+    if reg is None or not isinstance(reg, dict):
+        reg = {}
+        optimizer._fp8_epilogue_targets = reg
+    return reg
+
+
+def attach_torchao_fp8_epilogue(
+    model: nn.Module,
+    optimizer: Any,
+    *,
+    mode: str = "mxfp8_ue8m0_rowwise",
+    scale_is_inv: bool = False,
+    module_predicate: Callable[[nn.Module], bool] | None = None,
+    allow_shadow_cache: bool = False,
+) -> FP8EpilogueHandle:
+    """Attach zero-fork `torchao` FP8/MXFP8 epilogue cache targets to matching linear layers.
+
+    On plain non-FSDP `Float8Linear` / `MXLinear` weights (not `WeightWithDynamicFloat8CastTensor`),
+    upstream `torchao` cannot consume `_zipsr_cached_fp8`; fails closed with `ValueError` unless
+    `allow_shadow_cache=True` is explicitly set (Live SM120 fix + `RT030-16`).
+    """
+    if mode not in SUPPORTED_FP8_EPILOGUE_MODES:
+        raise ValueError(
+            f"Unsupported fp8 epilogue mode {mode!r}; expected one of {SUPPORTED_FP8_EPILOGUE_MODES}"
+        )
+    pred = module_predicate if module_predicate is not None else _default_torchao_predicate
+    ao_base_cls: type[Any] | None = None
+    try:
+        from torchao.float8.fsdp_utils import (
+            WeightWithDynamicFloat8CastTensor,
+        )
+
+        ao_base_cls = WeightWithDynamicFloat8CastTensor
+    except Exception:
+        ao_base_cls = None
+    ao_sub_cls = make_precomputed_fp8_weight_cls(ao_base_cls) if ao_base_cls is not None else None
+
+    # Validate all matched modules BEFORE mutating optimizer._fp8_epilogue_targets.
+    matched: list[tuple[nn.Module, torch.Tensor, torch.Tensor, bool]] = []
+    for mod in model.modules():
+        if not pred(mod):
+            continue
+        w = getattr(mod, "weight", None)
+        if not isinstance(w, torch.Tensor):
+            continue
+        w_loc = unwrap_local(w)
+        is_ao_dyn = ao_base_cls is not None and isinstance(w_loc, ao_base_cls)
+        if is_ao_dyn and mode.startswith("mxfp8"):
+            raise ValueError(
+                f"WeightWithDynamicFloat8CastTensor produces Float8Tensor scales; "
+                f"mode={mode!r} is incompatible (use 'fp8_tensorwise' or 'fp8_rowwise')."
+            )
+        if not is_ao_dyn and not allow_shadow_cache:
+            raise ValueError(
+                f"Module {mod.__class__.__name__} uses non-FSDP2 weight type {type(w_loc).__name__}, "
+                "which upstream torchao does not bypass via _zipsr_cached_fp8 (would allocate dead FP8 "
+                "buffers and de-fuse multi-tensor ZipSR kernels). Pass allow_shadow_cache=True to opt in "
+                "for testing/debugging."
+            )
+        validate_fp8_epilogue_shape(mode, tuple(int(d) for d in w_loc.shape))
+        matched.append((mod, w, w_loc, is_ao_dyn))
+
+    if any(not is_ao_dyn for _, _, _, is_ao_dyn in matched) and allow_shadow_cache:
+        warnings.warn(
+            "attach_torchao_fp8_epilogue(..., allow_shadow_cache=True) attached shadow FP8 buffers "
+            "to non-WeightWithDynamicFloat8CastTensor layer(s); upstream torchao will still cast dynamically.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    reg = _bind_optimizer_fp8_registry(optimizer)
+    targets: list[FP8EpilogueTarget] = []
+    hook_handles: list[Any] = []
+    on_detach: list[Callable[[], None]] = []
+
+    for mod, w, w_loc, is_ao_dyn in matched:
+        r_data, r_scale, c_data, c_scale, amax, delayed = _allocate_epilogue_buffers(
+            w_loc, mode, scale_is_inv=scale_is_inv
+        )
+        tgt = FP8EpilogueTarget(
+            param=w,
+            mode=mode,
+            scale_is_inv=bool(scale_is_inv),
+            fresh_step=-1,
+            row_data=r_data,
+            row_scale=r_scale,
+            col_data=c_data,
+            col_scale=c_scale,
+            amax_buf=amax,
+            delayed_scale_update=delayed,
+        )
+        if is_ao_dyn and ao_base_cls is not None and ao_sub_cls is not None:
+            _bind_ao_loc_to_target(w_loc, tgt, optimizer, ao_base_cls, ao_sub_cls)
+
+        reg[id(w)] = tgt
+        targets.append(tgt)
+
+        def _pre_hook(
+            m: nn.Module,
+            _args: tuple[Any, ...],
+            t: FP8EpilogueTarget = tgt,
+            opt: Any = optimizer,
+            registry: dict[int, FP8EpilogueTarget] = reg,
+        ) -> None:
+            _rebind_target_if_assigned(m, t, registry, invalidate_on_change=True)
+            if t.is_fresh(_current_param_step(opt, t.param)):
+                set_cached_fp8(m, (t.row_data, t.row_scale))
+            else:
+                clear_cached_fp8(m)
+
+        def _load_post(
+            m: nn.Module,
+            _incompatible: Any,
+            t: FP8EpilogueTarget = tgt,
+            registry: dict[int, FP8EpilogueTarget] = reg,
+        ) -> None:
+            _rebind_target_if_assigned(m, t, registry, invalidate_on_change=True)
+            t.invalidate()
+
+        hook_handles.append(mod.register_forward_pre_hook(_pre_hook))
+        hook_handles.append(mod.register_load_state_dict_post_hook(_load_post))
+
+        def _clear_cached_fp8(m: nn.Module = mod) -> None:
+            clear_cached_fp8(m)
+
+        on_detach.append(_clear_cached_fp8)
+
+    return FP8EpilogueHandle(optimizer, targets, hook_handles, on_detach=on_detach)
+
+
+def _bind_te_workspace(mod: nn.Module, target: FP8EpilogueTarget) -> bool:
+    ws_map = getattr(mod, "_fp8_workspaces", None)
+    if not isinstance(ws_map, dict):
+        return False
+    ws = ws_map.get("weight")
+    if ws is None:
+        return False
+    if target.mode == "mxfp8_ue8m0_dual":
+        r_d = getattr(ws, "_rowwise_data", None)
+        r_s = getattr(ws, "_rowwise_scale_inv", None)
+        c_d = getattr(ws, "_columnwise_data", None)
+        c_s = getattr(ws, "_columnwise_scale_inv", None)
+        if r_d is None or r_s is None or c_d is None or c_s is None:
+            return False
+        target.row_data = r_d
+        target.row_scale = r_s
+        target.col_data = c_d
+        target.col_scale = c_s
+        return True
+    if target.mode == "mxfp8_ue8m0_rowwise":
+        r_d = getattr(ws, "_rowwise_data", None)
+        r_s = getattr(ws, "_rowwise_scale_inv", None)
+        if r_d is None or r_s is None:
+            return False
+        target.row_data = r_d
+        target.row_scale = r_s
+        return True
+    d = getattr(ws, "_data", None)
+    s = getattr(ws, "_scale_inv", None)
+    if d is None or s is None:
+        return False
+    target.row_data = d
+    target.row_scale = s
+    return True
+
+
+def invalidate_te_fp8_targets(handle: FP8EpilogueHandle) -> None:
+    """Reset TE epilogue cache tags (call after `reset_fp8_meta_tensors()` or checkpoint load)."""
+    handle.invalidate_all()
+
+
+def attach_te_fp8_epilogue(
+    model: nn.Module,
+    optimizer: Any,
+    *,
+    mode: str = "mxfp8_ue8m0_dual",
+    scale_is_inv: bool = True,
+    module_predicate: Callable[[nn.Module], bool] | None = None,
+) -> FP8EpilogueHandle:
+    """Attach warmup-aware zero-fork `TransformerEngine` MXFP8 workspace cache hooks.
+
+    Restricted in `v0.2.1` to exact per-step block-scaled `mxfp8_ue8m0_*` modes (`RT030-03`).
+    Delayed-scale `fp8_rowwise` / `fp8_tensorwise` fail closed with `ValueError` so TE's
+    `fp8_meta["scaling_fwd"]` `amax_history` / `_scale_inv` are never silently frozen.
+    """
+    if mode not in _TE_SUPPORTED_MODES:
+        raise ValueError(
+            f"attach_te_fp8_epilogue supports exact block-scaled modes {_TE_SUPPORTED_MODES} only "
+            f"(got mode={mode!r}; delayed-scale FP8 is rejected to avoid freezing TE amax_history/_scale_inv)."
+        )
+    pred = module_predicate if module_predicate is not None else _default_te_predicate
+    reg = _bind_optimizer_fp8_registry(optimizer)
+
+    targets: list[FP8EpilogueTarget] = []
+    hook_handles: list[Any] = []
+
+    for mod in model.modules():
+        if not pred(mod):
+            continue
+        w = getattr(mod, "weight", None)
+        if not isinstance(w, torch.Tensor):
+            continue
+        validate_fp8_epilogue_shape(mode, tuple(int(d) for d in unwrap_local(w).shape))
+        tgt = FP8EpilogueTarget(
+            param=w,
+            mode=mode,
+            scale_is_inv=bool(scale_is_inv),
+            fresh_step=-1,
+            delayed_scale_update=False,
+        )
+        _bind_te_workspace(mod, tgt)
+        reg[id(w)] = tgt
+        targets.append(tgt)
+
+        def _te_pre_hook(
+            m: nn.Module,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+            t: FP8EpilogueTarget = tgt,
+            opt: Any = optimizer,
+            registry: dict[int, FP8EpilogueTarget] = reg,
+        ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+            _rebind_target_if_assigned(m, t, registry, invalidate_on_change=True)
+            if t.row_data is None:
+                _bind_te_workspace(m, t)
+                return args, kwargs
+            if not _bind_te_workspace(m, t):
+                return args, kwargs
+            cur_step = _current_param_step(opt, t.param)
+            if cur_step >= 1 and t.is_fresh(cur_step):
+                new_kw = dict(kwargs)
+                new_kw["is_first_microbatch"] = False
+                return args, new_kw
+            return args, kwargs
+
+        def _te_post_hook(
+            m: nn.Module,
+            _args: tuple[Any, ...],
+            _output: Any,
+            t: FP8EpilogueTarget = tgt,
+            registry: dict[int, FP8EpilogueTarget] = reg,
+        ) -> None:
+            _rebind_target_if_assigned(m, t, registry, invalidate_on_change=False)
+            if t.row_data is None:
+                _bind_te_workspace(m, t)
+
+        def _te_load_post(
+            m: nn.Module,
+            _incompatible: Any,
+            t: FP8EpilogueTarget = tgt,
+            registry: dict[int, FP8EpilogueTarget] = reg,
+        ) -> None:
+            _rebind_target_if_assigned(m, t, registry, invalidate_on_change=True)
+            t.invalidate()
+
+        hook_handles.append(mod.register_forward_pre_hook(_te_pre_hook, with_kwargs=True))
+        hook_handles.append(mod.register_forward_hook(_te_post_hook))
+        hook_handles.append(mod.register_load_state_dict_post_hook(_te_load_post))
+
+    return FP8EpilogueHandle(optimizer, targets, hook_handles)
+
+
+__all__ = [
+    "FP8EpilogueHandle",
+    "FP8EpilogueTarget",
+    "attach_te_fp8_epilogue",
+    "attach_torchao_fp8_epilogue",
+    "invalidate_te_fp8_targets",
+    "make_precomputed_fp8_weight_cls",
+]

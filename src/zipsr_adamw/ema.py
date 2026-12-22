@@ -52,6 +52,7 @@ from ._device import (
 )
 from ._dtensor import is_dtensor as _is_dtensor
 from ._dtensor import unwrap_local as _unwrap_local
+from .core.plugin import ParamStepStats, StepContext
 from .grouping import _DIRECT_EMBED_PARAM_TOKENS, _name_matches_patterns
 
 EMAMode = Literal["ema", "polyak_window", "swa", "edm2_power"]
@@ -1480,6 +1481,33 @@ class HostPolyakEMA:
             "host_total_bytes": int(shadow_bytes + staging_bytes + scratch_bytes + window_bytes),
             "num_tracked_tensors": len(self._shadows),
         }
+
+    name: str = "host_polyak_ema"
+
+    def on_attach(self, optimizer: Any) -> None:
+        del optimizer
+
+    def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
+        del optimizer, step_ctx
+
+    def on_param_post_step(
+        self,
+        optimizer: Any,
+        param: Any,
+        group: dict[str, Any],
+        stats: ParamStepStats | None,
+    ) -> None:
+        del optimizer, param, group, stats
+
+    def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
+        del optimizer
+        if not self._closed and self._swapped_depth == 0:
+            self.update(step=step_ctx.step if step_ctx.step >= 1 else None)
+
+    def on_detach(self, optimizer: Any) -> None:
+        del optimizer
+        if not self._closed:
+            self.wait()
 
     def close(self) -> None:
         """Flush pending tasks, shut down worker thread, and release model/host references."""

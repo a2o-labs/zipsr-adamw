@@ -723,7 +723,7 @@ class FSDP2StepInBackwardController:
             if base_opt is not self.optimizer and hasattr(base_opt, "_global_step"):
                 base_opt._global_step = int(getattr(base_opt, "_global_step", 0)) + 1
             if stepped_count > 0:
-                from ..monitor import finish_opt_monitor
+                from ..core.plugin import finish_opt_monitor
 
                 finish_opt_monitor(
                     base_opt,

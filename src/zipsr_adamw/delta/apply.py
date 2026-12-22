@@ -104,7 +104,7 @@ def _load_pt_safe(path: Path, *, allow_unsafe_pickle: bool = False) -> Any:
         return torch.load(str(path), map_location="cpu", weights_only=False)  # nosec B614 -- explicit allow_unsafe_pickle opt-in
     safe_ctx = getattr(torch.serialization, "safe_globals", None)
     try:
-        from ..distributed.state_subclass import ZipSRState4Bit
+        from ..core.state_subclass import ZipSRState4Bit
 
         get_sg = getattr(torch.serialization, "get_safe_globals", None)
         already_safe = callable(get_sg) and ZipSRState4Bit in get_sg()

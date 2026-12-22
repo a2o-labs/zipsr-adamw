@@ -45,6 +45,14 @@ import torch.nn.functional as F
 
 from .._device import get_device_module, is_accelerator_tensor
 from .._dtensor import unwrap_local as _unwrap_local
+from ..core.runtime_meta import (
+    clear_expert_pager,
+    clear_host_weight,
+    clear_logical_shape,
+    set_expert_pager,
+    set_host_weight,
+    set_logical_shape,
+)
 from ..kernels.triton_moe3d import launch_zipsr_moe3d_step, moe_expert_state_geometry
 from .cpu_offload import SLAB_ALIGNMENT_BYTES, safe_pin_memory
 
@@ -217,7 +225,7 @@ def _sync_host_weight_dtype_and_pin(
         pager.host_weights[param] = new_hw
         pager._host_weight_raws[param] = new_raw
         pager._host_weight_pinned[param] = bool(new_hw.is_pinned())
-        param._zipsr_host_weight = new_hw  # type: ignore[attr-defined]
+        set_host_weight(param, new_hw)
         if need_dtype_cast:
             pager._lru_cache.clear()
         host_w = new_hw
@@ -799,11 +807,8 @@ class DualPagedMoEHandle:
         self.pager._pending_sparse_grads.clear()
         self.pager._pending_sparse_meta.clear()
         self.pager._staged_sparse_grads.clear()
-        if (
-            self.model is not None
-            and getattr(self.model, "_zipsr_expert_pager", None) is self.pager
-        ):
-            delattr(self.model, "_zipsr_expert_pager")
+        if self.model is not None:
+            clear_expert_pager(self.model, expected=self.pager)
         for rec in self.records:
             rec.module.forward = rec.orig_forward
             rec.sd_hook_handle.remove()
@@ -817,9 +822,8 @@ class DualPagedMoEHandle:
                 self.pager._host_weight_pinned.pop(p, None)
                 if host_w is not None:
                     p.data = host_w.to(device=p.device, dtype=p.dtype)
-                for attr in ("_zipsr_logical_shape", "_zipsr_host_weight"):
-                    if hasattr(p, attr):
-                        delattr(p, attr)
+                clear_logical_shape(p)
+                clear_host_weight(p)
 
 
 def attach_dual_paged_moe_hooks(model: nn.Module, pager: Any) -> DualPagedMoEHandle:
@@ -831,7 +835,7 @@ def attach_dual_paged_moe_hooks(model: nn.Module, pager: Any) -> DualPagedMoEHan
             "sentinels bypass DDP gradient all-reduce. Use FSDP2/single-rank or page_mode='states_only'."
         )
     handle = DualPagedMoEHandle(pager=pager, model=model)
-    model._zipsr_expert_pager = pager
+    set_expert_pager(model, pager)
     layer_id = 0
 
     for _mod_name, mod in model.named_modules():
@@ -855,8 +859,8 @@ def attach_dual_paged_moe_hooks(model: nn.Module, pager: Any) -> DualPagedMoEHan
             pager.host_weights[p] = host_w
             pager._host_weight_raws[p] = raw_back
             pager._host_weight_pinned[p] = bool(host_w.is_pinned())
-            p._zipsr_logical_shape = tuple(int(d) for d in host_w.shape)  # type: ignore[attr-defined]
-            p._zipsr_host_weight = host_w  # type: ignore[attr-defined]
+            set_logical_shape(p, tuple(int(d) for d in host_w.shape))
+            set_host_weight(p, host_w)
             p.data = torch.empty((0,), dtype=orig_dt, device=orig_dev)
 
         orig_fwd = mod.forward

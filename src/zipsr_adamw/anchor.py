@@ -24,6 +24,8 @@ import torch
 import torch.nn as nn
 
 from ._dtensor import unwrap_local
+from .core.plugin import ParamStepStats, StepContext
+from .core.runtime_meta import get_expert_pager, get_host_weight, get_layer_pager
 from .quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DEFAULT_PHILOX_ROUNDS,
@@ -123,7 +125,7 @@ class HostAnchorW0:
                 continue
             p_local = unwrap_local(param)
             if p_local.numel() == 0:
-                hw = getattr(param, "_zipsr_host_weight", None)
+                hw = get_host_weight(param)
                 if isinstance(hw, torch.Tensor) and hw.numel() > 0:
                     p_local = unwrap_local(hw)
             if self.anchor_2d_only and p_local.ndim < 2:
@@ -203,10 +205,36 @@ class HostAnchorW0:
         self._hook_handle = optimizer.register_step_post_hook(_post_hook)
         return self._hook_handle
 
+    name: str = "host_anchor_w0"
+
     def detach(self) -> None:
         if self._hook_handle is not None:
             self._hook_handle.remove()
             self._hook_handle = None
+
+    def on_attach(self, optimizer: Any) -> None:
+        """Attach via `ZipSRPlugin` (dispatched at outer `step()` boundary)."""
+        del optimizer
+
+    def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
+        del optimizer, step_ctx
+
+    def on_param_post_step(
+        self,
+        optimizer: Any,
+        param: Any,
+        group: dict[str, Any],
+        stats: ParamStepStats | None,
+    ) -> None:
+        del optimizer, param, group, stats
+
+    def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
+        del step_ctx
+        self.apply_pull(optimizer, force=False)
+
+    def on_detach(self, optimizer: Any) -> None:
+        del optimizer
+        self.detach()
 
     def close(self) -> None:
         """Detach hooks and release all host anchor tensors and param references (`RT1-18`)."""
@@ -329,7 +357,7 @@ class HostAnchorW0:
                 p_local = unwrap_local(param)
                 from_host_weight = False
                 if p_local.numel() == 0:
-                    hw = getattr(param, "_zipsr_host_weight", None)
+                    hw = get_host_weight(param)
                     if isinstance(hw, torch.Tensor) and hw.numel() > 0:
                         p_local = unwrap_local(hw)
                         from_host_weight = True
@@ -517,11 +545,7 @@ def wise_ft_blend(
     n_linear_fallback_rows = 0
     seen_ptrs: set[int] = set()
 
-    pagers = [
-        pg
-        for attr in ("_zipsr_expert_pager", "_zipsr_layer_pager")
-        if (pg := getattr(model, attr, None)) is not None
-    ]
+    pagers = [pg for pg in (get_expert_pager(model), get_layer_pager(model)) if pg is not None]
     for pg in pagers:
         if hasattr(pg, "flush_async"):
             pg.flush_async()
@@ -532,7 +556,7 @@ def wise_ft_blend(
             continue
         p_local = unwrap_local(param)
         if p_local.numel() == 0:
-            hw = getattr(param, "_zipsr_host_weight", None)
+            hw = get_host_weight(param)
             if isinstance(hw, torch.Tensor) and hw.numel() > 0:
                 p_local = unwrap_local(hw)
         if not p_local.is_floating_point() or p_local.numel() == 0:

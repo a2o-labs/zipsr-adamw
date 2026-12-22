@@ -28,8 +28,16 @@ from torch.optim import Optimizer
 from ._device import get_device_module, is_accelerator_tensor, is_triton_device
 from ._dtensor import is_dtensor as _is_dtensor
 from ._dtensor import unwrap_local as _unwrap_local
-from .controller import ZipsrEmb32StepController
-from .core.builder import ZipSRBundle, build_zipsr_adamw
+from .core.plugin import (
+    StepContext,
+    StepControllerProtocol,
+    ZipSRPlugin,
+    active_monitor_step,
+    begin_opt_monitor,
+    finish_opt_monitor,
+    record_optimizer_step_stats,
+)
+from .core.runtime_meta import get_param_name
 from .core.schema import (
     MODE_TO_INT as _MODE_TO_INT,
 )
@@ -93,12 +101,6 @@ from .kernels.triton_v3 import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
-from .monitor import (
-    active_monitor_step,
-    begin_opt_monitor,
-    finish_opt_monitor,
-    record_optimizer_step_stats,
-)
 from .quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL, DEFAULT_PHILOX_ROUNDS
 from .seed import compute_ddp_sr_step_seed, derive_hsdp_sr_seed, extract_dtensor_shard_coord
 
@@ -107,7 +109,6 @@ __all__ = [
     "ZIPSRSynthAdamW",
     "ZIPSR_STATE_SCHEMA_VERSION",
     "ZipSRAdamW",
-    "ZipSRBundle",
     "_MODE_TO_INT",
     "_REQUIRED_META_KEYS",
     "_STATE_KEY_EXPECTED_DTYPES",
@@ -115,32 +116,12 @@ __all__ = [
     "_is_zero_lr",
     "_unwrap_local",
     "_validate_group_hparams",
-    "build_zipsr_adamw",
     "migrate_v1_state_dict",
 ]
 
 
-def _extract_q_state(st: dict[str, Any], state_format: str) -> tuple[torch.Tensor, ...]:
-    from .core.step_dispatch import extract_q_state
-
-    return extract_q_state(st, state_format)
-
-
 class ZipSRAdamW(Optimizer):
-    """Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`Schema v2`).
-
-    Features:
-      - Block-128 `NF4` first moment + preconditioner-space `Dyn4` second moment with SR.
-      - Serializable param-group tags (`zipsr_emb`, `zipsr_norm`, `fp32_state`, `cautious_exempt`,
-        `param_names`) surviving `state_dict` / `load_state_dict`.
-      - Strict `state_dict` Schema v2 validation (`zipsr_meta`) with `load_hparams=False`
-        (TorchTitan `#6663`) and `strict_meta=False` (flat DCP resume).
-      - `capturable=True` device-side 0-D `step` / `lr` Tensor path with zero `.item()` sync.
-      - Zero-step materialization on empty state + `lr == 0.0` (TorchTitan `init_optim_state`).
-      - Clean `zero_grad(set_to_none=False)` preserving zeroed `p.grad` while releasing extra
-        controller transient FP32 gradient buffers.
-      - Optional HSDP/FSDP2/TP/EP deterministic SR seeding via `derive_hsdp_sr_seed`.
-    """
+    """Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`Schema v2`)."""
 
     def __init__(
         self,
@@ -183,7 +164,7 @@ class ZipSRAdamW(Optimizer):
         sharded_optimizer: bool = False,
         rank: int = 0,
         state_format: str = "packed",
-        step_controller: ZipsrEmb32StepController | None = None,
+        step_controller: StepControllerProtocol | None = None,
         monitor: Any | None = None,
         warn_untagged_params: bool = True,
         warn_non_multiple: str = "summary",
@@ -254,7 +235,8 @@ class ZipSRAdamW(Optimizer):
         self.global_seed = int(global_seed)
         self.sharded_optimizer = bool(sharded_optimizer)
         self.rank = int(rank)
-        self._step_controller = step_controller
+        self._step_controller: StepControllerProtocol | None = step_controller
+        self._plugins: dict[str, ZipSRPlugin] = OrderedDict()
         self.monitor = monitor
         self._monitor_step_idx: int = 0
         self._monitor_step_t: torch.Tensor | None = None
@@ -331,7 +313,7 @@ class ZipSRAdamW(Optimizer):
             raw_ps = pg_in.get("params", ())
             ps_list = [raw_ps] if isinstance(raw_ps, torch.Tensor) else list(raw_ps)
             pg_in["params"] = ps_list
-            pg_in["param_names"] = [str(getattr(p, "_zipsr_name", "")) for p in ps_list]
+            pg_in["param_names"] = [get_param_name(p, pg_in) for p in ps_list]
         _validate_group_hparams({**self.defaults, **pg_in})
         validate_add_param_group_dtensor(self, pg_in)
         super().add_param_group(pg_in)
@@ -386,6 +368,27 @@ class ZipSRAdamW(Optimizer):
             allow_dcp_stripped=allow_dcp_stripped,
             _map_device=_map_device,
         )
+
+    def register_plugin(self, plugin: ZipSRPlugin) -> None:
+        if not isinstance(plugin, ZipSRPlugin):
+            raise TypeError(f"Expected a ZipSRPlugin instance, got {type(plugin).__name__}")
+        pname = str(plugin.name)
+        if not pname:
+            raise ValueError("ZipSRPlugin.name must be a non-empty string.")
+        prev = self._plugins.get(pname)
+        if prev is not None and prev is not plugin:
+            prev.on_detach(self)
+        self._plugins[pname] = plugin
+        plugin.on_attach(self)
+
+    def unregister_plugin(self, name: str) -> ZipSRPlugin | None:
+        plugin = self._plugins.pop(str(name), None)
+        if plugin is not None:
+            plugin.on_detach(self)
+        return plugin
+
+    def get_plugin(self, name: str) -> ZipSRPlugin | None:
+        return self._plugins.get(str(name))
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         """Clear native gradients and release controller transient FP32 buffers."""
@@ -866,6 +869,14 @@ class ZipSRAdamW(Optimizer):
 
         with torch.no_grad():
             self._global_step += 1
+            step_ctx: StepContext | None = None
+            if self._plugins:
+                step_ctx = StepContext(
+                    step=self._global_step,
+                    loss=float(loss) if isinstance(loss, (int, float)) else None,
+                )
+                for _plugin in list(self._plugins.values()):
+                    _plugin.on_step_pre(self, step_ctx)
             begin_opt_monitor(self)
             global_idx = 0
             for group in self.param_groups:
@@ -1013,6 +1024,9 @@ class ZipSRAdamW(Optimizer):
             )
             flush_fp32_buckets(self, fp32_foreach_buckets, fp32_fallback_items)
             finish_opt_monitor(self, use_mt_or_foreach)
+            if step_ctx is not None and self._plugins:
+                for _plugin in list(self._plugins.values()):
+                    _plugin.on_step_post(self, step_ctx)
             flush_odd_dim_fp32_summary(self)
         return loss
 

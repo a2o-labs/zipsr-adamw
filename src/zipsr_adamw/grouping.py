@@ -936,11 +936,7 @@ def _build_groups_from_named_params(
             or is_modality_fp32
             or (is_conv_always_fp32 and is_fp32_state)
         )
-        # Attach canonical FQN attribute for downstream inspection/debugging (`RT13-13`, G4 Clue #2).
-        try:
-            p._zipsr_name = str(name)  # type: ignore[attr-defined]
-        except (AttributeError, TypeError):
-            pass
+        # Parameter FQNs are stored strictly inside `group["param_names"]` (no nn.Parameter mutation).
         key = (
             is_fp32_grp,
             eff_wd,
@@ -1245,9 +1241,9 @@ def tag_zipsr_param_groups(
             raise ValueError("Each raw param group must be a dict containing 'params'.")
         raw_ps = raw_grp["params"]
         ps_list = [raw_ps] if isinstance(raw_ps, torch.Tensor) else list(raw_ps)
-        named_sub = [
-            (id_to_name.get(id(p), str(getattr(p, "_zipsr_name", ""))), p) for p in ps_list
-        ]
+        from .core.runtime_meta import get_param_name
+
+        named_sub = [(id_to_name.get(id(p)) or get_param_name(p, raw_grp), p) for p in ps_list]
         extra_meta = {k: v for k, v in raw_grp.items() if k not in reserved}
         g_lr = raw_grp.get("lr", 1e-3)
         g_wd = float(raw_grp.get("weight_decay", 0.0))

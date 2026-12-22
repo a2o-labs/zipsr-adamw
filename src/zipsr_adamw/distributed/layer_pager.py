@@ -44,6 +44,15 @@ from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from .._device import get_device_module, safe_pin_memory
 from .._dtensor import unwrap_local as _unwrap_local
+from ..core.runtime_meta import (
+    clear_host_weight,
+    clear_layer_pager,
+    clear_logical_shape,
+    set_host_weight,
+    set_layer_pager,
+    set_logical_shape,
+)
+from ..core.state_subclass import ZipSRState4Bit
 from ..grouping import split_zipsr_param_groups
 from ..optim import ZipSRAdamW
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL
@@ -55,7 +64,6 @@ from .cpu_offload import (
     _tensor_bytes_and_pinned,
 )
 from .moe_weight_hooks import _get_param_by_path, _is_inside_checkpoint_forward
-from .state_subclass import ZipSRState4Bit
 
 _MEGATRAIN_FP32_BPP: float = 12.0  # 4.0 FP32 master + 4.0 m + 4.0 v
 _ZIPSR_TRUNK_BPP: float = 3.0625  # 2.0 BF16 SR weight + 1.0625 NF4/Dyn4 state
@@ -491,10 +499,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
 
         self._attach_layers(layer_list, eligible_ids)
         self.base_optimizer._rebuild_param_index_cache()
-        try:
-            setattr(model, "_zipsr_layer_pager", self)  # noqa: B010 -- temporary until Wave 1 R3
-        except (AttributeError, TypeError):
-            pass
+        set_layer_pager(model, self)
 
     @classmethod
     def for_consumer_gpu(
@@ -659,7 +664,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             self.host_weights[p] = new_hw
             self._host_weight_raws[p] = new_raw
             self._host_weight_pinned[p] = bool(new_hw.is_pinned())
-            p._zipsr_host_weight = new_hw  # type: ignore[attr-defined]
+            set_host_weight(p, new_hw)
             if need_dtype_sync:
                 self._bwd_weight_pin.clear()
             return new_hw
@@ -768,8 +773,8 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                     self._host_weight_raws[p] = raw
                     self._host_weight_pinned[p] = bool(hw.is_pinned())
                     self._orig_meta[p] = (orig_dev, orig_dt, orig_shape)
-                    p._zipsr_logical_shape = orig_shape  # type: ignore[attr-defined]
-                    p._zipsr_host_weight = hw  # type: ignore[attr-defined]
+                    set_logical_shape(p, orig_shape)
+                    set_host_weight(p, hw)
                     p.data = torch.empty((0,), dtype=slab_dt, device=orig_dev)
                 orig_dev, orig_dt, _orig_shape = self._orig_meta[p]
                 slab_dt = self.host_weights[p].dtype
@@ -1401,16 +1406,14 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 gh.remove()
         for p, hw in list(self.host_weights.items()):
             p.data = hw.detach().to(device=p.device, dtype=hw.dtype).contiguous()
-            for attr in ("_zipsr_logical_shape", "_zipsr_host_weight"):
-                if hasattr(p, attr):
-                    delattr(p, attr)
+            clear_logical_shape(p)
+            clear_host_weight(p)
         self.host_weights.clear()
         self._host_weight_raws.clear()
         self._host_weight_pinned.clear()
         self._clear_transient_state(clear_pending=True)
         self._slab_pool.clear()
-        if getattr(self.model, "_zipsr_layer_pager", None) is self:
-            delattr(self.model, "_zipsr_layer_pager")
+        clear_layer_pager(self.model, expected=self)
 
     def report_host_vs_device_bytes(self) -> dict[str, Any]:
         """Return honest host vs device memory accounting across all paged and resident parameters."""

@@ -23,9 +23,9 @@ import torch
 import torch.nn as nn
 
 from .._dtensor import unwrap_local
-from ..core.builder import ZipSRBundle
 from ..ema import HostPolyakEMA
-from ..presets import build_zipsr_preset
+from ..runtime.builder import ZipSRBundle
+from ..runtime.presets import build_zipsr_preset
 from .accelerate import AccelerateZipSRBridge
 
 

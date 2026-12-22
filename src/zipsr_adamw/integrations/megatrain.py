@@ -40,6 +40,8 @@ from .._device import (
     safe_pin_memory,
 )
 from .._dtensor import unwrap_local as _unwrap_local
+from ..core.runtime_meta import get_param_name
+from ..core.state_subclass import ZipSRState4Bit
 from ..distributed.cpu_offload import (
     SLAB_ALIGNMENT_BYTES,
     _AlignedSlabPool,
@@ -47,7 +49,6 @@ from ..distributed.cpu_offload import (
     _state_dict_to_host,
     _tensor_bytes_and_pinned,
 )
-from ..distributed.state_subclass import ZipSRState4Bit
 from ..grouping import split_zipsr_named_params, split_zipsr_param_groups
 from ..optim import ZipSRAdamW
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL
@@ -257,7 +258,7 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
         named_items: list[tuple[str, torch.Tensor]] = []
         missing_names = False
         for idx, p in enumerate(g_params):
-            nm = self._name_by_id.get(id(p)) or getattr(p, "_zipsr_name", None)
+            nm = self._name_by_id.get(id(p)) or get_param_name(p, raw_g) or None
             if nm is None:
                 missing_names = True
                 named_items.append((f"param_{idx}", p))
@@ -379,12 +380,12 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
                 _tag_protected_group_flags(g)
             return out, [True] * len(out)
 
-        # Bare parameter iterable: require model= lookup or _zipsr_name tags before BF16 demotion.
+        # Bare parameter iterable: require model= lookup or canonical param metadata before BF16 demotion.
         named_items: list[tuple[str, torch.Tensor]] = []
         missing_names = False
         for idx, p in enumerate(raw_list):
             assert isinstance(p, torch.Tensor)
-            nm = self._name_by_id.get(id(p)) or getattr(p, "_zipsr_name", None)
+            nm = self._name_by_id.get(id(p)) or get_param_name(p) or None
             if nm is None:
                 missing_names = True
                 named_items.append((f"param_{idx}", p))
@@ -453,8 +454,9 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
                 )
                 if eligible and p.dtype in (torch.float32, torch.bfloat16):
                     if _is_shared_flat_storage(p):
+                        p_lbl = get_param_name(p, g) or str(pid)
                         warnings.warn(
-                            f"ZipSRHostOptimizer skipped BF16 slab demotion for parameter {getattr(p, '_zipsr_name', pid)!r} "
+                            f"ZipSRHostOptimizer skipped BF16 slab demotion for parameter {p_lbl!r} "
                             "because it shares a larger underlying storage buffer (e.g. flat CPU master buffer).",
                             UserWarning,
                             stacklevel=3,
@@ -477,9 +479,10 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
                     ):
                         # Keep Emb32 / LN32 / lm_head / router strictly in FP32.
                         if _is_shared_flat_storage(p):
+                            p_lbl = get_param_name(p, g) or str(pid)
                             warnings.warn(
                                 f"ZipSRHostOptimizer skipped FP32 promotion replacement for shared-storage "
-                                f"parameter {getattr(p, '_zipsr_name', pid)!r}.",
+                                f"parameter {p_lbl!r}.",
                                 UserWarning,
                                 stacklevel=3,
                             )
@@ -820,7 +823,7 @@ def _extract_named_params_from_cpu_master(cpu_master: Any) -> list[tuple[str, to
         ):
             out.append((item[0], item[1]))
         elif isinstance(item, torch.Tensor):
-            nm = name_by_id.get(id(item)) or str(getattr(item, "_zipsr_name", f"param_{idx}"))
+            nm = name_by_id.get(id(item)) or get_param_name(item) or f"param_{idx}"
             out.append((nm, item))
     return out
 

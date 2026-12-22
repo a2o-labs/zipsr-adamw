@@ -22,7 +22,7 @@ from typing import Any
 
 import torch.nn as nn
 
-from ..core.builder import unfreeze_module_for_zipsr
+from ..runtime.builder import unfreeze_module_for_zipsr
 from .hf_trainer import ZipSROptimizerFactory, ZipSRTrainerMixin
 
 _VISION_TOWER_PREFIXES: tuple[str, ...] = ("visual", "vision_tower", "vision_model")

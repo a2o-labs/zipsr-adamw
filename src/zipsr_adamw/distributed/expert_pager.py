@@ -35,6 +35,7 @@ import torch
 
 from .._device import get_device_module, is_accelerator_tensor
 from .._dtensor import unwrap_local as _unwrap_local
+from ..core.runtime_meta import get_logical_shape
 from ..kernels.triton_moe3d import (
     detect_active_expert_mask,
     init_moe3d_expert_state,
@@ -306,7 +307,7 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
     def _param_logical_shape(self, p: torch.Tensor) -> tuple[int, ...]:
         if p in self.host_weights:
             return tuple(int(d) for d in self.host_weights[p].shape)
-        ls = getattr(p, "_zipsr_logical_shape", None)
+        ls = get_logical_shape(p)
         if ls is not None:
             return tuple(int(d) for d in ls)
         return tuple(int(d) for d in _unwrap_local(p).shape)

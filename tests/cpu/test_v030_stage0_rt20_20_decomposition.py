@@ -48,10 +48,8 @@ def test_backward_compat_reexports_and_shared_identities() -> None:
     import zipsr_adamw
     import zipsr_adamw._dtensor as dtensor_mod
     import zipsr_adamw.core as core_mod
-    import zipsr_adamw.core.builder as builder_mod
     import zipsr_adamw.core.schema as schema_mod
     import zipsr_adamw.core.step_cpu as step_cpu_mod
-    import zipsr_adamw.integrations.rlvr_sync as rlvr_mod
     import zipsr_adamw.kernels as kernels_mod
     import zipsr_adamw.kernels.backend as backend_mod
     import zipsr_adamw.kernels.philox_sr as philox_mod
@@ -60,6 +58,8 @@ def test_backward_compat_reexports_and_shared_identities() -> None:
     import zipsr_adamw.kernels.triton_muon_int8 as muon_k_mod
     import zipsr_adamw.kernels.triton_v3 as tv3_mod
     import zipsr_adamw.optim as optim_mod
+    import zipsr_adamw.runtime.builder as builder_mod
+    import zipsr_adamw.runtime.rlvr_sync as rlvr_mod
 
     assert zipsr_adamw.__version__ == "0.2.5"
 
@@ -80,8 +80,6 @@ def test_backward_compat_reexports_and_shared_identities() -> None:
     for name in (
         "ZipSRAdamW",
         "ZIPSRSynthAdamW",
-        "ZipSRBundle",
-        "build_zipsr_adamw",
         "migrate_v1_state_dict",
         "ZIPSR_STATE_SCHEMA_VERSION",
         "SUPPORTED_MODES",
@@ -91,8 +89,8 @@ def test_backward_compat_reexports_and_shared_identities() -> None:
         assert hasattr(optim_mod, name), f"missing optim.{name}"
 
     assert optim_mod._unwrap_local is dtensor_mod.unwrap_local
-    assert optim_mod.ZipSRBundle is builder_mod.ZipSRBundle
-    assert optim_mod.build_zipsr_adamw is builder_mod.build_zipsr_adamw
+    assert zipsr_adamw.ZipSRBundle is builder_mod.ZipSRBundle
+    assert zipsr_adamw.build_zipsr_adamw is builder_mod.build_zipsr_adamw
     assert optim_mod.migrate_v1_state_dict is schema_mod.migrate_v1_state_dict
     assert optim_mod._apply_cautious_block128 is step_cpu_mod.apply_cautious_block128
     assert hasattr(core_mod, "serialize_state_dict")

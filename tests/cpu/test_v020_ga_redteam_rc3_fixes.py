@@ -38,7 +38,7 @@ from zipsr_adamw.integrations.axolotl import ZipSRAxolotlPlugin
 from zipsr_adamw.integrations.megatrain import ZipSRHostOptimizer, attach_zipsr_to_megatrain
 from zipsr_adamw.integrations.rlvr_sync import ZipSRWeightSync
 from zipsr_adamw.integrations.trl import ZipSRTRLConfig, _create_zipsr_optimizer_for_trainer
-from zipsr_adamw.optim import build_zipsr_adamw
+from zipsr_adamw.runtime.builder import build_zipsr_adamw
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import types
 from typing import Any, Literal
 
 from ..distributed.cpu_offload import CPUOffloadZipSR
@@ -139,7 +138,6 @@ class ZipSRAxolotlPlugin:
         orig_compute_loss = trainer.compute_loss
 
         def _zipsr_compute_loss(
-            _self: Any,
             model: Any,
             inputs: dict[str, Any],
             return_outputs: bool = False,
@@ -161,7 +159,7 @@ class ZipSRAxolotlPlugin:
                 num_items_in_batch=num_items_in_batch,
             )
 
-        trainer.compute_loss = types.MethodType(_zipsr_compute_loss, trainer)
+        trainer.compute_loss = _zipsr_compute_loss
 
 
 __all__ = ["ZipSRAxolotlPlugin"]

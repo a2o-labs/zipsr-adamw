@@ -21,7 +21,7 @@ from typing import Any
 
 import torch.nn as nn
 
-from ..core.builder import build_zipsr_adamw
+from ..runtime.builder import build_zipsr_adamw
 
 
 def _as_prefixes(raw: Any) -> list[str]:
