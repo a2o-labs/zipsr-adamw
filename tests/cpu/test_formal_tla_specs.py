@@ -16,10 +16,21 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _EXPECTED_TLA_SHA256 = "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
+
+_CFG_SPECS = {
+    "AsyncDCP_safe.cfg": "SPECIFICATION SpecSafe",
+    "AsyncDCP_bug_nofence.cfg": "SPECIFICATION SpecNoFence",
+    "AsyncDCP_bug_overwrite.cfg": "SPECIFICATION SpecOverwriteBug",
+    "AsyncDeltaSync_safe.cfg": "SPECIFICATION SpecSafe",
+    "AsyncDeltaSync_bug_gap.cfg": "SPECIFICATION SpecBugGap",
+    "AsyncDeltaSync_bug_layout.cfg": "SPECIFICATION SpecBugLayout",
+    "AsyncDeltaSync_bug_xor_double.cfg": "SPECIFICATION SpecBugXorDouble",
+}
 
 
 def _load_pin_checker():
@@ -31,32 +42,32 @@ def _load_pin_checker():
     return mod
 
 
-def test_formal_tla_files_exist() -> None:
+def test_formal_tla_files_exist_and_bind_expected_specs() -> None:
     expected = [
         _REPO_ROOT / "formal" / "AsyncDCP.tla",
-        _REPO_ROOT / "formal" / "AsyncDCP_safe.cfg",
-        _REPO_ROOT / "formal" / "AsyncDCP_bug_nofence.cfg",
         _REPO_ROOT / "formal" / "AsyncDeltaSync.tla",
-        _REPO_ROOT / "formal" / "AsyncDeltaSync_safe.cfg",
-        _REPO_ROOT / "formal" / "AsyncDeltaSync_bug_gap.cfg",
         _REPO_ROOT / "formal" / "check_tla.sh",
         _REPO_ROOT / "formal" / "README.md",
         _REPO_ROOT / ".github" / "workflows" / "ci-formal.yml",
+        *[_REPO_ROOT / "formal" / name for name in _CFG_SPECS],
     ]
     missing = [str(p.relative_to(_REPO_ROOT)) for p in expected if not p.is_file()]
     assert not missing, f"Missing formal CI files: {missing}"
+    for cfg_name, spec_line in _CFG_SPECS.items():
+        cfg_text = (_REPO_ROOT / "formal" / cfg_name).read_text(encoding="utf-8")
+        assert spec_line in cfg_text, f"{cfg_name} missing {spec_line!r}"
 
 
-def test_check_tla_script_pins_sha256_and_uses_paired_controls() -> None:
-    txt = (_REPO_ROOT / "formal" / "check_tla.sh").read_text(encoding="utf-8")
+def test_check_tla_script_hardening_and_syntax() -> None:
+    script = _REPO_ROOT / "formal" / "check_tla.sh"
+    res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"bash -n failed: {res.stderr}"
+    txt = script.read_text(encoding="utf-8")
     assert f'TLA_SHA256="{_EXPECTED_TLA_SHA256}"' in txt
-    assert "sha256sum" in txt
-    for cfg in (
-        "AsyncDCP_safe.cfg",
-        "AsyncDCP_bug_nofence.cfg",
-        "AsyncDeltaSync_safe.cfg",
-        "AsyncDeltaSync_bug_gap.cfg",
-    ):
+    assert "chmod 0700" in txt
+    assert "--proto '=https'" in txt
+    assert '"$rc" -eq 12' in txt
+    for cfg in _CFG_SPECS:
         assert cfg in txt
 
 
@@ -64,6 +75,9 @@ def test_ci_formal_workflow_permissions_and_sha_pins() -> None:
     wf_path = _REPO_ROOT / ".github" / "workflows" / "ci-formal.yml"
     wf_text = wf_path.read_text(encoding="utf-8")
     assert "\npermissions: {}\n" in wf_text
+    assert "contents: read" in wf_text
+    assert "persist-credentials: false" in wf_text
+    assert "timeout-minutes:" in wf_text
     assert "bash formal/check_tla.sh --download" in wf_text
     pin_mod = _load_pin_checker()
     errors = pin_mod.scan_workflow_text(wf_text, source=str(wf_path))

@@ -229,8 +229,9 @@ class _DoubleBufferedSlabPool(PinnedSlabArena):
         slot = self.slots[self._cursor]
         self._cursor = 1 - self._cursor
         if slot.future is not None:
-            slot.future.result()
+            fut = slot.future
             slot.future = None
+            fut.result()
         slot.wait_and_drain()
         use_pin = self.use_pinned_mem and device.type == "cuda" and not _is_rocm_build()
         slot.ensure_capacity(needed_bytes, device=device, use_pin=use_pin)
@@ -238,17 +239,27 @@ class _DoubleBufferedSlabPool(PinnedSlabArena):
         return slot
 
     def wait_all(self) -> None:
+        first_err: BaseException | None = None
         for slot in self.slots:
             if slot.future is not None:
-                slot.future.result()
+                fut = slot.future
                 slot.future = None
+                try:
+                    fut.result()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
             slot.wait_and_drain()
+        if first_err is not None:
+            raise first_err
 
     def close(self) -> None:
-        self.wait_all()
-        for slot in self.slots:
-            slot.release()
-        super().close()
+        try:
+            self.wait_all()
+        finally:
+            for slot in self.slots:
+                slot.release()
+            super().close()
 
 
 class AsyncSaveHandle:
@@ -273,7 +284,8 @@ class AsyncSaveHandle:
 
     def result(self, timeout: float | None = None) -> Any:
         out = self._future.result(timeout=timeout)
-        self._slot.future = None
+        if self._slot.future is self._future:
+            self._slot.future = None
         return out
 
 
@@ -285,9 +297,17 @@ class _PreStagedAsyncStager:
         snapshot: dict[str, Any],
         event: Any = None,
         wait_executor: ThreadPoolExecutor | None = None,
+        *,
+        events: list[Any] | tuple[Any, ...] | None = None,
     ) -> None:
         self._snapshot = snapshot
-        self._event = event
+        if events is not None:
+            self._events: list[Any] = [ev for ev in events if ev is not None]
+        elif event is not None:
+            self._events = [event]
+        else:
+            self._events = []
+        self._event = self._events[-1] if self._events else None
         self._wait_executor = wait_executor
         self._synchronize_after_execute = False
 
@@ -295,19 +315,24 @@ class _PreStagedAsyncStager:
     def should_synchronize_after_execute(self) -> bool:
         return self._synchronize_after_execute
 
+    def _sync_all_events(self) -> None:
+        for ev in self._events:
+            ev.synchronize()
+
     def stage(self, state_dict: dict[str, Any], **kwargs: Any) -> Future[dict[str, Any]]:
         del state_dict, kwargs
-        if self._event is not None and self._wait_executor is not None:
-            ev = self._event
+        if self._events and self._wait_executor is not None:
+            evs = list(self._events)
             snap = self._snapshot
 
             def _wait_and_return() -> dict[str, Any]:
-                ev.synchronize()
+                for ev in evs:
+                    ev.synchronize()
                 return snap
 
             return self._wait_executor.submit(_wait_and_return)
-        if self._event is not None:
-            self._event.synchronize()
+        if self._events:
+            self._sync_all_events()
         fut: Future[dict[str, Any]] = Future()
         fut.set_result(self._snapshot)
         return fut
@@ -316,10 +341,11 @@ class _PreStagedAsyncStager:
         return self.stage(state_dict)
 
     def synchronize_staging(self) -> None:
-        if self._event is not None:
-            self._event.synchronize()
+        if self._events:
+            self._sync_all_events()
 
     def close(self) -> None:
+        self._events = []
         self._event = None
 
 
@@ -465,29 +491,45 @@ class AsyncZipSRCheckpointAdapter:
             except Exception:
                 pass
             self._pre_step_hook_handle = None
-        if self._fence_cb_ref is not None:
+        old_cb = self._fence_cb_ref
+        if old_cb is not None:
             q = getattr(self.optimizer, "_pending_step_fences", None)
-            if isinstance(q, list) and self._fence_cb_ref in q:
-                q.remove(self._fence_cb_ref)
+            if isinstance(q, list) and old_cb in q:
+                q.remove(old_cb)
+            base_opt = getattr(self.optimizer, "base_optimizer", None)
+            if base_opt is not None and base_opt is not self.optimizer:
+                bq = getattr(base_opt, "_pending_step_fences", None)
+                if isinstance(bq, list) and old_cb in bq:
+                    bq.remove(old_cb)
             self._fence_cb_ref = None
 
     def _drain_pending_fences(self) -> None:
         if not self._pending_fences:
             return
         pending = list(self._pending_fences)
-        self._pending_fences.clear()
+        first_err: BaseException | None = None
+        remaining: list[tuple[torch.device, Any]] = []
         try:
             for dev, ev in pending:
-                mod = get_device_module(dev)
-                mod.current_stream(dev).wait_event(ev)
+                try:
+                    mod = get_device_module(dev)
+                    mod.current_stream(dev).wait_event(ev)
+                except BaseException as exc:
+                    remaining.append((dev, ev))
+                    if first_err is None:
+                        first_err = exc
+            self._pending_fences = remaining
         finally:
-            self._clear_pre_step_hook()
+            if not self._pending_fences:
+                self._clear_pre_step_hook()
+        if first_err is not None:
+            raise first_err
 
     def _install_one_shot_step_fence(self, events: list[tuple[torch.device, Any]]) -> None:
         if not events:
             return
         self._pending_fences.extend(events)
-        if self._pre_step_hook_handle is not None:
+        if self._fence_cb_ref is not None:
             return
 
         def _fence(_opt: Any = None, _args: Any = None, _kwargs: Any = None) -> None:
@@ -497,6 +539,11 @@ class AsyncZipSRCheckpointAdapter:
         q = getattr(self.optimizer, "_pending_step_fences", None)
         if isinstance(q, list):
             q.append(_fence)
+        base_opt = getattr(self.optimizer, "base_optimizer", None)
+        if base_opt is not None and base_opt is not self.optimizer:
+            bq = getattr(base_opt, "_pending_step_fences", None)
+            if isinstance(bq, list) and _fence not in bq:
+                bq.append(_fence)
         if hasattr(self.optimizer, "register_step_pre_hook"):
             self._pre_step_hook_handle = self.optimizer.register_step_pre_hook(_fence)
 
@@ -532,7 +579,7 @@ class AsyncZipSRCheckpointAdapter:
         for _name, p in self._param_names:
             pl, _ = _read_logical_param_tensor(p, self.optimizer)
             leaves.append(pl)
-        state_map = getattr(self.optimizer, "state", {})
+        state_map = _resolve_opt_state_map(self.optimizer)
         for _name, p in self._param_names:
             st = state_map.get(p)
             if not isinstance(st, dict):
@@ -569,6 +616,34 @@ class AsyncZipSRCheckpointAdapter:
         non_blocking: bool,
         dev_streams: dict[tuple[str, int | None], Any] | None = None,
     ) -> torch.Tensor:
+        is_accel = is_accelerator_tensor(src)
+        d2h_s = (
+            dev_streams.get((src.device.type, src.device.index))
+            if (dev_streams is not None and is_accel)
+            else None
+        )
+        if d2h_s is not None:
+            with get_device_module(src.device).stream(d2h_s):
+                src_contig = src if src.is_contiguous() else src.contiguous()
+                target_shape = (
+                    tuple(int(d) for d in src_contig.shape)
+                    if shape_override is None
+                    else shape_override
+                )
+                dst = slot.alloc_view(src_contig.dtype, target_shape)
+                if dst.numel() > 0:
+                    src_view = (
+                        src_contig.view(target_shape) if shape_override is not None else src_contig
+                    )
+                    dst.copy_(
+                        src_view,
+                        non_blocking=bool(
+                            non_blocking and slot.pinned and src_contig.device.type == "cuda"
+                        ),
+                    )
+                    if hasattr(src_view, "record_stream"):
+                        src_view.record_stream(d2h_s)
+            return dst
         src_contig = src if src.is_contiguous() else src.contiguous()
         target_shape = (
             tuple(int(d) for d in src_contig.shape) if shape_override is None else shape_override
@@ -576,26 +651,12 @@ class AsyncZipSRCheckpointAdapter:
         dst = slot.alloc_view(src_contig.dtype, target_shape)
         if dst.numel() > 0:
             src_view = src_contig.view(target_shape) if shape_override is not None else src_contig
-            d2h_s = (
-                dev_streams.get((src_contig.device.type, src_contig.device.index))
-                if (dev_streams is not None and is_accelerator_tensor(src_contig))
-                else None
+            dst.copy_(
+                src_view,
+                non_blocking=bool(
+                    non_blocking and slot.pinned and src_contig.device.type == "cuda"
+                ),
             )
-            if d2h_s is not None:
-                with get_device_module(src_contig.device).stream(d2h_s):
-                    dst.copy_(
-                        src_view,
-                        non_blocking=bool(
-                            non_blocking and slot.pinned and src_contig.device.type == "cuda"
-                        ),
-                    )
-            else:
-                dst.copy_(
-                    src_view,
-                    non_blocking=bool(
-                        non_blocking and slot.pinned and src_contig.device.type == "cuda"
-                    ),
-                )
         return dst
 
     def snapshot_to_slot(self) -> tuple[dict[str, Any], _SlabSlot, dict[str, Any]]:
@@ -1253,7 +1314,8 @@ class AsyncZipSRCheckpointAdapter:
                 thread_count=self.thread_count,
             )
         )
-        ev_stage = slot.event
+        ev_stages = list(slot.events)
+        ev_stage = ev_stages[-1] if ev_stages else slot.event
         eff_pg = process_group if process_group is not None else self._ckpt_pg
         use_dcp_async = (
             hasattr(dcp, "async_save")
@@ -1268,7 +1330,10 @@ class AsyncZipSRCheckpointAdapter:
         if use_dcp_async and not in_dist:
             try:
                 stager = _PreStagedAsyncStager(
-                    payload, event=ev_stage, wait_executor=self._executor
+                    payload,
+                    event=ev_stage,
+                    events=ev_stages,
+                    wait_executor=self._executor,
                 )
                 raw_fut = dcp.async_save(
                     payload,
@@ -1299,8 +1364,8 @@ class AsyncZipSRCheckpointAdapter:
         telemetry["backend"] = backend
 
         def _bg_save() -> Any:
-            if ev_stage is not None:
-                ev_stage.synchronize()
+            for ev in ev_stages:
+                ev.synchronize()
             return dcp.save(
                 payload,
                 checkpoint_id=ckpt_dir,
@@ -1384,24 +1449,44 @@ class AsyncZipSRCheckpointAdapter:
         if self._closed:
             return
         self._closed = True
-        self._clear_pre_step_hook()
-        if self._pool is not None:
-            self._pool.close()
-        if self._executor is not None:
-            self._executor.shutdown(wait=True)
-            self._executor = None
-        if (
-            self._owns_ckpt_pg
-            and self._ckpt_pg is not None
-            and dist.is_available()
-            and dist.is_initialized()
-        ):
+        first_err: BaseException | None = None
+        try:
+            if self._pool is not None:
+                self._pool.close()
+        except BaseException as exc:
+            first_err = exc
+        finally:
             try:
-                dist.destroy_process_group(self._ckpt_pg)
-            except Exception:
-                pass
-        self._ckpt_pg = None
-        self._owns_ckpt_pg = False
+                self._clear_pre_step_hook()
+                self._pending_fences.clear()
+                self._d2h_streams.clear()
+            finally:
+                try:
+                    if self._executor is not None:
+                        self._executor.shutdown(wait=True)
+                        self._executor = None
+                finally:
+                    if (
+                        self._owns_ckpt_pg
+                        and self._ckpt_pg is not None
+                        and dist.is_available()
+                        and dist.is_initialized()
+                    ):
+                        try:
+                            dist.destroy_process_group(self._ckpt_pg)
+                        except Exception:
+                            pass
+                    self._ckpt_pg = None
+                    self._owns_ckpt_pg = False
+        if first_err is not None:
+            raise first_err
+
+    def __enter__(self) -> AsyncZipSRCheckpointAdapter:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
 
 
 __all__ = [

@@ -304,6 +304,8 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         self._prefetched_params: dict[
             int, tuple[torch.device, int, dict[str, Any], dict[str, Any], Any]
         ] = {}
+        self._pending_step_fences: list[Any] = []
+        self._closed: bool = False
 
         # Offload any pre-existing state on the wrapped optimizer immediately.
         if self.base_optimizer.state:
@@ -686,6 +688,14 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
 
     _step_params_cuda = _step_params_device
 
+    def _drain_pending_step_fences(self) -> None:
+        if not self._pending_step_fences:
+            return
+        cbs = list(self._pending_step_fences)
+        self._pending_step_fences.clear()
+        for cb in cbs:
+            cb(self)
+
     def step_single_param(
         self,
         param: torch.Tensor,
@@ -694,6 +704,9 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         lr_scale: torch.Tensor | None = None,
     ) -> None:
         """Update a single parameter with ring-buffered slab transfer (`step_in_backward`)."""
+        if self._closed:
+            raise RuntimeError("CPUOffloadZipSR is closed.")
+        self._drain_pending_step_fences()
         info = self.base_optimizer._param_index_cache.get(id(param))
         if info is None:
             self.base_optimizer._rebuild_param_index_cache()
@@ -752,6 +765,9 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         dev_items: list[
             tuple[dict[str, Any], int, int, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
         ] = []
+        if self._closed:
+            raise RuntimeError("CPUOffloadZipSR is closed.")
+        self._drain_pending_step_fences()
         with torch.no_grad():
             global_idx = 0
             for group in self.base_optimizer.param_groups:
@@ -868,6 +884,37 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
             "total_bytes": int(param_dev + param_host + state_dev + state_host),
             "num_host_state_params": len(self.host_state),
         }
+
+    def close(self) -> None:
+        """Flush async transfers and release slab/stream/state caches (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        first_err: BaseException | None = None
+        try:
+            self.flush_async()
+        except BaseException as exc:
+            first_err = exc
+        finally:
+            try:
+                self._pending_step_fences.clear()
+                self._prefetched_params.clear()
+                self._copy_streams.clear()
+                self.host_state.clear()
+                self.base_optimizer.state.clear()
+                if hasattr(self.base_optimizer, "_mt_cache"):
+                    self.base_optimizer._mt_cache.clear()
+            finally:
+                self._slab_pool.close()
+        if first_err is not None:
+            raise first_err
+
+    def __enter__(self) -> CPUOffloadZipSR:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
 
     @staticmethod
     def estimate_offload_bytes(

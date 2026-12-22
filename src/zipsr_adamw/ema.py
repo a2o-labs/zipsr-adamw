@@ -1276,9 +1276,19 @@ class HostPolyakEMA:
                 if not self._pending_futures:
                     break
                 futs = list(self._pending_futures)
-                self._pending_futures.clear()
+            first_err: BaseException | None = None
             for fut in futs:
-                fut.result()
+                try:
+                    fut.result()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+                finally:
+                    with self._lock:
+                        while fut in self._pending_futures:
+                            self._pending_futures.remove(fut)
+            if first_err is not None:
+                raise first_err
 
     def _eval_shadow_tensor(self, name: str, p_loc: torch.Tensor) -> torch.Tensor:
         """Return CPU FP32 shadow, optionally restoring live `theta_T` row L2 norms (zero-v RMS-T)."""
