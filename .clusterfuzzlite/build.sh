@@ -14,7 +14,10 @@
 # limitations under the License.
 WHEEL_DIR="$(mktemp -d)"
 python3 -m pip wheel --no-deps --no-build-isolation -w "${WHEEL_DIR}" .
-python3 -m pip install --no-deps "${WHEEL_DIR}"/*.whl
+WHL_FILE="$(find "${WHEEL_DIR}" -maxdepth 1 -name '*.whl' | head -n 1)"
+WHL_SHA="$(sha256sum "${WHL_FILE}" | awk '{print $1}')"
+printf 'zipsr-adamw @ file://%s --hash=sha256:%s\n' "${WHL_FILE}" "${WHL_SHA}" > "${WHEEL_DIR}/wheel.txt"
+python3 -m pip install --no-cache-dir --require-hashes --no-deps -r "${WHEEL_DIR}/wheel.txt"
 rm -rf "${WHEEL_DIR}"
 cp fuzz/fuzz_schema.py "$OUT/fuzz_schema.py"
 chmod +x "$OUT/fuzz_schema.py"
