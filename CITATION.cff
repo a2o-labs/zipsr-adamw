@@ -5,8 +5,22 @@ version: "0.2.5"
 license: Apache-2.0
 repository-code: "https://github.com/a2o-labs/zipsr-adamw"
 url: "https://a2o-labs.github.io/zipsr-adamw/"
+identifiers:
+  - type: other
+    value: "arXiv:2612.32866"
 authors:
   - name: "ZipSR-AdamW Authors (A2O Labs)"
+preferred-citation:
+  type: article
+  title: "ZipSRAdamW: Masterless 4-Bit AdamW via Emb32/LN32 Protection, Zero-Division Preconditioner-Space Stochastic Rounding, and Single-Pass Fused Triton Kernels"
+  authors:
+    - family-names: "Kyo"
+      given-names: "Lngel"
+  year: 2026
+  url: "https://arxiv.org/abs/2612.32866"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.32866"
 keywords:
   - pytorch
   - triton

@@ -3,6 +3,7 @@
 > Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`NF4` first moment + preconditioner-space `Dyn4` second moment, block-128 scaling) with Triton v3 CUDA/ROCm kernels, zero-graph-break chunked linear cross-entropy, row-FP32 RLVR vocab state, multimodal DiT/VLA/World-Model support, `zipsr-export-delta`, zero-VRAM `HostAnchorW0`/`WiSE-FT`, and `enable_fast_full_ft()`. Apache-2.0 licensed; core runtime dependency is `torch>=2.4` only.
 
 ## Links
+- Paper (arXiv:2612.32866): https://arxiv.org/abs/2612.32866
 - GitHub: https://github.com/a2o-labs/zipsr-adamw
 - Documentation: https://a2o-labs.github.io/zipsr-adamw/
 - Interactive Calculator: https://a2o-labs.github.io/zipsr-adamw/calculator/
@@ -41,6 +42,7 @@
   - `@ValsAI` hardening & 3-Red-Team remediation (`16/16` P1 closed): FNV-1a-64 `-0.0` canon, strict `< FP32_MAX` & overflow guards, zero-LR Kahan no-op, `preset="moe_agent_posttrain"`, `qwen3.5-4b` + `qwen3.6-35b-a3b` calc specs, `0` spills on RX 7800 XT (`gfx1101`, `12` variants) + prior SM120 (`16` variants).
 
 ## Related Papers (A2O Labs)
+- arXiv:2612.32866 (ZipSRAdamW: Masterless 4-Bit AdamW via Emb32/LN32 Protection, Zero-Division Preconditioner-Space Stochastic Rounding, and Single-Pass Fused Triton Kernels)
 - arXiv:2610.38169 (Active-row deterministic embedding reduction replay)
 - arXiv:2610.40485 (Precision walls & Adam epsilon dynamics)
 - arXiv:2611.01868 (Power-law matrix sensing spectral dynamics)

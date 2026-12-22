@@ -8,6 +8,8 @@
 
 # zipsr-adamw
 
+**Paper:** [arXiv:2612.32866](https://arxiv.org/abs/2612.32866) · **Docs & Calculator:** [a2o-labs.github.io/zipsr-adamw](https://a2o-labs.github.io/zipsr-adamw/) · **PyPI:** [zipsr-adamw](https://pypi.org/project/zipsr-adamw/) · **Benchmarks:** [HF Dataset](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks)
+
 Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`NF4` first moment + preconditioner-space `Dyn4` second moment with block-128 scaling), Triton v3 fused kernels for CUDA and ROCm, zero-graph-break chunked linear cross-entropy, and PyTorch distributed integrations.
 
 Licensed under Apache-2.0 (`requires-python>=3.10`, core runtime dependency: `torch>=2.4` only — no `numpy`, no `triton`, and no C++ extensions required for import or CPU execution).
