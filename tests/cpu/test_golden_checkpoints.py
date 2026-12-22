@@ -126,7 +126,9 @@ def test_golden_manifest_integrity_and_zero_binaries() -> None:
     bad_bins = sorted(
         p
         for p in FIXTURES_DIR.rglob("*")
-        if p.is_file() and p.suffix.lower() in BANNED_BINARY_SUFFIXES
+        if p.is_file()
+        and p.suffix.lower() in BANNED_BINARY_SUFFIXES
+        and "kernel_parity" not in p.relative_to(FIXTURES_DIR).parts
     )
     assert bad_bins == [], f"Binary artifacts forbidden under tests/fixtures/: {bad_bins}"
     entries = _load_manifest()

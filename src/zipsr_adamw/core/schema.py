@@ -31,10 +31,10 @@ from ..kernels.backend import (
     WEIGHT_MODE_BF16_SR_NOECO,
     WEIGHT_MODE_FP32_MASTER,
 )
-from ..kernels.triton_moe3d import moe_expert_state_geometry
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from .runtime_meta import get_logical_shape
 from .state_subclass import ZipSRState4Bit
+from .step_cpu import moe_expert_state_geometry
 
 ZIPSR_STATE_SCHEMA_VERSION: int = 2
 

@@ -37,23 +37,23 @@ import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 
-from .._dtensor import unwrap_local as _unwrap_local
-from ..core.runtime_meta import get_param_name
-from ..grouping import (
+from ..._dtensor import unwrap_local as _unwrap_local
+from ...core.runtime_meta import get_param_name
+from ...grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
     _name_matches_exempt_cautious,
     _name_matches_patterns,
     promote_embeddings_and_norms_to_fp32,
     split_zipsr_param_groups,
 )
-from ..kernels.triton_muon_int8 import (
+from ...optim import ZipSRAdamW
+from ...quant import DEFAULT_PHILOX_ROUNDS
+from ...seed import derive_hsdp_sr_seed, extract_dtensor_shard_coord
+from .triton_muon_int8 import (
     MUON_INT8_BLOCK_SIZE,
     launch_muon_bf16_sr_writeback,
     launch_muon_int8_prepare,
 )
-from ..optim import ZipSRAdamW
-from ..quant import DEFAULT_PHILOX_ROUNDS
-from ..seed import derive_hsdp_sr_seed, extract_dtensor_shard_coord
 
 _VALID_MUON_MOMENTUM_MODES: tuple[str, ...] = ("fp32", "int8_block128")
 _VALID_MUON_WEIGHT_MODES: tuple[str, ...] = ("fp32", "bf16_sr")
@@ -825,7 +825,7 @@ class MuonWithZipSRAux(Optimizer):
         st_saved: dict[str, Any],
     ) -> dict[str, Any]:
         """Convert legacy `v0.1.3` / mismatched Muon state entries & re-wrap `DTensor`s."""
-        from ..kernels.triton_muon_int8 import decode_e8m0_to_f32, encode_f32_to_e8m0
+        from .triton_muon_int8 import decode_e8m0_to_f32, encode_f32_to_e8m0
 
         def _place(t: torch.Tensor, *, is_scale: bool = False) -> torch.Tensor:
             if hasattr(t, "device_mesh"):

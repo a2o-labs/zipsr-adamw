@@ -111,7 +111,7 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "clip_grad_norm_4d_mesh": (".distributed.mesh4d", "clip_grad_norm_4d_mesh"),
     "compute_ddp_sr_step_seed": (".seed", "compute_ddp_sr_step_seed"),
     "compute_muon_trunk_bytes_per_param": (
-        ".kernels.triton_muon_int8",
+        ".integrations.muon.triton_muon_int8",
         "compute_muon_trunk_bytes_per_param",
     ),
     "compute_tensor_fnv64_xor_ref": (".distributed.replica_patrol", "compute_tensor_fnv64_xor_ref"),

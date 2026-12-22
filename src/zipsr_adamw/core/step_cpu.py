@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -683,3 +683,550 @@ def flush_fp32_foreach_bucket(items: list[dict[str, Any]], *, philox_rounds: int
         for p, n in zip(ps, sizes, strict=True):
             p.copy_(w_out_cat[pos : pos + n].view_as(p))
             pos += n
+
+
+_EXPERT_SEED_MIX_U64: int = 0x9E3779B97F4A7C15
+
+
+def view_moe_experts_2d(tensor: torch.Tensor) -> tuple[torch.Tensor, int, int]:
+    """Strict zero-copy view of a 3D `[E, O, I]` or 4D `[E, 2, F, D]` MoE tensor as `[E, expert_numel]`."""
+    if tensor.ndim < 3:
+        raise ValueError(
+            f"Grouped MoE tensor must have ndim >= 3 (e.g. [E, O, I] or [E, 2, F, D]), got {tuple(tensor.shape)}"
+        )
+    num_experts = int(tensor.shape[0])
+    expert_numel = int(tensor.numel() // max(1, num_experts))
+    try:
+        v = tensor.view(num_experts, expert_numel)
+    except RuntimeError as exc:
+        raise ValueError(
+            f"MoE parameter with shape={tuple(tensor.shape)} and stride={tuple(tensor.stride())} "
+            "is not viewable as a zero-copy 2D [E, expert_numel] tensor; make parameter contiguous "
+            "before constructing ZipSRAdamW."
+        ) from exc
+    return v, num_experts, expert_numel
+
+
+def moe_expert_state_geometry(shape: tuple[int, ...] | torch.Size) -> tuple[int, int, int]:
+    """Return `(num_experts, expert_numel, blocks_per_expert)` for a 3D/4D MoE weight shape."""
+    if len(shape) < 3:
+        raise ValueError(f"Expected ndim >= 3 MoE shape, got {tuple(shape)}")
+    num_experts = int(shape[0])
+    expert_numel = 1
+    for dim in shape[1:]:
+        expert_numel *= int(dim)
+    blocks_per_expert = (expert_numel + ADAMW4BIT_BLOCK_SIZE - 1) // ADAMW4BIT_BLOCK_SIZE
+    return num_experts, expert_numel, blocks_per_expert
+
+
+def derive_expert_seed(base_seed_u64: int, expert_id: int) -> int:
+    """Deterministic per-expert 64-bit Philox key matching the Triton kernel bit-for-bit."""
+    mask = 0xFFFFFFFFFFFFFFFF
+    return ((int(base_seed_u64) & mask) ^ ((int(expert_id) * _EXPERT_SEED_MIX_U64) & mask)) & mask
+
+
+def detect_active_expert_mask(grad: torch.Tensor) -> torch.Tensor:
+    """Zero-host-sync per-expert active mask `[E]` (`uint8`), catching non-zero, Inf, and NaN grads."""
+    g_src = grad if grad.is_contiguous() else grad.contiguous()
+    g_2d, _e, _ne = view_moe_experts_2d(g_src)
+    if g_2d.shape[1] == 0:
+        return torch.zeros(g_2d.shape[0], dtype=torch.uint8, device=grad.device)
+    return ((g_2d != 0).any(dim=1) | torch.isnan(g_2d).any(dim=1)).to(dtype=torch.uint8)
+
+
+def init_moe3d_expert_state(
+    param: torch.Tensor,
+    *,
+    weight_mode: int = WEIGHT_MODE_BF16_SR_NOECO,
+    device: torch.device | None = None,
+) -> dict[str, Any]:
+    """Allocate per-expert block-128 isolated 4-bit state tensors for a 3D/4D MoE parameter."""
+    num_experts, expert_numel, blocks_per_expert = moe_expert_state_geometry(param.shape)
+    dev = param.device if device is None else device
+    st: dict[str, Any] = {
+        "m_q": torch.full(
+            (num_experts, blocks_per_expert, ADAMW4BIT_BLOCK_SIZE // 2),
+            0x77,
+            dtype=torch.uint8,
+            device=dev,
+        ),
+        "m_scale": torch.full(
+            (num_experts, blocks_per_expert), GUARDED_ABSMAX_EPS, dtype=torch.float32, device=dev
+        ),
+        "v_q": torch.zeros(
+            (num_experts, blocks_per_expert, ADAMW4BIT_BLOCK_SIZE // 2),
+            dtype=torch.uint8,
+            device=dev,
+        ),
+        "v_scale": torch.full(
+            (num_experts, blocks_per_expert), GUARDED_ABSMAX_EPS, dtype=torch.float32, device=dev
+        ),
+        "expert_steps": torch.zeros(num_experts, dtype=torch.int64, device=dev),
+        "step": 0,
+    }
+    if weight_mode == WEIGHT_MODE_BF16_INT8_KAHAN and param.dtype == torch.bfloat16:
+        st["kahan_i8"] = torch.zeros((num_experts, expert_numel), dtype=torch.int8, device=dev)
+    return st
+
+
+def _deq_expert_mv(
+    m_q: torch.Tensor,
+    m_sc: torch.Tensor,
+    v_q: torch.Tensor,
+    v_sc: torch.Tensor,
+    nf4_tbl: torch.Tensor,
+    dyn4_tbl: torch.Tensor,
+    padded_numel: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    bs = ADAMW4BIT_BLOCK_SIZE
+    return (
+        dequantize_table_block128(m_q.reshape(-1), m_sc, nf4_tbl, padded_numel, block_size=bs),
+        dequantize_table_block128(v_q.reshape(-1), v_sc, dyn4_tbl, padded_numel, block_size=bs),
+    )
+
+
+def _moe3d_expert_step_math(
+    w_raw: torch.Tensor,
+    g_raw: torch.Tensor,
+    m_prev: torch.Tensor,
+    v_prev: torch.Tensor,
+    kahan_row: torch.Tensor | None,
+    valid_1d: torch.Tensor,
+    pair_offs: torch.Tensor,
+    *,
+    blocks_per_expert: int,
+    expert_numel: int,
+    pad_len: int,
+    out_dtype: torch.dtype,
+    e_seed: int,
+    step_arg: int | torch.Tensor,
+    lr_f: float | torch.Tensor,
+    decay_f: float | torch.Tensor,
+    bc1: float | torch.Tensor,
+    inv_bc1: float | torch.Tensor,
+    inv_sqrt_bc2: float | torch.Tensor,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    eco_ef_gain: float,
+    eco_ef_cap: float,
+    weight_mode: int,
+    use_cautious: bool,
+    m_stochastic: bool,
+    philox_rounds: int,
+    nz_lr_t: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None
+]:
+    """Single-expert masked block-128 ZipSR update shared by eager and capturable MoE3D CPU refs."""
+    w_pad = torch.nn.functional.pad(w_raw, (0, pad_len)) if pad_len > 0 else w_raw
+    g_pad = torch.nn.functional.pad(g_raw, (0, pad_len)) if pad_len > 0 else g_raw
+    m_new = (beta1 * m_prev + (1.0 - beta1) * g_pad) * valid_1d
+    v_new = torch.clamp(beta2 * v_prev + (1.0 - beta2) * (g_pad * g_pad), min=0.0) * valid_1d
+    sqrt_v_bc2 = torch.sqrt(v_new) * inv_sqrt_bc2
+    den = sqrt_v_bc2 + eps
+    inv_den = 1.0 / den
+    upd = (m_new * inv_bc1) * inv_den
+
+    if use_cautious:
+        m_b = m_new.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
+        g_b = g_pad.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
+        v_b = valid_1d.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
+        cm = ((m_b * g_b) > 0.0).to(dtype=torch.float32) * v_b
+        act = torch.clamp(cm.sum(dim=1, keepdim=True), min=1.0)
+        v_cnt = torch.clamp(v_b.sum(dim=1, keepdim=True), min=1.0)
+        upd = (upd.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE) * cm * (v_cnt / act)).reshape(-1)
+
+    r0, r1, r2, r3 = philox4x32(e_seed, pair_offs, step_counter=step_arg, n_rounds=philox_rounds)
+    is_cap = isinstance(lr_f, torch.Tensor)
+    k_new_out: torch.Tensor | None = None
+
+    def _ideal(w_base: torch.Tensor) -> torch.Tensor:
+        w_dec = w_base * decay_f
+        if is_cap:
+            assert nz_lr_t is not None
+            return torch.where(nz_lr_t, w_dec - lr_f * upd, w_dec)
+        return (w_dec - lr_f * upd) if float(lr_f) != 0.0 else w_dec
+
+    if weight_mode == WEIGHT_MODE_FP32_MASTER:
+        w_out = _ideal(w_pad)[:expert_numel].to(dtype=out_dtype)
+        m_store = m_new
+    elif weight_mode == WEIGHT_MODE_BF16_SR_NOECO:
+        r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=1).reshape(-1)
+        w_out = fp32_to_bf16_sr_u16(_ideal(w_pad), r16)[:expert_numel].to(dtype=out_dtype)
+        m_store = m_new
+    elif weight_mode == WEIGHT_MODE_BF16_INT8_KAHAN:
+        assert kahan_row is not None
+        if not is_cap and float(lr_f) == 0.0 and weight_decay == 0.0:
+            w_out = w_raw.to(dtype=out_dtype).clone()
+        else:
+            k_prev = torch.nn.functional.pad(kahan_row.to(dtype=torch.float32), (0, pad_len))
+            w_eff = w_pad + (k_prev * (1.0 / 127.0)) * bf16_half_ulp_f32(w_pad)
+            w_ideal = _ideal(w_eff)
+            w_bf16 = w_ideal.to(dtype=torch.bfloat16)
+            w_bf16_f32 = w_bf16.to(dtype=torch.float32)
+            k_new_out = pack_kahan_i8_rtn(w_ideal - w_bf16_f32, bf16_half_ulp_f32(w_bf16_f32))[
+                :expert_numel
+            ]
+            if is_cap:
+                assert isinstance(lr_f, torch.Tensor) and isinstance(decay_f, torch.Tensor)
+                skip_kahan = (lr_f == 0.0) & (decay_f == 1.0)
+                w_out = torch.where(
+                    skip_kahan, w_raw.to(dtype=out_dtype), w_bf16[:expert_numel].to(dtype=out_dtype)
+                )
+            else:
+                w_out = w_bf16[:expert_numel].to(dtype=out_dtype)
+        m_store = m_new
+    else:  # WEIGHT_MODE_BF16_RTN_ECO050
+        w_ideal = _ideal(w_pad)
+        w_bf16 = w_ideal.to(dtype=torch.bfloat16)
+        w_out = w_bf16[:expert_numel].to(dtype=out_dtype)
+        if is_cap:
+            assert isinstance(lr_f, torch.Tensor) and nz_lr_t is not None
+            inv_lr_t = 1.0 / torch.clamp(lr_f, min=1e-8)
+            fb_raw = eco_ef_gain * (w_bf16.to(dtype=torch.float32) - w_ideal) * den * bc1 * inv_lr_t
+            fb = torch.where(nz_lr_t, fb_raw, torch.zeros_like(fb_raw))
+            cap = torch.maximum(m_new.abs(), g_pad.abs()) * eco_ef_cap
+            m_store = (m_new + torch.clamp(fb, min=-cap, max=cap)) * valid_1d
+        elif float(lr_f) != 0.0:
+            fb = (
+                eco_ef_gain
+                * (w_bf16.to(dtype=torch.float32) - w_ideal)
+                * den
+                * bc1
+                * (1.0 / max(float(lr_f), 1e-8))
+            )
+            cap = torch.maximum(m_new.abs(), g_pad.abs()) * eco_ef_cap
+            m_store = (m_new + torch.clamp(fb, min=-cap, max=cap)) * valid_1d
+        else:
+            m_store = m_new
+
+    m_2d = m_store.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
+    v_2d = v_new.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
+    m_sc_new = torch.clamp(m_2d.abs().amax(dim=1), min=GUARDED_ABSMAX_EPS, max=FP32_MAX)
+    v_sc_new = torch.clamp(v_2d.amax(dim=1), min=GUARDED_ABSMAX_EPS, max=FP32_MAX)
+    inv_m_sc = (1.0 / m_sc_new).view(blocks_per_expert, 1)
+    inv_v_sc = (1.0 / v_sc_new).view(blocks_per_expert, 1)
+    scale_sqrt_bc2 = (torch.sqrt(v_sc_new) * inv_sqrt_bc2).view(blocks_per_expert, 1)
+    inv_scale_sqrt_bc2 = 1.0 / torch.clamp(scale_sqrt_bc2, min=1e-30)
+
+    if m_stochastic:
+        um = (
+            torch.stack((r3 & 0xFFFF, (r3 >> 16) & 0xFFFF), dim=1)
+            .reshape(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
+            .to(dtype=torch.float32)
+            * 1.52587890625e-05
+        )
+        q_m = quantize_nf4_sr_codes(m_2d, inv_m_sc, um)
+    else:
+        q_m = quantize_nf4_rtn_codes(m_2d, inv_m_sc)
+
+    uv = (
+        torch.stack(((r1 >> 8) & 0xFFFFFF, (r2 >> 8) & 0xFFFFFF), dim=1)
+        .reshape(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
+        .to(dtype=torch.float32)
+        * 5.960464477539063e-08
+    )
+    q_v, _ = dyn4_sr_prob_and_quant_nodiv(
+        v_2d,
+        sqrt_v_bc2.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE),
+        inv_den.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE),
+        inv_v_sc,
+        scale_sqrt_bc2,
+        inv_scale_sqrt_bc2,
+        eps,
+        uv,
+        v_sc=v_sc_new.view(blocks_per_expert, 1),
+    )
+    valid_u8 = valid_1d.to(dtype=torch.uint8)
+    valid_bool = valid_u8 > 0
+    q_m = torch.where(valid_bool, q_m.reshape(-1), torch.full_like(valid_u8, 7))
+    q_v = torch.where(valid_bool, q_v.reshape(-1), torch.zeros_like(valid_u8))
+    m_q_new = pack_uint4(q_m).view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE // 2)
+    v_q_new = pack_uint4(q_v).view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE // 2)
+    return w_out, m_q_new, v_q_new, m_sc_new, v_sc_new, k_new_out
+
+
+@torch.no_grad()
+def _step_moe3d_cpu_ref_capturable(
+    p_2d: torch.Tensor,
+    g_src: torch.Tensor,
+    g_2d: torch.Tensor,
+    state: dict[str, Any],
+    *,
+    num_experts: int,
+    expert_numel: int,
+    lr: float | torch.Tensor,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    eco_ef_gain: float,
+    eco_ef_cap: float,
+    base_seed: int,
+    weight_mode: int,
+    use_cautious: bool,
+    m_stochastic: bool,
+    lazy_expert_step: bool,
+    active_expert_mask: torch.Tensor | None,
+    lr_scale: torch.Tensor | float | None,
+    philox_rounds: int,
+) -> torch.Tensor:
+    """Zero-`.item()` pure-tensor reference matching `CAPTURED_TENSORS=True` MoE3D semantics."""
+    dev = p_2d.device
+    lr_t = (
+        lr.detach().to(device=dev, dtype=torch.float32).reshape(())
+        if isinstance(lr, torch.Tensor)
+        else torch.tensor(float(lr), dtype=torch.float32, device=dev)
+    )
+    lr_sc_t = (
+        lr_scale.detach().to(device=dev, dtype=torch.float32).reshape(())
+        if isinstance(lr_scale, torch.Tensor)
+        else (
+            torch.tensor(float(lr_scale), dtype=torch.float32, device=dev)
+            if lr_scale is not None
+            else torch.ones((), dtype=torch.float32, device=dev)
+        )
+    )
+    sc_active = (lr_sc_t.abs() < FP32_MAX) & (lr_sc_t > 0.0) & torch.isfinite(lr_t)
+    lr_f = lr_t * torch.where(sc_active, lr_sc_t, torch.zeros_like(lr_sc_t))
+    decay_f = 1.0 - lr_f * float(weight_decay)
+    nz_lr = torch.isfinite(lr_f) & (lr_f.abs() < FP32_MAX) & (lr_f != 0.0)
+
+    blocks_per_expert = (expert_numel + ADAMW4BIT_BLOCK_SIZE - 1) // ADAMW4BIT_BLOCK_SIZE
+    padded_numel = blocks_per_expert * ADAMW4BIT_BLOCK_SIZE
+    pad_len = padded_numel - expert_numel
+    m_q, m_scale, v_q, v_scale = state["m_q"], state["m_scale"], state["v_q"], state["v_scale"]
+    expert_steps = state["expert_steps"]
+    kahan_buf = state.get("kahan_i8")
+    if weight_mode == WEIGHT_MODE_BF16_INT8_KAHAN and kahan_buf is None:
+        kahan_buf = torch.zeros((num_experts, expert_numel), dtype=torch.int8, device=dev)
+        state["kahan_i8"] = kahan_buf
+
+    eff_mask = (
+        (
+            detect_active_expert_mask(g_src)
+            if lazy_expert_step
+            else torch.ones(num_experts, dtype=torch.uint8, device=dev)
+        )
+        if active_expert_mask is None
+        else active_expert_mask.to(device=dev, dtype=torch.uint8).reshape(num_experts)
+    )
+    active_and_sc = (eff_mask > 0) & sc_active
+    expert_steps.add_(active_and_sc.to(dtype=expert_steps.dtype))
+
+    nf4_tbl = make_codebook_tensor(NF4_LEVELS_TUPLE, dev)
+    dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, dev)
+    pair_offs = torch.arange(padded_numel // 2, device=dev, dtype=torch.int64)
+    zeros_pad = torch.zeros(padded_numel, dtype=torch.float32, device=dev)
+    valid_1d = torch.ones(padded_numel, dtype=torch.float32, device=dev)
+    if pad_len > 0:
+        valid_1d[expert_numel:] = 0.0
+    skip_kahan = (lr_f == 0.0) & (decay_f == 1.0)
+
+    for e_id in range(num_experts):
+        upd_e = active_and_sc[e_id]
+        t_e_t = expert_steps[e_id]
+        t_e_safe = torch.clamp(t_e_t, min=1)
+        is_first_e = t_e_t <= 1
+        bc1 = torch.clamp(1.0 - (float(beta1) ** t_e_safe.to(dtype=torch.float32)), min=1e-30)
+        bc2 = torch.clamp(1.0 - (float(beta2) ** t_e_safe.to(dtype=torch.float32)), min=1e-30)
+        m_dec, v_dec = _deq_expert_mv(
+            m_q[e_id], m_scale[e_id], v_q[e_id], v_scale[e_id], nf4_tbl, dyn4_tbl, padded_numel
+        )
+        w_out, m_q_new, v_q_new, m_sc_new, v_sc_new, k_new = _moe3d_expert_step_math(
+            p_2d[e_id].to(dtype=torch.float32),
+            g_2d[e_id].to(dtype=torch.float32),
+            torch.where(is_first_e, zeros_pad, m_dec),
+            torch.where(is_first_e, zeros_pad, v_dec),
+            kahan_buf[e_id] if kahan_buf is not None else None,
+            valid_1d,
+            pair_offs,
+            blocks_per_expert=blocks_per_expert,
+            expert_numel=expert_numel,
+            pad_len=pad_len,
+            out_dtype=p_2d.dtype,
+            e_seed=to_signed_i64(derive_expert_seed(base_seed, e_id)),
+            step_arg=t_e_safe,
+            lr_f=lr_f,
+            decay_f=decay_f,
+            bc1=bc1,
+            inv_bc1=1.0 / bc1,
+            inv_sqrt_bc2=torch.rsqrt(bc2),
+            beta1=float(beta1),
+            beta2=float(beta2),
+            eps=float(eps),
+            weight_decay=float(weight_decay),
+            eco_ef_gain=float(eco_ef_gain),
+            eco_ef_cap=float(eco_ef_cap),
+            weight_mode=weight_mode,
+            use_cautious=use_cautious,
+            m_stochastic=m_stochastic,
+            philox_rounds=philox_rounds,
+            nz_lr_t=nz_lr,
+        )
+        if k_new is not None and kahan_buf is not None:
+            kahan_buf[e_id].copy_(torch.where(upd_e & (~skip_kahan), k_new, kahan_buf[e_id]))
+        p_2d[e_id].copy_(torch.where(upd_e, w_out, p_2d[e_id]))
+        m_q[e_id].copy_(torch.where(upd_e, m_q_new, m_q[e_id]))
+        v_q[e_id].copy_(torch.where(upd_e, v_q_new, v_q[e_id]))
+        m_scale[e_id].copy_(torch.where(upd_e, m_sc_new, m_scale[e_id]))
+        v_scale[e_id].copy_(torch.where(upd_e, v_sc_new, v_scale[e_id]))
+
+    step_cur = state.get("step")
+    if isinstance(step_cur, torch.Tensor):
+        step_cur.add_(1)
+    else:
+        state["step"] = torch.tensor(float(step_cur or 0) + 1.0, dtype=torch.float32, device=dev)
+    return active_and_sc.sum()
+
+
+@torch.no_grad()
+def step_moe3d_cpu_ref(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    state: dict[str, Any],
+    *,
+    lr: float | torch.Tensor,
+    beta1: float = 0.9,
+    beta2: float = 0.999,
+    eps: float = 1e-8,
+    weight_decay: float = 0.0,
+    eco_ef_gain: float = 0.0,
+    eco_ef_cap: float = 0.15,
+    base_seed: int = 0,
+    weight_mode: int = WEIGHT_MODE_BF16_SR_NOECO,
+    use_cautious: bool = True,
+    m_stochastic: bool = False,
+    lazy_expert_step: bool = True,
+    active_expert_mask: torch.Tensor | None = None,
+    expert_id_map: torch.Tensor | None = None,
+    lr_scale: torch.Tensor | float | None = None,
+    sparse_pg_indexing: bool = False,
+    philox_rounds: int = 7,
+    capturable: bool = False,
+) -> int | torch.Tensor:
+    """Single CPU source of truth matching `zipsr_moe3d_shell_kernel` (`0` drift on cold experts)."""
+    p_2d, num_experts, expert_numel = view_moe_experts_2d(param)
+    g_src = grad if grad.is_contiguous() else grad.contiguous()
+    g_2d, g_e, g_ne = view_moe_experts_2d(g_src)
+    if not sparse_pg_indexing and (g_e != num_experts or g_ne != expert_numel):
+        raise ValueError(
+            f"MoE shape mismatch: param={tuple(param.shape)} vs grad={tuple(grad.shape)}"
+        )
+    if sparse_pg_indexing and g_ne != expert_numel:
+        raise ValueError(f"MoE expert_numel mismatch: param={expert_numel} vs grad={g_ne}")
+
+    if capturable or isinstance(lr, torch.Tensor) or isinstance(state.get("step"), torch.Tensor):
+        if sparse_pg_indexing or expert_id_map is not None:
+            raise ValueError(
+                "capturable=True on MoE3D does not support sparse_pg_indexing=True or "
+                "expert_id_map (host scatter/gather cannot execute inside CUDA Graph capture)."
+            )
+        return _step_moe3d_cpu_ref_capturable(
+            p_2d, g_src, g_2d, state, num_experts=num_experts, expert_numel=expert_numel,
+            lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=weight_decay,
+            eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, base_seed=base_seed,
+            weight_mode=weight_mode, use_cautious=use_cautious, m_stochastic=m_stochastic,
+            lazy_expert_step=lazy_expert_step, active_expert_mask=active_expert_mask,
+            lr_scale=lr_scale, philox_rounds=philox_rounds,
+        )  # fmt: skip
+
+    sc_f = (
+        float(cast(float, lr_scale.detach().reshape(()).tolist()))
+        if isinstance(lr_scale, torch.Tensor)
+        else (float(lr_scale) if lr_scale is not None else 1.0)
+    )
+    if not math.isfinite(sc_f) or sc_f <= 0.0 or sc_f >= FP32_MAX or not math.isfinite(float(lr)):
+        state["step"] = int(state.get("step", 0)) + 1
+        return 0
+
+    blocks_per_expert = (expert_numel + ADAMW4BIT_BLOCK_SIZE - 1) // ADAMW4BIT_BLOCK_SIZE
+    padded_numel = blocks_per_expert * ADAMW4BIT_BLOCK_SIZE
+    pad_len = padded_numel - expert_numel
+    dev = param.device
+    m_q, m_scale, v_q, v_scale = state["m_q"], state["m_scale"], state["v_q"], state["v_scale"]
+    expert_steps = state["expert_steps"]
+    kahan_buf = state.get("kahan_i8")
+    if weight_mode == WEIGHT_MODE_BF16_INT8_KAHAN and kahan_buf is None:
+        kahan_buf = torch.zeros((num_experts, expert_numel), dtype=torch.int8, device=dev)
+        state["kahan_i8"] = kahan_buf
+    n_slots = int(m_q.shape[0]) if sparse_pg_indexing else num_experts
+    eff_mask = (
+        (
+            detect_active_expert_mask(g_src)
+            if (lazy_expert_step and not sparse_pg_indexing)
+            else torch.ones(n_slots, dtype=torch.uint8, device=dev)
+        )
+        if active_expert_mask is None
+        else active_expert_mask.to(device=dev, dtype=torch.uint8).reshape(n_slots)
+    )
+
+    nf4_tbl = make_codebook_tensor(NF4_LEVELS_TUPLE, dev)
+    dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, dev)
+    pair_offs = torch.arange(padded_numel // 2, device=dev, dtype=torch.int64)
+    valid_1d = torch.ones(padded_numel, dtype=torch.float32, device=dev)
+    if pad_len > 0:
+        valid_1d[expert_numel:] = 0.0
+    updated = 0
+    lr_f = float(lr) * sc_f
+    decay_f = 1.0 - lr_f * float(weight_decay)
+
+    for e_id in range(n_slots):
+        if int(eff_mask[e_id].item()) == 0:
+            continue
+        t_e = int(expert_steps[e_id].item()) + 1
+        expert_steps[e_id] = t_e
+        bc1 = max(1.0 - (float(beta1) ** t_e), 1e-30)
+        bc2 = max(1.0 - (float(beta2) ** t_e), 1e-30)
+        orig_e_id = int(expert_id_map[e_id].item()) if expert_id_map is not None else e_id
+        pg_e_id = orig_e_id if (sparse_pg_indexing and expert_id_map is not None) else e_id
+        if t_e == 1:
+            m_prev = torch.zeros(padded_numel, dtype=torch.float32, device=dev)
+            v_prev = torch.zeros(padded_numel, dtype=torch.float32, device=dev)
+        else:
+            m_prev, v_prev = _deq_expert_mv(
+                m_q[e_id], m_scale[e_id], v_q[e_id], v_scale[e_id], nf4_tbl, dyn4_tbl, padded_numel
+            )
+        w_out, m_q_new, v_q_new, m_sc_new, v_sc_new, k_new = _moe3d_expert_step_math(
+            p_2d[pg_e_id].to(dtype=torch.float32),
+            g_2d[pg_e_id].to(dtype=torch.float32),
+            m_prev,
+            v_prev,
+            kahan_buf[e_id] if kahan_buf is not None else None,
+            valid_1d,
+            pair_offs,
+            blocks_per_expert=blocks_per_expert,
+            expert_numel=expert_numel,
+            pad_len=pad_len,
+            out_dtype=p_2d.dtype,
+            e_seed=to_signed_i64(derive_expert_seed(base_seed, orig_e_id)),
+            step_arg=t_e,
+            lr_f=lr_f,
+            decay_f=decay_f,
+            bc1=bc1,
+            inv_bc1=1.0 / bc1,
+            inv_sqrt_bc2=1.0 / math.sqrt(bc2),
+            beta1=float(beta1),
+            beta2=float(beta2),
+            eps=float(eps),
+            weight_decay=float(weight_decay),
+            eco_ef_gain=float(eco_ef_gain),
+            eco_ef_cap=float(eco_ef_cap),
+            weight_mode=weight_mode,
+            use_cautious=use_cautious,
+            m_stochastic=m_stochastic,
+            philox_rounds=philox_rounds,
+        )
+        if k_new is not None and kahan_buf is not None:
+            kahan_buf[e_id].copy_(k_new)
+        p_2d[pg_e_id].copy_(w_out)
+        m_q[e_id].copy_(m_q_new)
+        v_q[e_id].copy_(v_q_new)
+        m_scale[e_id].copy_(m_sc_new)
+        v_scale[e_id].copy_(v_sc_new)
+        updated += 1
+
+    state["step"] = int(state.get("step", 0)) + 1
+    return updated

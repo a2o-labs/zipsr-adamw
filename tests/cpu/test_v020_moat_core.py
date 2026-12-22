@@ -294,6 +294,9 @@ def test_triton_moe3d_offline_hip_gfx1101_compile() -> None:
             "base_seed_u64": "u64",
             "packed_tbl_ptr": "*fp32",
             "sqrt_pair_u64_ptr": "*u64",
+            "lr_ptr": "*fp32",
+            "monitor_row_ptr": "*fp32",
+            "monitor_cnt_ptr": "*fp32",
         },
         constexprs={
             "BLOCKS_PER_PROGRAM": 4,
@@ -307,6 +310,8 @@ def test_triton_moe3d_offline_hip_gfx1101_compile() -> None:
             "SPARSE_PG_INDEXING": False,
             "PHILOX_ROUNDS": 7,
             "LUT_CACHE_MOD": ".ca",
+            "CAPTURED_TENSORS": False,
+            "EPILOGUE": 0,
         },
     )
     compiled = triton.compile(src, target=GPUTarget("hip", "gfx1101", 32))

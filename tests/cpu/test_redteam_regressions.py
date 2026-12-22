@@ -133,10 +133,12 @@ def test_p0_02_capturable_triton_no_float_sync_on_0d_tensors() -> None:
                 base_seed=123,
             )
 
-    src = Path(triton_v3.__file__).read_text()
-    assert "tl.load(lr_ptr)" in src
-    assert "tl.load(step_ptr)" in src
-    assert "tl.int64" in src  # P0-07
+    shells_src = (
+        Path(__file__).resolve().parents[2] / "src/zipsr_adamw/core/kernels/shells.py"
+    ).read_text(encoding="utf-8")
+    assert "tl.load(lr_ptr)" in shells_src
+    assert "tl.load(step_ptr)" in shells_src
+    assert "tl.int64" in shells_src  # P0-07
 
 
 def test_p0_03_controller_auto_hooks_bf16_override_and_moe_flush() -> None:

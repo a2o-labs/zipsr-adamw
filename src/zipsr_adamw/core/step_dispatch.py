@@ -28,11 +28,6 @@ import torch.nn as nn
 from .._dtensor import is_dtensor, unwrap_local, wrap_like_dtensor
 from ..grouping import split_zipsr_named_params, split_zipsr_param_groups
 from ..kernels.backend import WEIGHT_MODE_BF16_INT8_KAHAN, resolve_backend_profile
-from ..kernels.triton_moe3d import (
-    detect_active_expert_mask,
-    init_moe3d_expert_state,
-    launch_zipsr_moe3d_step,
-)
 from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
 from ..seed import to_signed_i64
 from .plugin import active_monitor_step, record_optimizer_step_stats
@@ -42,6 +37,7 @@ from .state_subclass import (
     is_zipsr_state_4bit,
     wrap_local_state_for_dtensor,
 )
+from .step_cpu import detect_active_expert_mask, init_moe3d_expert_state
 
 
 def resolve_init_param_groups(
@@ -487,6 +483,8 @@ def run_moe3d_step(
         if slot_i is not None:
             mon_row = mon.ring[slot_i]
             mon_cnt = mon.counts[slot_i]
+    from ..kernels.triton_moe3d import launch_zipsr_moe3d_step
+
     launch_zipsr_moe3d_step(
         p_local,
         g_local,

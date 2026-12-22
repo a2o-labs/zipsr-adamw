@@ -405,9 +405,9 @@ def test_moe3d_capturable_fail_closed_guards_and_custom_op() -> None:
     with pytest.raises(ValueError, match="capturable=True"):
         ExpertPagedZipSR(opt_cap, page_mode="states_only", pin_memory=False)
 
-    # Confirm custom_op + register_fake registration returning None under FakeTensorMode.
+    # Confirm triton_op/custom_op registration returning None under FakeTensorMode.
     if hasattr(torch.library, "custom_op"):
-        assert _MOE3D_CUSTOM_OP_MODE == "custom_op"
+        assert _MOE3D_CUSTOM_OP_MODE in ("triton_op", "custom_op")
         op = getattr(torch.ops.zipsr_adamw, "step_moe3d_captured", None)
         assert op is not None
         from torch._subclasses.fake_tensor import FakeTensorMode

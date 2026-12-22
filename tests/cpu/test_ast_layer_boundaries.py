@@ -55,8 +55,9 @@ _ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
 # Wave 1 R3 burned every legacy upward edge down to zero.
 _WAVE0_LEGACY_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
-# Wave 1 ratchet ceiling; tighten to < 8000 in Wave 3 after R1/R3/R5 complete.
-_WAVE0_CORE_LOC_MAX = 14500
+# Wave 3 R1 tightened ceilings: non-kernel core < 8,000, total core (incl. core/kernels + kernels) <= 13,000.
+_CORE_NON_KERNELS_LOC_MAX = 8000
+_CORE_TOTAL_LOC_MAX = 13000
 
 
 def _iter_python_files(root: Path) -> list[Path]:
@@ -145,7 +146,8 @@ def _resolve_internal_import_targets(cur_rel: str, node: ast.AST) -> set[str]:
 def test_ast_unidirectional_layer_boundaries_and_core_loc() -> None:
     actual_upward: set[tuple[str, str]] = set()
     edge_details: list[str] = []
-    core_loc = 0
+    core_non_kernels_loc = 0
+    core_total_loc = 0
 
     for path in _iter_python_files(SRC_ROOT):
         rel = path.relative_to(SRC_ROOT).as_posix()
@@ -154,7 +156,10 @@ def test_ast_unidirectional_layer_boundaries_and_core_loc() -> None:
         src_layer = _classify_layer(rel)
         text = path.read_text(encoding="utf-8")
         if src_layer == "core":
-            core_loc += len(text.splitlines())
+            n_lines = len(text.splitlines())
+            core_total_loc += n_lines
+            if not rel.startswith(("kernels/", "core/kernels/")):
+                core_non_kernels_loc += n_lines
         tree = ast.parse(text, filename=rel)
         for node in ast.walk(tree):
             for tgt in _resolve_internal_import_targets(rel, node):
@@ -172,8 +177,73 @@ def test_ast_unidirectional_layer_boundaries_and_core_loc() -> None:
         f"All observed upward edges:\n" + "\n".join(sorted(edge_details))
     )
     assert not stale, f"Stale entries in _WAVE0_LEGACY_ALLOWLIST (remove resolved edges): {stale}"
-    assert core_loc <= _WAVE0_CORE_LOC_MAX, (
-        f"core layer exceeded Wave 1 LOC ratchet ({_WAVE0_CORE_LOC_MAX}): {core_loc}"
+    assert core_non_kernels_loc < _CORE_NON_KERNELS_LOC_MAX, (
+        f"core (excluding kernels/ and core/kernels/) exceeded LOC ceiling "
+        f"({_CORE_NON_KERNELS_LOC_MAX}): {core_non_kernels_loc}"
+    )
+    assert core_total_loc <= _CORE_TOTAL_LOC_MAX, (
+        f"core total (including kernels/ and core/kernels/) exceeded LOC ceiling "
+        f"({_CORE_TOTAL_LOC_MAX}): {core_total_loc}"
+    )
+
+
+def test_ast_single_triton_adamw_core() -> None:
+    """Assert exactly one `@triton.jit` function in `src/` implements 4-bit AdamW moment updates."""
+    fourbit_helpers = frozenset(
+        {
+            "_dequant_nf4_reg",
+            "_dequant_dyn4_reg",
+            "_quant_nf4_rtn_reg_mul",
+            "_quant_nf4_sr_l1_mul",
+            "_quant_nf4_sr_reg_mul",
+            "_quant_zipsr_dyn4_l1_nodiv",
+            "_quant_zipsr_dyn4_reg_nodiv",
+        }
+    )
+    moment_ema_markers = frozenset(
+        {"m_new", "m_prev", "v_pos", "sqrt_v_bc2", "m_next", "v_row_new"}
+    )
+    allowed_4bit_core = {("core/kernels/step_device.py", "_zipsr_adamw_block_step_device")}
+    allowed_moment_non4bit = {("kernels/triton_emb_rowv.py", "_emb_row_v_fp32_m_int8_kernel")}
+
+    found_4bit: set[tuple[str, str]] = set()
+    found_moment: set[tuple[str, str]] = set()
+
+    for path in _iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            is_jit = False
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Name) and dec.id == "_triton_jit":
+                    is_jit = True
+                elif isinstance(dec, ast.Attribute) and dec.attr == "jit":
+                    is_jit = True
+            if not is_jit:
+                continue
+            names_in_fn = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} | {
+                n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)
+            }
+            arg_names = {a.arg for a in node.args.args + node.args.kwonlyargs}
+            all_syms = names_in_fn | arg_names
+            if rel != "kernels/quant_device.py" and (all_syms & fourbit_helpers):
+                found_4bit.add((rel, node.name))
+            has_ema_vars = bool(all_syms & moment_ema_markers)
+            if has_ema_vars and (
+                {"one_m_b1", "one_m_b2"} <= all_syms or {"one_m_beta1", "one_m_beta2"} <= all_syms
+            ):
+                if (rel, node.name) not in allowed_4bit_core:
+                    found_moment.add((rel, node.name))
+
+    assert found_4bit == allowed_4bit_core, (
+        f"Expected exactly one @triton.jit 4-bit AdamW core {sorted(allowed_4bit_core)}, "
+        f"got {sorted(found_4bit)}"
+    )
+    assert found_moment == allowed_moment_non4bit, (
+        f"Unexpected @triton.jit AdamW moment-update function(s): {sorted(found_moment)} "
+        f"(allowed non-4-bit row-v/INT8-m kernel: {sorted(allowed_moment_non4bit)})"
     )
 
 

@@ -27,7 +27,23 @@ from __future__ import annotations
 
 import pytest
 
+from zipsr_adamw.core.kernels import (
+    EPILOGUE_DIRTY_XOR_DELTA,
+    EPILOGUE_FP8_MXFP8,
+    EPILOGUE_MONITOR,
+    EPILOGUE_NONE,
+    EPILOGUE_TARGET_EMA,
+    check_epilogue_supported,
+    zipsr_moe3d_shell_kernel,
+    zipsr_multitensor_shell_kernel,
+    zipsr_mxfp8_dual_shell_kernel,
+    zipsr_single_shell_kernel,
+)
 from zipsr_adamw.distributed.replica_patrol import triton_bf16_fnv64_hash_kernel
+from zipsr_adamw.integrations.muon.triton_muon_int8 import (
+    _muon_bf16_sr_writeback_kernel,
+    _muon_int8_momentum_prepare_kernel,
+)
 from zipsr_adamw.integrations.rlvr_sync import _sr_cast_fp32_to_bf16_triton_kernel
 from zipsr_adamw.kernels.backend import scan_kernel_spills
 from zipsr_adamw.kernels.triton_emb_rowv import _emb_row_v_fp32_m_int8_kernel
@@ -36,10 +52,6 @@ from zipsr_adamw.kernels.triton_fp8_epilogue import (
     zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
 )
 from zipsr_adamw.kernels.triton_moe3d import zipsr_adamw_4bit_moe3d_v3_kernel
-from zipsr_adamw.kernels.triton_muon_int8 import (
-    _muon_bf16_sr_writeback_kernel,
-    _muon_int8_momentum_prepare_kernel,
-)
 from zipsr_adamw.kernels.triton_target_ema_epilogue import (
     zipsr_adamw_4bit_target_ema_v3_kernel,
 )
@@ -60,12 +72,13 @@ def _available_offline_targets() -> list[object]:
     if "amd" in tb.backends:
         targets.append(GPUTarget("hip", "gfx1101", 32))
     if "nvidia" in tb.backends:
-        try:
-            tgt = GPUTarget("cuda", 80, 32)
-            if tb.backends["nvidia"].compiler.supports_target(tgt):
-                targets.append(tgt)
-        except Exception:
-            pass
+        for cc in (80, 89, 90, 120):
+            try:
+                tgt = GPUTarget("cuda", cc, 32)
+                if tb.backends["nvidia"].compiler.supports_target(tgt):
+                    targets.append(tgt)
+            except Exception:
+                pass
     return targets
 
 
@@ -77,12 +90,11 @@ def _available_fp8_targets() -> list[object]:
 
     targets: list[object] = []
     if "nvidia" in tb.backends:
-        for cc in (90, 89):
+        for cc in (89, 90, 120):
             try:
                 tgt = GPUTarget("cuda", cc, 32)
                 if tb.backends["nvidia"].compiler.supports_target(tgt):
                     targets.append(tgt)
-                    break
             except Exception:
                 pass
     return targets
@@ -195,6 +207,16 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32",
                 "base_seed": "i64",
+                "fp8_row_data_ptr": "*u8",
+                "fp8_row_scale_ptr": "*u8",
+                "amax_out_ptr": "*fp32",
+                "n_cols": "i64",
+                "tgt_ptr": "*bf16",
+                "tgt_kahan_ptr": "*i8",
+                "tau": "fp32",
+                "tau_ptr": "*fp32",
+                "monitor_row_ptr": "*fp32",
+                "monitor_cnt_ptr": "*fp32",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1,
@@ -205,9 +227,15 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "USE_L1_LUT": True,
                 "PHILOX_ROUNDS": 7,
                 "CAPTURED_TENSORS": True,
+                "HAS_LR_PTR": True,
                 "HAS_LR_SCALE": True,
+                "CAPTURED_STEP": False,
                 "LUT_CACHE_MOD": cache_mod,
-                "HAS_MONITOR": False,
+                "EPILOGUE": EPILOGUE_NONE,
+                "FP8_SUBMODE": 0,
+                "SCALE_IS_INV": False,
+                "HAS_AMAX_OUT": False,
+                "TARGET_MODE": 0,
             },
         )
         comp_single = triton.compile(
@@ -243,6 +271,8 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "eps": "fp32",
                 "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32",
+                "monitor_row_ptr": "*fp32",
+                "monitor_cnt_ptr": "*fp32",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1,
@@ -256,7 +286,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "USE_L1_LUT": True,
                 "PHILOX_ROUNDS": 7,
                 "LUT_CACHE_MOD": cache_mod,
-                "HAS_MONITOR": False,
+                "EPILOGUE": EPILOGUE_NONE,
             },
         )
         comp_mt = triton.compile(src_mt, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -306,7 +336,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "PHILOX_ROUNDS": 7,
                 "LUT_CACHE_MOD": cache_mod,
                 "CAPTURED_TENSORS": True,
-                "HAS_MONITOR": False,
+                "EPILOGUE": EPILOGUE_NONE,
             },
         )
         comp_moe = triton.compile(src_moe, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -379,6 +409,7 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
     import triton
     from triton.compiler import ASTSource
 
+    assert zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel is zipsr_mxfp8_dual_shell_kernel
     targets = _available_fp8_targets()
     if not targets:
         pytest.skip("No offline NVIDIA SM89+ Triton FP8 backend available in this environment.")
@@ -394,14 +425,13 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "v_q_ptr": "*u8",
                 "v_scale_ptr": "*fp32",
                 "kahan_ptr": "*i8",
-                "fp8_row_data_ptr": "*fp8e4nv",
-                "fp8_row_scale_ptr": "*u8",
-                "amax_out_ptr": "*fp32",
                 "packed_tbl_ptr": "*u32",
                 "sqrt_pair_u64_ptr": "*u64",
                 "n_elements": "i64",
-                "n_cols": "i64",
                 "lr": "fp32",
+                "lr_ptr": "*fp32",
+                "step_ptr": "*fp32",
+                "lr_scale_ptr": "*fp32",
                 "step_counter": "i64",
                 "beta1": "fp32",
                 "beta2": "fp32",
@@ -413,8 +443,16 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32",
                 "base_seed": "i64",
-                "lr_scale_ptr": "*fp32",
-                "step_ptr": "*fp32",
+                "fp8_row_data_ptr": "*fp8e4nv",
+                "fp8_row_scale_ptr": "*u8",
+                "amax_out_ptr": "*fp32",
+                "n_cols": "i64",
+                "tgt_ptr": "*bf16",
+                "tgt_kahan_ptr": "*i8",
+                "tau": "fp32",
+                "tau_ptr": "*fp32",
+                "monitor_row_ptr": "*fp32",
+                "monitor_cnt_ptr": "*fp32",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1,
@@ -424,12 +462,16 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "M_STOCHASTIC": False,
                 "USE_L1_LUT": True,
                 "PHILOX_ROUNDS": 7,
-                "LUT_CACHE_MOD": ".ca",
-                "EPILOGUE_MODE": 0,
-                "SCALE_IS_INV": False,
-                "HAS_AMAX_OUT": False,
+                "CAPTURED_TENSORS": False,
+                "HAS_LR_PTR": False,
                 "HAS_LR_SCALE": True,
                 "CAPTURED_STEP": True,
+                "LUT_CACHE_MOD": ".ca",
+                "EPILOGUE": EPILOGUE_FP8_MXFP8,
+                "FP8_SUBMODE": 0,
+                "SCALE_IS_INV": False,
+                "HAS_AMAX_OUT": False,
+                "TARGET_MODE": 0,
             },
         )
         comp_ep = triton.compile(src_ep, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -506,8 +548,6 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
             signature={
                 "p_ptr": "*bf16",
                 "g_ptr": "*bf16",
-                "tgt_ptr": "*bf16",
-                "tgt_kahan_ptr": "*i8",
                 "m_q_ptr": "*u8",
                 "m_scale_ptr": "*fp32",
                 "v_q_ptr": "*u8",
@@ -517,7 +557,9 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
                 "sqrt_pair_u64_ptr": "*u64",
                 "n_elements": "i64",
                 "lr": "fp32",
-                "tau": "fp32",
+                "lr_ptr": "*fp32",
+                "step_ptr": "*fp32",
+                "lr_scale_ptr": "*fp32",
                 "step_counter": "i64",
                 "beta1": "fp32",
                 "beta2": "fp32",
@@ -529,10 +571,16 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
                 "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32",
                 "base_seed": "i64",
-                "lr_ptr": "*fp32",
-                "lr_scale_ptr": "*fp32",
-                "step_ptr": "*fp32",
+                "fp8_row_data_ptr": "*u8",
+                "fp8_row_scale_ptr": "*u8",
+                "amax_out_ptr": "*fp32",
+                "n_cols": "i64",
+                "tgt_ptr": "*bf16",
+                "tgt_kahan_ptr": "*i8",
+                "tau": "fp32",
                 "tau_ptr": "*fp32",
+                "monitor_row_ptr": "*fp32",
+                "monitor_cnt_ptr": "*fp32",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1,
@@ -546,7 +594,12 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
                 "LUT_CACHE_MOD": cache_mod,
                 "HAS_LR_PTR": True,
                 "HAS_LR_SCALE": True,
+                "CAPTURED_STEP": False,
                 "CAPTURED_TENSORS": True,
+                "EPILOGUE": EPILOGUE_TARGET_EMA,
+                "FP8_SUBMODE": 0,
+                "SCALE_IS_INV": False,
+                "HAS_AMAX_OUT": False,
             },
         )
         comp = triton.compile(src_tgt, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -554,3 +607,302 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
         _assert_zero_spills(
             comp, f"target_ema_v3(m_sr={m_stochastic},t_mode={target_mode})@{target}"
         )
+
+
+@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
+@pytest.mark.parametrize(
+    ("shell_name", "epilogue"),
+    [
+        ("single", EPILOGUE_NONE),
+        ("single", EPILOGUE_TARGET_EMA),
+        ("single", EPILOGUE_MONITOR),
+        ("multitensor", EPILOGUE_NONE),
+        ("multitensor", EPILOGUE_MONITOR),
+        ("moe3d", EPILOGUE_NONE),
+        ("moe3d", EPILOGUE_MONITOR),
+    ],
+)
+def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
+    shell_name: str, epilogue: int
+) -> None:
+    import triton
+    from triton.compiler import ASTSource
+
+    targets = _available_offline_targets()
+    if not targets:
+        pytest.skip("No offline Triton GPU compiler backend available in this environment.")
+    for target in targets:
+        cache_mod = "" if getattr(target, "backend", "") == "hip" else ".ca"
+        if shell_name == "single":
+            src = ASTSource(
+                fn=zipsr_single_shell_kernel,
+                signature={
+                    "p_ptr": "*bf16",
+                    "g_ptr": "*bf16",
+                    "m_q_ptr": "*u8",
+                    "m_scale_ptr": "*fp32",
+                    "v_q_ptr": "*u8",
+                    "v_scale_ptr": "*fp32",
+                    "kahan_ptr": "*i8",
+                    "packed_tbl_ptr": "*u32",
+                    "sqrt_pair_u64_ptr": "*u64",
+                    "n_elements": "i64",
+                    "lr": "fp32",
+                    "lr_ptr": "*fp32",
+                    "step_ptr": "*fp32",
+                    "lr_scale_ptr": "*fp32",
+                    "step_counter": "i64",
+                    "beta1": "fp32",
+                    "beta2": "fp32",
+                    "inv_bc1": "fp32",
+                    "bc1": "fp32",
+                    "inv_sqrt_bc2": "fp32",
+                    "eps": "fp32",
+                    "weight_decay": "fp32",
+                    "eco_ef_gain": "fp32",
+                    "eco_ef_cap": "fp32",
+                    "base_seed": "i64",
+                    "fp8_row_data_ptr": "*u8",
+                    "fp8_row_scale_ptr": "*u8",
+                    "amax_out_ptr": "*fp32",
+                    "n_cols": "i64",
+                    "tgt_ptr": "*bf16",
+                    "tgt_kahan_ptr": "*i8",
+                    "tau": "fp32",
+                    "tau_ptr": "*fp32",
+                    "monitor_row_ptr": "*fp32",
+                    "monitor_cnt_ptr": "*fp32",
+                },
+                constexprs={
+                    "BLOCKS_PER_PROGRAM": 1,
+                    "IS_FIRST_STEP": False,
+                    "WEIGHT_MODE": 2,
+                    "USE_CAUTIOUS": True,
+                    "M_STOCHASTIC": False,
+                    "USE_L1_LUT": True,
+                    "PHILOX_ROUNDS": 7,
+                    "CAPTURED_TENSORS": True,
+                    "HAS_LR_PTR": True,
+                    "HAS_LR_SCALE": True,
+                    "CAPTURED_STEP": False,
+                    "LUT_CACHE_MOD": cache_mod,
+                    "EPILOGUE": epilogue,
+                    "FP8_SUBMODE": 0,
+                    "SCALE_IS_INV": False,
+                    "HAS_AMAX_OUT": False,
+                    "TARGET_MODE": 1,
+                },
+            )
+        elif shell_name == "multitensor":
+            src = ASTSource(
+                fn=zipsr_multitensor_shell_kernel,
+                signature={
+                    "p_ptrs_ptr": "*i64",
+                    "g_ptrs_ptr": "*i64",
+                    "mq_ptrs_ptr": "*i64",
+                    "ms_ptrs_ptr": "*i64",
+                    "vq_ptrs_ptr": "*i64",
+                    "vs_ptrs_ptr": "*i64",
+                    "kahan_ptrs_ptr": "*i64",
+                    "cta_starts_ptr": "*i32",
+                    "n_blks_ptr": "*i32",
+                    "seeds_ptr": "*i64",
+                    "wds_ptr": "*fp32",
+                    "packed_tbl_ptr": "*u32",
+                    "sqrt_pair_u64_ptr": "*u64",
+                    "n_tensors": "i32",
+                    "lr": "fp32",
+                    "step_counter": "i64",
+                    "beta1": "fp32",
+                    "beta2": "fp32",
+                    "inv_bc1": "fp32",
+                    "bc1": "fp32",
+                    "inv_sqrt_bc2": "fp32",
+                    "eps": "fp32",
+                    "eco_ef_gain": "fp32",
+                    "eco_ef_cap": "fp32",
+                    "monitor_row_ptr": "*fp32",
+                    "monitor_cnt_ptr": "*fp32",
+                },
+                constexprs={
+                    "BLOCKS_PER_PROGRAM": 1,
+                    "LOG2_T": 4,
+                    "P_IS_BF16": True,
+                    "G_IS_BF16": True,
+                    "IS_FIRST_STEP": False,
+                    "WEIGHT_MODE": 1,
+                    "USE_CAUTIOUS": True,
+                    "M_STOCHASTIC": False,
+                    "USE_L1_LUT": True,
+                    "PHILOX_ROUNDS": 7,
+                    "LUT_CACHE_MOD": cache_mod,
+                    "EPILOGUE": epilogue,
+                },
+            )
+        else:
+            src = ASTSource(
+                fn=zipsr_moe3d_shell_kernel,
+                signature={
+                    "p_ptr": "*bf16",
+                    "g_ptr": "*bf16",
+                    "m_q_ptr": "*u8",
+                    "m_scale_ptr": "*fp32",
+                    "v_q_ptr": "*u8",
+                    "v_scale_ptr": "*fp32",
+                    "kahan_ptr": "*i8",
+                    "active_expert_mask_ptr": "*i8",
+                    "expert_steps_ptr": "*i64",
+                    "expert_id_map_ptr": "*i64",
+                    "lr_scale_ptr": "*fp32",
+                    "expert_numel": "i64",
+                    "blocks_per_expert": "i64",
+                    "lr": "fp32",
+                    "beta1": "fp32",
+                    "beta2": "fp32",
+                    "eps": "fp32",
+                    "weight_decay": "fp32",
+                    "eco_ef_gain": "fp32",
+                    "eco_ef_cap": "fp32",
+                    "base_seed_u64": "i64",
+                    "packed_tbl_ptr": "*u32",
+                    "sqrt_pair_u64_ptr": "*u64",
+                    "lr_ptr": "*fp32",
+                    "monitor_row_ptr": "*fp32",
+                    "monitor_cnt_ptr": "*fp32",
+                },
+                constexprs={
+                    "BLOCKS_PER_PROGRAM": 1,
+                    "WEIGHT_MODE": 2,
+                    "USE_CAUTIOUS": True,
+                    "M_STOCHASTIC": False,
+                    "USE_L1_LUT": True,
+                    "HAS_ACTIVE_MASK": True,
+                    "HAS_EXPERT_ID_MAP": False,
+                    "HAS_LR_SCALE": True,
+                    "SPARSE_PG_INDEXING": False,
+                    "PHILOX_ROUNDS": 7,
+                    "LUT_CACHE_MOD": cache_mod,
+                    "CAPTURED_TENSORS": True,
+                    "EPILOGUE": epilogue,
+                },
+            )
+        comp = triton.compile(src, target=target, options={"num_warps": 4, "num_stages": 1})
+        assert comp is not None
+        _assert_zero_spills(comp, f"{shell_name}(EPILOGUE={epilogue},nw=4)@{target}")
+
+
+def test_wave3_reserved_dirty_xor_delta_and_u0_nf4_dyn4_parity() -> None:
+    from unittest.mock import patch
+
+    import torch
+
+    from zipsr_adamw.core.step_cpu import (
+        init_moe3d_expert_state,
+        step_moe3d_cpu_ref,
+        step_quant_cpu_or_eager,
+    )
+    from zipsr_adamw.kernels.triton_moe3d import launch_zipsr_moe3d_step
+    from zipsr_adamw.kernels.triton_v3 import launch_zipsr_single_step
+    from zipsr_adamw.quant import (
+        DYN4_LEVELS_TUPLE,
+        NF4_LEVELS_TUPLE,
+        dequantize_table_block128,
+        make_codebook_tensor,
+        pack_uint4,
+    )
+
+    assert EPILOGUE_DIRTY_XOR_DELTA == 4
+    with pytest.raises(NotImplementedError, match="DIRTY_XOR_DELTA"):
+        check_epilogue_supported(EPILOGUE_DIRTY_XOR_DELTA)
+    with pytest.raises(NotImplementedError, match="DIRTY_XOR_DELTA"):
+        launch_zipsr_single_step(
+            torch.zeros(128, dtype=torch.bfloat16),
+            torch.zeros(128, dtype=torch.bfloat16),
+            torch.full((64,), 0x77, dtype=torch.uint8),
+            torch.full((1,), 1e-12, dtype=torch.float32),
+            torch.zeros(64, dtype=torch.uint8),
+            torch.full((1,), 1e-12, dtype=torch.float32),
+            None,
+            lr=1e-3,
+            beta1=0.9,
+            beta2=0.999,
+            inv_bc1=10.0,
+            bc1=0.1,
+            inv_sqrt_bc2=31.6,
+            eps=1e-8,
+            weight_decay=0.0,
+            eco_ef_gain=0.0,
+            eco_ef_cap=0.15,
+            base_seed=0,
+            epilogue=EPILOGUE_DIRTY_XOR_DELTA,
+        )
+    with pytest.raises(NotImplementedError, match="DIRTY_XOR_DELTA"):
+        p_m = torch.zeros(1, 1, 128, dtype=torch.bfloat16)
+        launch_zipsr_moe3d_step(
+            p_m,
+            p_m.clone(),
+            init_moe3d_expert_state(p_m),
+            lr=1e-3,
+            epilogue=EPILOGUE_DIRTY_XOR_DELTA,
+        )
+
+    # Exact u=0 deterministic parity across all 16 NF4 and Dyn4 codebook levels.
+    nf4_tbl = make_codebook_tensor(NF4_LEVELS_TUPLE, torch.device("cpu"))
+    dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, torch.device("cpu"))
+    codes = torch.arange(16, dtype=torch.uint8).repeat(8)  # 128 elements hitting every level 0..15
+    m_q_init = pack_uint4(codes.unsqueeze(0)).squeeze(0)
+    v_q_init = pack_uint4(codes.unsqueeze(0)).squeeze(0)
+    m_sc_init = torch.tensor([0.5], dtype=torch.float32)
+    v_sc_init = torch.tensor([0.25], dtype=torch.float32)
+
+    p_cpu = torch.linspace(-1.0, 1.0, 128, dtype=torch.bfloat16)
+    p_moe = p_cpu.clone().view(1, 1, 128)
+    g_cpu = torch.linspace(-0.2, 0.3, 128, dtype=torch.bfloat16)
+    g_moe = g_cpu.clone().view(1, 1, 128)
+    st_cpu = {
+        "m_q": m_q_init.clone(),
+        "m_scale": m_sc_init.clone(),
+        "v_q": v_q_init.clone(),
+        "v_scale": v_sc_init.clone(),
+        "step": 1,
+    }
+    st_moe = {
+        "m_q": m_q_init.clone().view(1, 1, 64),
+        "m_scale": m_sc_init.clone().view(1, 1),
+        "v_q": v_q_init.clone().view(1, 1, 64),
+        "v_scale": v_sc_init.clone().view(1, 1),
+        "expert_steps": torch.tensor([1], dtype=torch.int64),
+        "step": 1,
+    }
+
+    def _zero_philox(*args: object, **kwargs: object) -> tuple[torch.Tensor, ...]:
+        z = torch.zeros(64, dtype=torch.int64)
+        return z, z, z, z
+
+    assert (
+        dequantize_table_block128(m_q_init, m_sc_init, nf4_tbl, 128, block_size=128)[:16].tolist()
+        == (nf4_tbl * 0.5).tolist()
+    )
+    assert (
+        dequantize_table_block128(v_q_init, v_sc_init, dyn4_tbl, 128, block_size=128)[:16].tolist()
+        == (dyn4_tbl * 0.25).tolist()
+    )
+
+    with patch("zipsr_adamw.core.step_cpu.philox4x32", side_effect=_zero_philox):
+        step_quant_cpu_or_eager(
+            p_cpu, g_cpu, st_cpu, lr=1e-2, b1=0.9, b2=0.999, eps=1e-8, wd=0.01,
+            base_seed=0, capturable=False, use_cautious=True, eff_mode=1,
+            state_format="packed", block_size=128, philox_rounds=7, m_nf4_sr=True,
+            eco_ef_gain=0.0, eco_ef_cap=0.15,
+        )  # fmt: skip
+        step_moe3d_cpu_ref(
+            p_moe, g_moe, st_moe, lr=1e-2, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.01,
+            base_seed=0, weight_mode=1, use_cautious=True, m_stochastic=True,
+            lazy_expert_step=False,
+        )  # fmt: skip
+
+    assert float((p_cpu.float() - p_moe.view(-1).float()).abs().max().item()) == 0.0
+    assert torch.equal(st_cpu["m_q"], st_moe["m_q"].view(-1))
+    assert torch.equal(st_cpu["v_q"], st_moe["v_q"].view(-1))
+    assert torch.equal(st_cpu["m_scale"], st_moe["m_scale"].view(-1))
+    assert torch.equal(st_cpu["v_scale"], st_moe["v_scale"].view(-1))
