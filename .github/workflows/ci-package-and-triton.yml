@@ -132,6 +132,13 @@ jobs:
       - name: Compile all Triton kernels offline (0 skipped allowed)
         run: |
           set -euo pipefail
-          OUT="$(.venv-triton/bin/pytest tests/cpu/test_triton_offline_compile.py -v -rs 2>&1)"
-          echo "${OUT}"
-          echo "${OUT}" | grep -qv "skipped"
+          RC=0
+          OUT="$(.venv-triton/bin/pytest tests/cpu/test_triton_offline_compile.py -v -rs 2>&1)" || RC=$?
+          printf '%s\n' "${OUT}"
+          if [ "${RC}" -ne 0 ]; then
+            exit "${RC}"
+          fi
+          if printf '%s\n' "${OUT}" | grep -Eq '( SKIPPED |^SKIPPED|[[:space:]][0-9]+ skipped)'; then
+            echo "ERROR: skipped test(s) detected in offline Triton compile gate" >&2
+            exit 1
+          fi

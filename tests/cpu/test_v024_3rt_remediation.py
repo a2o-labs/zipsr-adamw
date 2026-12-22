@@ -198,7 +198,8 @@ def test_p0_5_rt1_05_rt1_09_rt1_18_anchor_nan_seed_slerp_and_state() -> None:
     model = nn.Sequential(nn.Linear(128, 128, bias=False), nn.Linear(128, 128, bias=False))
     for p in model.parameters():
         p.data = p.data.to(torch.bfloat16)
-    opt = torch.optim.SGD(model.parameters(), lr=float("nan"))
+    opt = torch.optim.SGD(model.parameters(), lr=1e-3)
+    opt.param_groups[0]["lr"] = float("nan")
     anc = HostAnchorW0(model, anchor_decay=0.1, pull_every=1, storage_dtype="bf16", sr_seed=7)
     before = [p.detach().clone() for p in model.parameters()]
     res = anc.apply_pull(opt, force=True)

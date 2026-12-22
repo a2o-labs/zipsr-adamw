@@ -313,21 +313,28 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
         assert comp_moe is not None
         _assert_zero_spills(comp_moe, f"moe3d_v3@{target}")
 
-        src_patrol = ASTSource(
-            fn=triton_bf16_fnv64_hash_kernel,
-            signature={
-                "data_ptr": "*u16",
-                "out_ptr": "*i64",
-                "numel_i64": "i64",
-                "param_salt_i64": "i64",
-            },
-            constexprs={"IS_32BIT": False, "BLOCK": 1024},
-        )
-        comp_patrol = triton.compile(
-            src_patrol, target=target, options={"num_warps": 4, "num_stages": 1}
-        )
-        assert comp_patrol is not None
-        _assert_zero_spills(comp_patrol, f"fnv64_patrol@{target}")
+        for canon_neg_zero in (True, False):
+            src_patrol = ASTSource(
+                fn=triton_bf16_fnv64_hash_kernel,
+                signature={
+                    "data_ptr": "*u16",
+                    "out_ptr": "*i64",
+                    "numel_i64": "i64",
+                    "param_salt_i64": "i64",
+                },
+                constexprs={
+                    "IS_32BIT": False,
+                    "BLOCK": 1024,
+                    "CANONICALIZE_SIGNED_ZERO": canon_neg_zero,
+                },
+            )
+            comp_patrol = triton.compile(
+                src_patrol, target=target, options={"num_warps": 4, "num_stages": 1}
+            )
+            assert comp_patrol is not None
+            _assert_zero_spills(
+                comp_patrol, f"fnv64_patrol(canon_neg_zero={canon_neg_zero})@{target}"
+            )
 
         src_emb = ASTSource(
             fn=_emb_row_v_fp32_m_int8_kernel,
