@@ -88,12 +88,12 @@ jobs:
           assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}, len(zipsr_adamw.__all__)
           assert set(zipsr_adamw._PUBLIC_EXPORTS).isdisjoint(zipsr_adamw._COMPAT_EXPORTS)
           assert set(zipsr_adamw._EXPORTS) == set(zipsr_adamw._PUBLIC_EXPORTS) | set(zipsr_adamw._COMPAT_EXPORTS)
-          for _sym in zipsr_adamw._COMPAT_EXPORTS:
-              assert hasattr(zipsr_adamw, _sym), _sym
           assert ir.files("zipsr_adamw").joinpath("py.typed").is_file()
           import zipsr_adamw.kernels
           triton_submods = sorted(m for m in sys.modules if m.startswith("zipsr_adamw.kernels.triton_"))
           assert triton_submods == [], triton_submods
+          for _sym in zipsr_adamw._COMPAT_EXPORTS:
+              assert hasattr(zipsr_adamw, _sym), _sym
           loaded_blocked = sorted(m for m in sys.modules if m.split(".")[0] in BLOCKED)
           assert loaded_blocked == [], loaded_blocked
           print("COLD_SMOKE_OK", zipsr_adamw.__version__, len(bare), len(zipsr_adamw.__all__))
