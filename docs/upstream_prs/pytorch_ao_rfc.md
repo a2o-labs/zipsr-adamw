@@ -35,7 +35,48 @@
 
 ## Head-to-Head vs `torchao.optim.AdamW4bit(bf16_stochastic_round=True)`
 
-`[PENDING LIVE A100/ROCm HARVEST]` — The 5-arm controlled head-to-head table comparing `torchao.optim.AdamW4bit(bf16_stochastic_round=True)` vs `ZipSRAdamW` (`bf16_sr_noeco`, `bf16_int8_kahan`), `AdamW(fused=True)`, and `BF16 RTN` under matched LR/seed/throughput accounting will be inserted here once the live A100/ROCm harvest completes.
+Five arms, same model / data / LR schedule / seeds:
+
+- **A**: `torch.optim.AdamW(fused=True)`, FP32 weights + FP32 state (`12.0 B/p`).
+- **B**: `torchao.optim.AdamW4bit(bf16_stochastic_round=True)` on an all-BF16 model ("raw", tied embedding also BF16).
+- **C**: `torchao.optim.AdamW4bit(bf16_stochastic_round=True)`, **byte-matched** to ZipSR: BF16 2D trunk, FP32 embedding with 4-bit state, FP32 state on small norms.
+- **D1**: `ZipSRAdamW(mode="bf16_sr_noeco", use_cautious=False, emb_state_fp32=False)`. This is the like-for-like algorithmic comparison with C.
+- **D2**: same as D1 but `use_cautious=True` (ZipSR default).
+
+### Convergence: GPT-2 124M, FineWeb-10B, 1,000 steps × 65,536 tok, 3 seeds (A100-SXM4-80GB)
+
+`torch 2.14.1+cu130`, `torchao 0.10.0`, `zipsr-adamw 0.2.5`, `micro_bs=16`, `grad_accum=4`, `seq_len=1024`, `lr 6e-4 → 6e-5` cosine, 100 warmup steps, 128 val batches. All 15 runs: `status=ok`, `0` nonfinite steps, step-counter saturation check passed.
+
+| Arm | Persistent B/p | Final val loss (mean ± sd, s42/43/44) | `opt.step()` median in training loop | Peak alloc |
+| --- | --- | --- | --- | --- |
+| A `AdamW(fused)` | `12.0000` | `5.1758 ± 0.0089` | `2.09 ms` | `8.61 GiB` |
+| B torchao 4-bit raw | `3.0635` | `5.1465 ± 0.0110` | `6.98 ms` | `7.04 GiB` |
+| C torchao 4-bit matched | `3.6991` | `5.1455 ± 0.0054` | `6.67 ms` | `7.34 GiB` |
+| D1 ZipSR no-cautious | `3.6991` | `5.1772 ± 0.0163` | `2.98 ms` | `7.64 GiB` |
+| D2 ZipSR default (cautious) | `3.6991` | **`5.0831 ± 0.0025`** | `3.05 ms` | `7.64 GiB` |
+
+Honest reading:
+
+- **Like-for-like (C vs D1)**: at identical `3.6991 B/p`, ZipSR's fused step is **`2.24x`** faster inside the training loop. However, D1 ends `+0.032` nats **behind** torchao C (about 2.6 pooled sd over 3 seeds). D1 tracks FP32 AdamW (`5.1772` vs `5.1758`). At this scale, torchao's quantile 4-bit state lands slightly below both.
+- **ZipSR default (D2)**: cautious masking gives `−0.062` nats vs C and `−0.093` vs FP32, with the lowest seed variance. This is an optimizer-algorithm difference (Cautious), not a quantizer difference, and could be offered to torchao as the opt-in `cautious_2d_only` flag (PR 2 below).
+- **Peak allocation**: ZipSR peaks `+0.31 GiB` above C at 124M. The fused kernel's transient workspace is not yet tuned for small models.
+- **End-to-end throughput** is dominated by forward/backward at 124M. A, C, D1 and D2 run at about `78k tok/s`; B reaches `115k tok/s` only because its embedding/LM head is BF16. That is a model-precision difference, not an optimizer one.
+
+### Isolated `opt.step()` microbench (A100-SXM4-80GB and RX 7800 XT)
+
+| Model | GPU | C torchao matched | D1 ZipSR | Speedup | B/p (C / D1) | Peak alloc (C / D1) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 124M | A100 (`torchao 0.10.0`) | `67.73 ms` | `3.80 ms` | `17.8x` | `3.6991 / 3.6991` | `1.94 / 1.34 GiB` |
+| 124M | RX 7800 XT, ROCm 6.4 (`torch 2.9.1`, `torchao 0.16.0`) | `23.39 ms` | `4.05 ms` | `5.78x` | `3.6991 / 3.6991` | `1.94 / 1.38 GiB` |
+| 1.5B | A100 | `158.49 ms` | `24.09 ms` | `6.58x` | `3.2553 / 3.1592` | `11.18 / 11.76 GiB` |
+| 3.5B | A100 | `184.84 ms` | `55.32 ms` | `3.34x` | `3.1797 / 3.1213` | `25.45 / 28.79 GiB` |
+
+Caveats:
+
+- The isolated microbench (cold state, single step timed in a loop) shows much larger torchao step times than the warmed in-loop measurement above (`67.7 ms` vs `6.7 ms` at 124M). We treat the **in-loop `2.24x`** as the conservative headline and report the microbench only as an upper bound until the gap is explained. We may be timing a torchao compile or guard path that real training amortizes.
+- At 1.5B/3.5B, ZipSR peak allocation is `0.6–3.3 GiB` **higher** than torchao. Fused-kernel workspace sizing is a known item to fix.
+- At 1.5B the harness keeps the untied LM head FP32 for arm C, so the B/p values differ slightly (`3.2553` vs `3.1592`).
+- torchao versions differ across GPUs (`0.10.0` on A100 vs `0.16.0` on ROCm); both use the public `AdamW4bit(bf16_stochastic_round=True)` API.
 
 ## Proposed Incremental Patch Roadmap (Post-RFC Sign-Off Only)
 
