@@ -15,6 +15,13 @@
 
 from __future__ import annotations
 
+from .grouping_policy import (
+    ArchProfile,
+    GroupingPolicy,
+    get_arch_profile,
+    list_arch_profiles,
+    register_arch_profile,
+)
 from .plugin import ParamStepStats, StepContext, StepControllerProtocol, ZipSRPlugin
 from .runtime_meta import (
     RuntimeAttachmentRegistry,
@@ -45,6 +52,8 @@ from .step_cpu import (
 )
 
 __all__ = [
+    "ArchProfile",
+    "GroupingPolicy",
     "ParamStepStats",
     "RuntimeAttachmentRegistry",
     "SUPPORTED_MODES",
@@ -57,10 +66,13 @@ __all__ = [
     "build_state_meta",
     "deserialize_load_state_dict",
     "flush_fp32_foreach_bucket",
+    "get_arch_profile",
     "get_param_name",
     "get_param_role_flags",
     "is_zero_lr",
+    "list_arch_profiles",
     "migrate_v1_state_dict",
+    "register_arch_profile",
     "register_param_names_in_groups",
     "resolve_logical_param_shape",
     "serialize_state_dict",

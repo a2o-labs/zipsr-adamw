@@ -26,6 +26,7 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from .._device import get_device_module, is_accelerator_tensor
+from ..runtime.host_dma import create_device_event
 
 
 def _is_compiling() -> bool:
@@ -271,7 +272,7 @@ class DDPTransientFP32GradController:
                         shard = reduced_tensor[start:end].reshape(p.shape).clone()
                         self._fp32_grads[pid] = shard
                         self._touched_ids.add(pid)
-                    ev = r_mod.Event()
+                    ev = create_device_event(reduced_tensor.device)
                     ev.record(launch_stream)
                     self._pending_events.append((reduced_tensor.device, ev))
             else:

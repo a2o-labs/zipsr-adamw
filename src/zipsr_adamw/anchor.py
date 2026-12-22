@@ -50,12 +50,9 @@ def _is_excluded(name: str, exclude_patterns: Sequence[str] | None) -> bool:
 
 
 def _safe_pin(t: torch.Tensor) -> torch.Tensor:
-    if t.device.type != "cpu" or not torch.cuda.is_available():
-        return t
-    try:
-        return t.pin_memory()
-    except Exception:
-        return t
+    from .runtime.host_dma import safe_pin_memory
+
+    return safe_pin_memory(t, enabled=True)
 
 
 class HostAnchorW0:

@@ -48,12 +48,23 @@ from ._device import (
     cpu_mirror_mesh,
     get_device_module,
     is_accelerator_tensor,
-    safe_pin_memory,
 )
 from ._dtensor import is_dtensor as _is_dtensor
 from ._dtensor import unwrap_local as _unwrap_local
 from .core.plugin import ParamStepStats, StepContext
+from .core.runtime_meta import get_host_weight
 from .grouping import _DIRECT_EMBED_PARAM_TOKENS, _name_matches_patterns
+from .runtime.host_dma import create_device_event, create_device_stream, safe_pin_memory
+
+
+def _unwrap_live_local(t: torch.Tensor) -> torch.Tensor:
+    loc = _unwrap_local(t)
+    if loc.numel() == 0:
+        hw = get_host_weight(t)
+        if isinstance(hw, torch.Tensor) and hw.numel() > 0:
+            return _unwrap_local(hw)
+    return loc
+
 
 EMAMode = Literal["ema", "polyak_window", "swa", "edm2_power"]
 DecaySchedule = Literal["fixed", "linear_warmup", "diffusers_power", "edm2_power"]
@@ -786,7 +797,7 @@ class HostPolyakEMA:
         return self.register_module(self.model)
 
     def _register_tensor(self, name: str, t: torch.Tensor) -> None:
-        loc = _unwrap_local(t)
+        loc = _unwrap_live_local(t)
         is_acc = is_accelerator_tensor(loc)
         nbytes = int(loc.numel() * loc.element_size())
         if is_acc:
@@ -876,7 +887,7 @@ class HostPolyakEMA:
         key = (device.type, idx)
         st = self._d2h_streams.get(key)
         if st is None:
-            st = mod.Stream(device=device)
+            st = create_device_stream(device)
             self._d2h_streams[key] = st
         return st
 
@@ -1133,7 +1144,7 @@ class HostPolyakEMA:
             acc_items: list[tuple[str, torch.Tensor]] = []
             cpu_entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]] = []
             for name, p in self._params_by_name.items():
-                p_loc = _unwrap_local(p)
+                p_loc = _unwrap_live_local(p)
                 if p_loc.numel() == 0:
                     continue
                 if is_accelerator_tensor(p_loc):
@@ -1172,12 +1183,16 @@ class HostPolyakEMA:
                     ] = []
                     slab_cap = self._staging_slab_bytes
 
-                    def _flush_active_slab(_mod: Any = mod, _d2h_stream: Any = d2h_stream) -> None:
+                    def _flush_active_slab(
+                        _mod: Any = mod,
+                        _d2h_stream: Any = d2h_stream,
+                        _dev: torch.device = dev,
+                    ) -> None:
                         nonlocal slot_idx, slot_held, cursor_b, slab_entries, last_ev
                         if not slab_entries:
                             return
                         with _mod.stream(_d2h_stream):
-                            ev = _mod.Event()
+                            ev = create_device_event(_dev)
                             ev.record(_d2h_stream)
                         last_ev = ev
                         handed_slot = slot_idx
@@ -1230,7 +1245,7 @@ class HostPolyakEMA:
 
                         if slab_entries:
                             with mod.stream(d2h_stream):
-                                ev = mod.Event()
+                                ev = create_device_event(dev)
                                 ev.record(d2h_stream)
                             last_ev = ev
                             handed_slot = slot_idx
@@ -1324,7 +1339,7 @@ class HostPolyakEMA:
         self.wait()
         with torch.no_grad():
             for name, p in self._params_by_name.items():
-                p_loc = _unwrap_local(p)
+                p_loc = _unwrap_live_local(p)
                 if p_loc.numel() == 0:
                     continue
                 p_loc.copy_(self._eval_shadow_tensor(name, p_loc))

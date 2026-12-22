@@ -43,23 +43,21 @@ from .._device import (
     cpu_mirror_mesh,
     get_device_module,
     is_accelerator_tensor,
-    safe_pin_memory,
 )
 from .._dtensor import is_dtensor, unwrap_local
 from ..core.runtime_meta import get_logical_shape
 from ..core.state_subclass import ZipSRState4Bit, wrap_local_state_for_dtensor
+from ..runtime.host_dma import (
+    SLAB_ALIGNMENT_BYTES,
+    PinnedSlabArena,
+    create_device_event,
+    create_device_stream,
+)
+from ..runtime.host_dma import SlabSlot as _SlabSlot
+from ..runtime.host_dma import align_up as _align_up
+from ..runtime.host_dma import is_rocm_build as _is_rocm_build
 
 logger = logging.getLogger(__name__)
-
-SLAB_ALIGNMENT_BYTES: int = 4096
-
-
-def _is_rocm_build() -> bool:
-    return getattr(torch.version, "hip", None) is not None
-
-
-def _align_up(nbytes: int, align: int = SLAB_ALIGNMENT_BYTES) -> int:
-    return ((int(nbytes) + align - 1) // align) * align if nbytes > 0 else align
 
 
 def _wrap_cpu_mirror_dtensor(
@@ -219,93 +217,23 @@ def _flat_codes_scale_shapes(
     return (total // 2,), (total // block_size,)
 
 
-class _SlabSlot:
-    """Single 4096-byte aligned contiguous host snapshot slot."""
-
-    def __init__(self, slot_id: int, capacity: int = 0) -> None:
-        self.slot_id = int(slot_id)
-        self.raw: torch.Tensor | None = None
-        self.aligned: torch.Tensor | None = None
-        self.capacity: int = 0
-        self.cursor: int = 0
-        self.pinned: bool = False
-        self.event: Any = None
-        self.events: list[Any] = []
-        self.future: Future[Any] | None = None
-        if capacity > 0:
-            self.ensure_capacity(capacity, device=torch.device("cpu"), use_pin=False)
-
-    def ensure_capacity(self, needed: int, *, device: torch.device, use_pin: bool) -> None:
-        req = _align_up(max(int(needed), SLAB_ALIGNMENT_BYTES), SLAB_ALIGNMENT_BYTES)
-        if self.aligned is not None and self.capacity >= req:
-            return
-        raw = torch.empty(req + SLAB_ALIGNMENT_BYTES, dtype=torch.uint8, device="cpu")
-        if use_pin and device.type == "cuda" and not _is_rocm_build():
-            raw = safe_pin_memory(raw, device=device, enabled=True)
-        off = (
-            SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)
-        ) % SLAB_ALIGNMENT_BYTES
-        self.raw = raw
-        self.aligned = raw[off : off + req]
-        self.capacity = req
-        self.pinned = bool(raw.is_pinned())
-
-    def reset_cursor(self) -> None:
-        self.cursor = 0
-
-    def alloc_view(self, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
-        assert self.aligned is not None
-        numel = math.prod(shape) if shape else 1
-        elem_sz = torch.empty((), dtype=dtype).element_size()
-        nbytes = max(numel * elem_sz, 0)
-        start = _align_up(self.cursor, max(16, elem_sz)) if self.cursor > 0 else 0
-        end = start + nbytes
-        if end > self.capacity:
-            raise RuntimeError(f"SlabSlot {self.slot_id} overflow: {end} > {self.capacity}")
-        self.cursor = end
-        if numel == 0:
-            return torch.empty(shape, dtype=dtype, device="cpu")
-        return self.aligned[start:end].view(dtype).view(shape)
-
-    def release(self) -> None:
-        self.future = None
-        self.event = None
-        self.events.clear()
-        self.aligned = None
-        self.raw = None
-        self.capacity = 0
-        self.cursor = 0
-        self.pinned = False
-
-
-class _DoubleBufferedSlabPool:
-    """Two-slot 4096-byte aligned host snapshot pool (slots `0`, `1`)."""
+class _DoubleBufferedSlabPool(PinnedSlabArena):
+    """Two-slot 4096-byte aligned host snapshot pool backed by `PinnedSlabArena`."""
 
     def __init__(self, *, use_pinned_mem: bool = True) -> None:
-        self.use_pinned_mem = bool(use_pinned_mem)
-        self.slots: tuple[_SlabSlot, _SlabSlot] = (_SlabSlot(0), _SlabSlot(1))
+        super().__init__(num_slabs=2, use_pinned_mem=use_pinned_mem, owner="async_dcp")
         self._cursor: int = 0
+        self.slots: tuple[_SlabSlot, _SlabSlot] = (_SlabSlot(slot_id=0), _SlabSlot(slot_id=1))
 
-    def _sync_slot_events(self, slot: _SlabSlot) -> None:
-        evs = list(slot.events)
-        if slot.event is not None and slot.event not in evs:
-            evs.append(slot.event)
-        for ev in evs:
-            try:
-                ev.synchronize()
-            except Exception:
-                pass
-        slot.event = None
-        slot.events.clear()
-
-    def acquire(self, needed_bytes: int, *, device: torch.device) -> _SlabSlot:
+    def acquire(self, needed_bytes: int, *, device: torch.device) -> _SlabSlot:  # type: ignore[override]
         slot = self.slots[self._cursor]
         self._cursor = 1 - self._cursor
         if slot.future is not None:
             slot.future.result()
             slot.future = None
-        self._sync_slot_events(slot)
-        slot.ensure_capacity(needed_bytes, device=device, use_pin=self.use_pinned_mem)
+        slot.wait_and_drain()
+        use_pin = self.use_pinned_mem and device.type == "cuda" and not _is_rocm_build()
+        slot.ensure_capacity(needed_bytes, device=device, use_pin=use_pin)
         slot.reset_cursor()
         return slot
 
@@ -314,12 +242,13 @@ class _DoubleBufferedSlabPool:
             if slot.future is not None:
                 slot.future.result()
                 slot.future = None
-            self._sync_slot_events(slot)
+            slot.wait_and_drain()
 
     def close(self) -> None:
         self.wait_all()
         for slot in self.slots:
             slot.release()
+        super().close()
 
 
 class AsyncSaveHandle:
@@ -435,7 +364,7 @@ def _estimate_tensor_copy_bytes(tensors: Iterable[torch.Tensor]) -> int:
     total = 0
     for t in tensors:
         nbytes = int(t.numel() * t.element_size())
-        total += _align_up(max(nbytes, 0), 16)
+        total += _align_up(max(nbytes, 0), 16) or 16
     return max(total, SLAB_ALIGNMENT_BYTES)
 
 
@@ -525,8 +454,7 @@ class AsyncZipSRCheckpointAdapter:
         key = (device.type, device.index)
         s = self._d2h_streams.get(key)
         if s is None:
-            mod = get_device_module(device)
-            s = mod.Stream(device=device)
+            s = create_device_stream(device)
             self._d2h_streams[key] = s
         return s
 
@@ -891,7 +819,7 @@ class AsyncZipSRCheckpointAdapter:
         for dev in accel_devs:
             mod = get_device_module(dev)
             d2h_s = dev_streams[(dev.type, dev.index)]
-            ev_stage = mod.Event()
+            ev_stage = create_device_event(dev)
             ev_stage.record(d2h_s)
             slot.events.append(ev_stage)
             slot.event = ev_stage

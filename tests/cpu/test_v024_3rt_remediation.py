@@ -169,8 +169,12 @@ def test_p0_3_weight_map_path_traversal_and_symlink_rejected(tmp_path: Path) -> 
 
 def test_p0_4_and_rt2_06_dead_combos_fail_closed_and_detach_cleans_controller() -> None:
     m = _TinyVLM()
-    with pytest.raises(ValueError, match="step_in_backward"):
-        enable_fast_full_ft(m, use_liger=False, step_in_backward=True, anchor_decay=0.01)
+    # Wave 2 R2+R3: step_in_backward + anchor now composes cleanly via ZipSRPlugin.
+    sib_bundle = enable_fast_full_ft(m, use_liger=False, step_in_backward=True, anchor_decay=0.01)
+    assert sib_bundle.controller is not None
+    assert sib_bundle.anchor is not None
+    sib_bundle.detach()
+    assert sib_bundle.anchor.host_bytes() == 0
     with pytest.raises(ValueError, match="consumer_vram_gb"):
         enable_fast_full_ft(
             m, use_liger=False, consumer_vram_gb=16.0, check_host_ram=False, step_in_backward=True

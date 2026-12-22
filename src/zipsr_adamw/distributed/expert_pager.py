@@ -43,6 +43,7 @@ from ..kernels.triton_moe3d import (
     moe_expert_state_geometry,
 )
 from ..optim import ZipSRAdamW
+from ..runtime.host_dma import create_device_event
 from .cpu_offload import CPUOffloadZipSR, _state_dict_to_host
 from .moe_weight_hooks import ExpertLRUCache, attach_dual_paged_moe_hooks
 
@@ -596,7 +597,7 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         # Single coalesced H2D DMA burst for all active expert state tensors.
         with mod.stream(st_stream):
             d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
-            ev_h2d = mod.Event()
+            ev_h2d = create_device_event(dev)
             ev_h2d.record(st_stream)
         cur_stream.wait_event(ev_h2d)
 
@@ -629,12 +630,12 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         )
 
         # Single coalesced async D2H DMA burst; scatter back on slot reuse or flush_async().
-        ev_cmp = mod.Event()
+        ev_cmp = create_device_event(dev)
         ev_cmp.record(cur_stream)
         st_stream.wait_event(ev_cmp)
         with mod.stream(st_stream):
             h_slot.used_slice().copy_(d_slot.used_slice(), non_blocking=h_slot.is_pinned)
-            ev_d2h = mod.Event()
+            ev_d2h = create_device_event(dev)
             ev_d2h.record(st_stream)
         h_slot.event = ev_d2h
         d_slot.event = ev_d2h

@@ -1,0 +1,801 @@
+{
+  "family": "vla_robotics",
+  "module_promote_dtypes_true": [
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_decoder.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        16,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_encoder.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        16
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_head.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        37,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_in_proj.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_in_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        17
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_out_proj.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        17
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_out_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        17,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": true,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": "4bit",
+      "fp32_state": false,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_queries",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        8,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": true,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "encoder_robot_state_input_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        14
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "final_layer.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        17,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": true,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "odd_head.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32,
+        129
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "proprio_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        14
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "state_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        14
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": true,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "trunk.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        64,
+        64
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    }
+  ],
+  "module_row_v_int8_m": [
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_decoder.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        16,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_encoder.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32,
+        16
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_head.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        37,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_in_proj.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_in_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32,
+        17
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_out_proj.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        17
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_out_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        17,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": true,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": true,
+      "emb_state_mode": "row_v_int8_m",
+      "fp32_state": false,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_queries",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        8,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": true,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "encoder_robot_state_input_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32,
+        14
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "final_layer.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        17,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": true,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "odd_head.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32,
+        129
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "proprio_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32,
+        14
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "state_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32,
+        14
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": true,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "trunk.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        64,
+        64
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    }
+  ],
+  "named_params": [
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_decoder.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        16,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_encoder.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        16
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_head.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        37,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_in_proj.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_in_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        17
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_out_proj.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        17
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_out_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        17,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": true,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": "4bit",
+      "fp32_state": false,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "action_queries",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        8,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": true,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "encoder_robot_state_input_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        14
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "final_layer.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        17,
+        32
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": true,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "odd_head.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32,
+        129
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "proprio_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        14
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "state_proj.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32,
+        14
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": true,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "trunk.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        64,
+        64
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    }
+  ]
+}

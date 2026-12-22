@@ -703,6 +703,13 @@ class ZipsrEmb32StepController:
 
             if hasattr(self.optimizer, "_global_step"):
                 self.optimizer._global_step = int(getattr(self.optimizer, "_global_step", 0)) + 1
+            plugins = getattr(self.optimizer, "_plugins", None)
+            if plugins:
+                from .core.plugin import StepContext
+
+                s_ctx = StepContext(step=int(getattr(self.optimizer, "_global_step", 0)))
+                for _plugin in list(plugins.values()):
+                    _plugin.on_step_post(self.optimizer, s_ctx)
             mon_sib = (
                 self.monitor
                 if self.monitor is not None

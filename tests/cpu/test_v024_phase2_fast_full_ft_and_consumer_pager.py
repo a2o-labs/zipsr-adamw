@@ -233,28 +233,36 @@ def test_enable_fast_full_ft_full_bundle_and_detach() -> None:
     # Idempotent second detach.
     bundle.detach()
 
-    # Consumer-GPU paged branch inside enable_fast_full_ft (P0-4 rejects dead anchor/EMA combos).
+    # Wave 2 R2+R3: Consumer-GPU paged branch now composes cleanly with Anchor and EMA plugins.
+    paged_model_anc = _TinyLM(vocab=64, d=64, n_layers=2)
+    paged_anc_bundle = enable_fast_full_ft(
+        paged_model_anc,
+        lr=1e-4,
+        use_liger=False,
+        consumer_vram_gb=16.0,
+        check_host_ram=False,
+        pin_memory=False,
+        anchor_decay=0.05,
+    )
+    assert isinstance(paged_anc_bundle.optimizer, LayerPagedZipSR)
+    assert paged_anc_bundle.anchor is not None
+    paged_anc_bundle.detach()
+
+    paged_model_ema = _TinyLM(vocab=64, d=64, n_layers=2)
+    paged_ema_bundle = enable_fast_full_ft(
+        paged_model_ema,
+        lr=1e-4,
+        use_liger=False,
+        consumer_vram_gb=16.0,
+        check_host_ram=False,
+        pin_memory=False,
+        use_ema=True,
+    )
+    assert isinstance(paged_ema_bundle.optimizer, LayerPagedZipSR)
+    assert paged_ema_bundle.ema is not None
+    paged_ema_bundle.detach()
+
     paged_model = _TinyLM(vocab=64, d=64, n_layers=2)
-    with pytest.raises(ValueError, match="consumer_vram_gb"):
-        enable_fast_full_ft(
-            paged_model,
-            lr=1e-4,
-            use_liger=False,
-            consumer_vram_gb=16.0,
-            check_host_ram=False,
-            pin_memory=False,
-            anchor_decay=0.05,
-        )
-    with pytest.raises(ValueError, match="consumer_vram_gb"):
-        enable_fast_full_ft(
-            paged_model,
-            lr=1e-4,
-            use_liger=False,
-            consumer_vram_gb=16.0,
-            check_host_ram=False,
-            pin_memory=False,
-            use_ema=True,
-        )
     paged_bundle = enable_fast_full_ft(
         paged_model,
         lr=1e-4,

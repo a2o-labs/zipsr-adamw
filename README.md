@@ -31,9 +31,14 @@ Licensed under Apache-2.0 (`requires-python>=3.10`, core runtime dependency: `to
   - `chunked_linear_cross_entropy` (alias `chunked_lm_head_cross_entropy`) accepts `lm_head: nn.Module | torch.Tensor` and `chunk_size` / `chunk_tokens`.
   - Zero `.item()` host syncs, zero boolean indexing, and analytical softmax/softcap/z-loss backward accumulating weight gradients in-place via `addmm_` (`0` Dynamo graph breaks, compatible with `torch.compile(fullgraph=True)`).
   - Supports `shift_labels`, `n_items`, `label_smoothing`, `logit_softcapping`, `logit_scale_multiply`, `logit_scale_divide`, `z_loss`/`z_loss_weight`, adaptive `target_mb`, BF16-hidden + FP32-head alignment, and safe all-ignored wrapped-module fallback with a `requires_grad=True` anchor.
-- **Parameter grouping (`zipsr_adamw.grouping`)**:
+- **Parameter grouping (`zipsr_adamw.grouping`, `zipsr_adamw.core.grouping_policy`)**:
   - Exact dot-separated segment matching for `DEFAULT_EXEMPT_CAUTIOUS_PATTERNS` (`lm_head`, embeddings, `router`, `mlp.gate`, `gate`) so MoE `mlp.gate` is exempted while dense SwiGLU `mlp.gate_proj` remains masked.
   - Promotes `nn.Embedding`, norm layers, and direct positional/cls `nn.Parameter` attributes (`pos_embed`, `cls_token`) to FP32.
+  - Custom data-only architecture profiles register in `<= 5` lines:
+    ```python
+    from zipsr_adamw import ArchProfile, register_arch_profile
+    register_arch_profile(ArchProfile(name="my_arch", modality_fp32_tokens=("sensor_proj",)))
+    ```
 - **Distributed & framework integrations**:
   - `ZipSRState4Bit` (`TorchAOBaseTensor` when `torchao` is installed, else pure `torch.Tensor` subclass) with arbitrary same-numel `view`/`_unsafe_view`, `empty_like`, `new_empty`, `cat`, lossless block-128-aligned `dim=0` slicing, and explicit lossy dequant-slice-requant fallback for `dim!=0` (`Shard(1)` TP).
   - `DDPTransientFP32GradController` using `bucket.gradients()`, active-parameter tracking (keeping unused params `grad=None` with zero decay), CUDA async event recording/waiting, and missing-bucket rank-sync failure checks.

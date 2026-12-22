@@ -54,7 +54,11 @@ from ..core.runtime_meta import (
     set_logical_shape,
 )
 from ..kernels.triton_moe3d import launch_zipsr_moe3d_step, moe_expert_state_geometry
-from .cpu_offload import SLAB_ALIGNMENT_BYTES, safe_pin_memory
+from ..runtime.host_dma import (
+    SLAB_ALIGNMENT_BYTES,
+    allocate_aligned_host_tensor,
+    create_device_event,
+)
 
 
 def allocate_aligned_host_weight(
@@ -63,23 +67,14 @@ def allocate_aligned_host_weight(
     pin_memory: bool = True,
     target_device: torch.device | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Copy `param` into a 4096-byte aligned (pinned when possible) host tensor.
-
-    Returns `(aligned_view, raw_backing)` so callers keep `raw_backing` alive.
-    """
-    p_cpu = _unwrap_local(param).detach().to(device="cpu").contiguous()
-    elem_sz = int(p_cpu.element_size())
-    nbytes = int(p_cpu.numel() * elem_sz)
-    alloc_bytes = max(nbytes, 1) + SLAB_ALIGNMENT_BYTES
-    raw = torch.empty(alloc_bytes, dtype=torch.uint8, device="cpu")
-    if pin_memory and target_device is not None and target_device.type != "cpu":
-        raw = safe_pin_memory(raw, device=target_device, enabled=True)
-    off = (
-        SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)
-    ) % SLAB_ALIGNMENT_BYTES
-    aligned_view = raw[off : off + nbytes].view(p_cpu.dtype).view(p_cpu.shape)
-    aligned_view.copy_(p_cpu)
-    return aligned_view, raw
+    """Copy `param` into a 4096-byte aligned (pinned when possible) host tensor."""
+    return allocate_aligned_host_tensor(
+        param,
+        pin_memory=pin_memory,
+        target_device=target_device,
+        align_bytes=SLAB_ALIGNMENT_BYTES,
+        owner="moe_weight",
+    )
 
 
 class ExpertLRUCache:
@@ -282,7 +277,7 @@ def _fetch_active_weight_slice(
         cur_stream = mod.current_stream(target_device)
         with mod.stream(st_stream):
             d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
-            ev = mod.Event()
+            ev = create_device_event(target_device)
             ev.record(st_stream)
         cur_stream.wait_event(ev)
         return d_v.clone()
@@ -323,7 +318,7 @@ def _fetch_active_weight_slice(
             cur_stream = mod.current_stream(target_device)
             with mod.stream(st_stream):
                 d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
-                ev = mod.Event()
+                ev = create_device_event(target_device)
                 ev.record(st_stream)
             cur_stream.wait_event(ev)
             gathered = d_v.clone()

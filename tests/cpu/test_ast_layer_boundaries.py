@@ -246,3 +246,45 @@ def test_ast_zero_zipsr_attr_writes_and_zero_method_type() -> None:
     assert not violations, "Forbidden _zipsr_* attribute write(s) / MethodType:\n" + "\n".join(
         sorted(violations)
     )
+
+
+def test_ast_no_raw_pin_or_cuda_streams() -> None:
+    """Forbid raw `.pin_memory(`, `pin_memory=True` kwargs, and `.Stream(`/`.Event(` outside `runtime/host_dma.py`."""
+    allowlist = frozenset({"runtime/host_dma.py"})
+    violations: list[str] = []
+
+    for path in _iter_python_files(SRC_ROOT):
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        if rel in allowlist:
+            continue
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if isinstance(fn, ast.Attribute):
+                if fn.attr == "pin_memory":
+                    violations.append(f"{rel}:{node.lineno}: raw .pin_memory() call")
+                elif fn.attr in {"Stream", "Event"}:
+                    is_threading_event = (
+                        fn.attr == "Event"
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id == "threading"
+                    )
+                    if not is_threading_event:
+                        violations.append(
+                            f"{rel}:{node.lineno}: raw .{fn.attr}() call outside runtime/host_dma.py"
+                        )
+            for kw in node.keywords:
+                if (
+                    kw.arg == "pin_memory"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is True
+                ):
+                    violations.append(f"{rel}:{node.lineno}: raw pin_memory=True kwarg")
+
+    assert not violations, (
+        "Raw pinning / stream / event outside runtime/host_dma.py:\n"
+        + "\n".join(sorted(violations))
+    )

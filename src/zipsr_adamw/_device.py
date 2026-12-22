@@ -212,20 +212,26 @@ def pin_memory_supported(device: torch.device | str | None = None) -> bool:
     return False
 
 
+_PIN_PROVIDER: Any = None
+
+
+def _set_active_pin_provider(fn: Any) -> None:
+    global _PIN_PROVIDER
+    _PIN_PROVIDER = fn
+
+
 def safe_pin_memory(
     t: torch.Tensor,
     *,
     device: torch.device | str | None = None,
     enabled: bool = True,
 ) -> torch.Tensor:
-    """Pin CPU tensor `t` when supported for `device`, failing open to plain CPU tensor."""
+    """Delegate pinning to `runtime.host_dma` when registered (CPU-safe no-op otherwise)."""
     if not enabled or t.device.type != "cpu" or t.is_pinned():
         return t
+    prov = _PIN_PROVIDER
+    if prov is not None:
+        return prov(t, device=device, enabled=enabled)
     if not pin_memory_supported(device):
         return t
-    try:
-        if device is not None and torch.device(device).type == "xpu":
-            return t.pin_memory(device=torch.device(device))
-        return t.pin_memory()
-    except (RuntimeError, TypeError):
-        return t
+    return t

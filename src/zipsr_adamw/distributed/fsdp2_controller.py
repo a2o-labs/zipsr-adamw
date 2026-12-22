@@ -42,6 +42,7 @@ import torch.nn as nn
 from .._device import get_device_module, is_accelerator_tensor
 from .._dtensor import is_dtensor as _is_dtensor
 from .._dtensor import unwrap_local as _unwrap_local
+from ..runtime.host_dma import create_device_stream
 from .cpu_offload import CPUOffloadZipSR
 
 ClipMode = Literal["agc_row", "ema_norm", "per_param_norm", "none"]
@@ -525,7 +526,7 @@ class FSDP2StepInBackwardController:
         key = (device.type, idx)
         st = self._optim_streams.get(key)
         if st is None:
-            st = mod.Stream(device=device)
+            st = create_device_stream(device)
             self._optim_streams[key] = st
         return st
 

@@ -1,0 +1,411 @@
+{
+  "family": "conv1d_unet",
+  "module_promote_dtypes_true": [
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_depthwise.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        256,
+        1,
+        2
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_large.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        256,
+        256,
+        2
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_small.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        16
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_small.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        16,
+        16,
+        3
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "final_conv.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        256,
+        256,
+        2
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "mid_block.norm.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": true
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "mid_block.norm.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": true
+    }
+  ],
+  "module_row_v_int8_m": [
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_depthwise.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        256,
+        1,
+        2
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_large.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        256,
+        256,
+        2
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_small.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        16
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_small.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        16,
+        16,
+        3
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "final_conv.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        256,
+        256,
+        2
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "mid_block.norm.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": true
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "mid_block.norm.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        32
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": true
+    }
+  ],
+  "named_params": [
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_depthwise.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        256,
+        1,
+        2
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_large.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        256,
+        256,
+        2
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_small.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        16
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": false,
+      "group_kind": "quant",
+      "is_moe_grouped": false,
+      "name": "down_blocks.0.conv_small.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        16,
+        16,
+        3
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": true,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "final_conv.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.bfloat16",
+      "shape": [
+        256,
+        256,
+        2
+      ],
+      "weight_decay": 0.1,
+      "zipsr_emb": false,
+      "zipsr_norm": false
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "mid_block.norm.bias",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": true
+    },
+    {
+      "cast_to_bf16_candidate": false,
+      "cautious_exempt": false,
+      "emb_row_v_int8_m": false,
+      "emb_state_mode": null,
+      "fp32_state": true,
+      "group_kind": "fp32",
+      "is_moe_grouped": false,
+      "name": "mid_block.norm.weight",
+      "orig_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
+      "shape": [
+        32
+      ],
+      "weight_decay": 0.0,
+      "zipsr_emb": false,
+      "zipsr_norm": true
+    }
+  ]
+}

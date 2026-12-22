@@ -490,24 +490,33 @@ def test_redteam_v025_regressions() -> None:
     assert anc.skip_cold_experts is False
     anc.close()
 
-    # RT2-5 & RT2-6: preset fail-closed on step_in_backward=True and enable_fast_full_ft anchor_decay=None.
+    # RT2-5 & RT2-6: preset fail-closed on step_in_backward=True; Wave 2 enables fast_full_ft composition.
     m_small = nn.Sequential(nn.Linear(128, 128, bias=False))
     with pytest.raises(ValueError, match="step_in_backward"):
         build_zipsr_preset(m_small, "moe_agent_posttrain", step_in_backward=True)
-    with pytest.raises(ValueError, match="step_in_backward"):
-        enable_fast_full_ft(
-            m_small,
-            preset="moe_agent_posttrain",
-            use_liger=False,
-            step_in_backward=True,
-        )
-    with pytest.raises(ValueError, match="consumer_vram_gb"):
-        enable_fast_full_ft(
-            m_small,
-            preset="moe_agent_posttrain",
-            use_liger=False,
-            consumer_vram_gb=8.0,
-        )
+    b_sib = enable_fast_full_ft(
+        m_small,
+        preset="moe_agent_posttrain",
+        use_liger=False,
+        step_in_backward=True,
+        cast_2d_to_bf16=False,
+        use_triton=False,
+    )
+    assert b_sib.controller is not None and b_sib.anchor is not None
+    b_sib.detach()
+    b_paged = enable_fast_full_ft(
+        m_small,
+        preset="moe_agent_posttrain",
+        use_liger=False,
+        consumer_vram_gb=8.0,
+        layers=list(m_small),
+        check_host_ram=False,
+        pin_memory=False,
+        demote_to_bf16=False,
+        use_triton=False,
+    )
+    assert b_paged.anchor is not None
+    b_paged.detach()
     b_fft = enable_fast_full_ft(
         m_small,
         preset="moe_agent_posttrain",

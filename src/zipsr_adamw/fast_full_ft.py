@@ -40,9 +40,10 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from ._device import get_device_module, safe_pin_memory
+from ._device import get_device_module
 from .core.runtime_meta import get_host_weight, get_layer_pager
 from .distributed.layer_pager import LayerPagedZipSR
+from .runtime.host_dma import create_device_event, create_device_stream, safe_pin_memory
 from .runtime.presets import build_zipsr_preset
 
 PackingBackend = Literal["flash_varlen", "flex_attention", "sdpa", "none"]
@@ -163,7 +164,7 @@ def activation_offload_context(
         key = (dev.type, idx)
         st = streams.get(key)
         if st is None:
-            st = mod.Stream(device=dev)
+            st = create_device_stream(dev)
             streams[key] = st
         return st
 
@@ -199,8 +200,8 @@ def activation_offload_context(
                 host_buf = safe_pin_memory(host_buf, device=orig_device)
             copy_stream = _get_stream(orig_device)
             compute_stream = mod.current_stream(device=orig_device)
-            ev_ready = mod.Event()
-            ev_d2h = mod.Event()
+            ev_ready = create_device_event(orig_device)
+            ev_d2h = create_device_event(orig_device)
             ev_ready.record(compute_stream)
             # Keep allocator alive while copy_stream reads detached tensor (P0-7/RT2-03).
             detached.record_stream(copy_stream)
@@ -225,8 +226,8 @@ def activation_offload_context(
             mod = get_device_module(orig_device)
             copy_stream = _get_stream(orig_device)
             compute_stream = mod.current_stream(device=orig_device)
-            ev_alloc = mod.Event()
-            ev_h2d = mod.Event()
+            ev_alloc = create_device_event(orig_device)
+            ev_h2d = create_device_event(orig_device)
             dev_buf = torch.empty(host_buf.shape, dtype=orig_dtype, device=orig_device)
             # Synchronize allocation on compute_stream before copy_stream writes into dev_buf (P0-7).
             ev_alloc.record(compute_stream)
@@ -402,18 +403,6 @@ def enable_fast_full_ft(
     optimizer: Any
 
     if consumer_vram_gb is not None:
-        # P0-4 (RT1-01/RT2-01/RT2-02): fail closed on dead paged combinations.
-        if want_anchor:
-            raise ValueError(
-                "consumer_vram_gb cannot be combined with anchor_decay > 0 or anchor_kwargs; "
-                "LayerPagedZipSR replaces 2D trunk weights with (0,) sentinels and does not call "
-                "base_optimizer.step()."
-            )
-        if merged_ema_kwargs is not None:
-            raise ValueError(
-                "consumer_vram_gb cannot be combined with use_ema=True or ema_kwargs; "
-                "HostPolyakEMA cannot snapshot (0,) paged parameter sentinels."
-            )
         if step_in_backward:
             raise ValueError(
                 "consumer_vram_gb cannot be combined with step_in_backward=True; "
@@ -435,6 +424,17 @@ def enable_fast_full_ft(
             **paged_kwargs,
         )
         optimizer = paged_opt
+        # Wave 2 R2+R3: Anchor and EMA compose cleanly with LayerPagedZipSR via ZipSRPlugin.
+        if want_anchor:
+            from .anchor import HostAnchorW0
+
+            anchor_obj = HostAnchorW0(model, **merged_anchor_kwargs)
+            paged_opt.base_optimizer.register_plugin(anchor_obj)
+        if merged_ema_kwargs is not None:
+            from .ema import HostPolyakEMA
+
+            ema_obj = HostPolyakEMA(model, **merged_ema_kwargs)
+            paged_opt.base_optimizer.register_plugin(ema_obj)
         # RT2-09: device-only resident bytes + max single-layer bytes * prefetch_depth.
         report = paged_opt.report_host_vs_device_bytes()
         max_layer_bytes = 0
@@ -450,12 +450,8 @@ def enable_fast_full_ft(
             int(report["device_resident_bytes"]) + max_layer_bytes * paged_opt.prefetch_depth
         ) / float(1024**3)
     else:
-        # P0-4 (RT1-06): fail closed when step_in_backward=True would skip step_post_hook anchors.
-        if step_in_backward and want_anchor:
-            raise ValueError(
-                "step_in_backward=True cannot be combined with anchor_decay > 0 or anchor_kwargs; "
-                "step-in-backward skips optimizer step_post_hooks so HostAnchorW0 would never fire."
-            )
+        # Wave 2 R2+R3: step_in_backward + anchor composes cleanly via ZipSRPlugin on controller.step().
+        bundle_enable_anchor = False if (step_in_backward and want_anchor) else enable_anchor_arg
         bundle = build_zipsr_preset(
             model,
             preset,
@@ -463,9 +459,11 @@ def enable_fast_full_ft(
             step_in_backward=step_in_backward,
             enable_ema=bool(merged_ema_kwargs is not None),
             ema_kwargs=merged_ema_kwargs,
-            enable_anchor=enable_anchor_arg,
+            enable_anchor=bundle_enable_anchor,
             anchor_kwargs=(
-                merged_anchor_kwargs if (want_anchor and merged_anchor_kwargs) else None
+                merged_anchor_kwargs
+                if (want_anchor and not step_in_backward and merged_anchor_kwargs)
+                else None
             ),
             **kwargs,
         )
@@ -473,6 +471,11 @@ def enable_fast_full_ft(
         controller = bundle.controller
         anchor_obj = bundle.anchor
         ema_obj = bundle.ema
+        if step_in_backward and want_anchor:
+            from .anchor import HostAnchorW0
+
+            anchor_obj = HostAnchorW0(model, **merged_anchor_kwargs)
+            optimizer.register_plugin(anchor_obj)
         if merged_ema_kwargs is not None and ema_obj is None:
             from .ema import HostPolyakEMA
 

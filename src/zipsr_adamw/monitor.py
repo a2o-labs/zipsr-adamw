@@ -30,13 +30,14 @@ from typing import Any
 
 import torch
 
-from ._device import get_device_module, safe_pin_memory
+from ._device import get_device_module
 from .core.plugin import (
     ParamStepStats,
     StepContext,
     get_active_monitor_provider,
     set_active_monitor_provider,
 )
+from .runtime.host_dma import create_device_event, safe_pin_memory
 
 MONITOR_NUM_METRICS: int = 8
 
@@ -597,7 +598,7 @@ class ZipSRMonitor:
             self._host_ring.copy_(self.ring, non_blocking=can_nb)
             self._host_counts.copy_(self.counts, non_blocking=can_nb)
             self._host_step_ids.copy_(self.step_ids, non_blocking=can_nb)
-            ev = mod.Event()
+            ev = create_device_event(self.device)
             ev.record(mod.current_stream(self.device))
             if can_nb:
                 self._pending_event = ev

@@ -35,15 +35,15 @@ import warnings
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
-from .._device import get_device_module, safe_pin_memory
+from .._device import get_device_module
 from .._dtensor import unwrap_local as _unwrap_local
+from ..core.plugin import StepContext
 from ..core.runtime_meta import (
     clear_host_weight,
     clear_layer_pager,
@@ -56,9 +56,14 @@ from ..core.state_subclass import ZipSRState4Bit
 from ..grouping import split_zipsr_param_groups
 from ..optim import ZipSRAdamW
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL
+from ..runtime.host_dma import PinnedSlabArena as _AlignedSlabPool
+from ..runtime.host_dma import allocate_aligned_host_tensor as _allocate_aligned_host_tensor
+from ..runtime.host_dma import (
+    create_device_event,
+    create_device_stream,
+)
+from ..runtime.host_dma import read_proc_mem_available_bytes as _read_proc_mem_available_bytes
 from .cpu_offload import (
-    SLAB_ALIGNMENT_BYTES,
-    _AlignedSlabPool,
     _state_dict_to_device,
     _state_dict_to_host,
     _tensor_bytes_and_pinned,
@@ -68,24 +73,6 @@ from .moe_weight_hooks import _get_param_by_path, _is_inside_checkpoint_forward
 _MEGATRAIN_FP32_BPP: float = 12.0  # 4.0 FP32 master + 4.0 m + 4.0 v
 _ZIPSR_TRUNK_BPP: float = 3.0625  # 2.0 BF16 SR weight + 1.0625 NF4/Dyn4 state
 _HOST_RAM_GUARD_FRACTION: float = 0.85
-
-
-def _read_proc_mem_available_bytes(meminfo_path: str = "/proc/meminfo") -> int | None:
-    """Parse `MemAvailable:` (in kB) from Linux `/proc/meminfo`, returning bytes or `None`."""
-    path = Path(meminfo_path)
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    for line in text.splitlines():
-        if line.startswith("MemAvailable:"):
-            parts = line.split()
-            if len(parts) >= 3 and parts[2] == "kB":
-                try:
-                    return int(parts[1]) * 1024
-                except ValueError:
-                    return None
-    return None
 
 
 def estimate_megatrain_vs_zipsr_host_ram(
@@ -144,30 +131,6 @@ def estimate_megatrain_vs_zipsr_host_ram(
         "max_params_b_megatrain": max_params_b_megatrain,
         "max_params_b_zipsr": max_params_b_zipsr,
     }
-
-
-def _allocate_aligned_host_tensor(
-    src: torch.Tensor,
-    *,
-    dtype: torch.dtype,
-    pin_memory: bool,
-    target_device: torch.device | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Copy `src` into a 4096-byte aligned host tensor (pinned when targeting an accelerator)."""
-    src_cpu = _unwrap_local(src).detach().to(device="cpu", dtype=dtype).contiguous()
-    elem_sz = int(src_cpu.element_size())
-    nbytes = int(src_cpu.numel() * elem_sz)
-    alloc_bytes = max(nbytes, 1) + SLAB_ALIGNMENT_BYTES
-    raw = torch.empty(alloc_bytes, dtype=torch.uint8, device="cpu")
-    is_accel = target_device is not None and target_device.type in ("cuda", "xpu")
-    if pin_memory and is_accel:
-        raw = safe_pin_memory(raw, device=target_device, enabled=True)
-    off = (
-        SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)
-    ) % SLAB_ALIGNMENT_BYTES
-    aligned_view = raw[off : off + nbytes].view(src_cpu.dtype).view(src_cpu.shape)
-    aligned_view.copy_(src_cpu)
-    return aligned_view, raw
 
 
 def _dedup_layers(layers: Sequence[nn.Module]) -> list[nn.Module]:
@@ -637,7 +600,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         key = (device.type, idx)
         streams = self._copy_streams.get(key)
         if streams is None:
-            streams = [mod.Stream(device=device) for _ in range(max(2, self.prefetch_depth))]
+            streams = [create_device_stream(device) for _ in range(max(2, self.prefetch_depth))]
             self._copy_streams[key] = streams
         return streams
 
@@ -713,7 +676,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             cur_stream = mod.current_stream(target_dev)
             with mod.stream(st_stream):
                 d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
-                ev = mod.Event()
+                ev = create_device_event(target_dev, device_mod=mod)
                 ev.record(st_stream)
             # Track H2D event on host slab slot so acquire_slot waits before reuse (P0-8/RT2-05).
             h_slot.event = ev
@@ -722,7 +685,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             w_out = (
                 d_v.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else d_v.clone()
             )
-            ev_use = mod.Event()
+            ev_use = create_device_event(target_dev, device_mod=mod)
             ev_use.record(cur_stream)
             d_slot.event = ev_use
         if grad_enabled_outer and is_recompute:
@@ -1129,7 +1092,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 dev_st = _state_dict_to_device(host_st, target_dev, capturable=capturable)
                 d_w = hw.to(device=target_dev, non_blocking=True)
                 d_g = g_host.to(device=target_dev, non_blocking=True)
-                ev_h2d = mod.Event()
+                ev_h2d = create_device_event(target_dev, device_mod=mod)
                 ev_h2d.record(s0)
             cur_stream.wait_event(ev_h2d)
             self.base_optimizer.state[d_w] = dev_st
@@ -1137,7 +1100,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 self.base_optimizer._step_one_param(
                     d_w, group, local_idx, global_idx, grad_override=d_g, lr_scale=lr_sc_dev
                 )
-                ev_cmp = mod.Event()
+                ev_cmp = create_device_event(target_dev, device_mod=mod)
                 ev_cmp.record(cur_stream)
                 s0.wait_event(ev_cmp)
                 with mod.stream(s0):
@@ -1147,7 +1110,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                         target_device=target_dev,
                     )
                     hw_tmp = d_w.detach().to(device="cpu").clone()
-                    ev_d2h = mod.Event()
+                    ev_d2h = create_device_event(target_dev, device_mod=mod)
                     ev_d2h.record(s0)
                 ev_d2h.synchronize()
                 hw.copy_(hw_tmp)
@@ -1198,7 +1161,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         cur_stream = mod.current_stream(target_dev)
         with mod.stream(st_stream):
             d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
-            ev_h2d = mod.Event()
+            ev_h2d = create_device_event(target_dev, device_mod=mod)
             ev_h2d.record(st_stream)
         cur_stream.wait_event(ev_h2d)
 
@@ -1216,12 +1179,12 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 grad_override=d_g,
                 lr_scale=lr_sc_dev,
             )
-            ev_cmp = mod.Event()
+            ev_cmp = create_device_event(target_dev, device_mod=mod)
             ev_cmp.record(cur_stream)
             st_stream.wait_event(ev_cmp)
             with mod.stream(st_stream):
                 h_slot.used_slice().copy_(d_slot.used_slice(), non_blocking=h_slot.is_pinned)
-                ev_d2h = mod.Event()
+                ev_d2h = create_device_event(target_dev, device_mod=mod)
                 ev_d2h.record(st_stream)
             ev_d2h.synchronize()
             self.bytes_transferred_d2h += int(h_slot.cursor)
@@ -1359,6 +1322,17 @@ class LayerPagedZipSR(torch.optim.Optimizer):
 
         # Drop any leftover staged grads (e.g. from an earlier `torch.autograd.grad(y.sum(), x)`).
         self._clear_transient_state(clear_pending=True)
+        plugins = getattr(self.base_optimizer, "_plugins", None)
+        if plugins:
+            self.base_optimizer._global_step = (
+                int(getattr(self.base_optimizer, "_global_step", 0)) + 1
+            )
+            step_ctx = StepContext(
+                step=int(self.base_optimizer._global_step),
+                loss=float(loss) if isinstance(loss, (int, float)) else None,
+            )
+            for _plugin in list(plugins.values()):
+                _plugin.on_step_post(self, step_ctx)
         return loss
 
     def state_dict(self) -> dict[str, Any]:

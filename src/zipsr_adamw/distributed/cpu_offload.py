@@ -29,7 +29,6 @@ Aligns with ROCm/CUDA/XPU-safe pinned host offload semantics:
 
 from __future__ import annotations
 
-import math
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -39,313 +38,19 @@ import torch
 from .._device import (
     get_device_module,
     is_accelerator_tensor,
-    safe_pin_memory,
     wrap_host_tensor_for_dtensor,
 )
 from .._dtensor import unwrap_local as _unwrap_local
 from ..core.state_subclass import ZipSRState4Bit
 from ..optim import ZipSRAdamW
-
-SLAB_ALIGNMENT_BYTES: int = 4096
-
-_DTYPE_ITEMSIZE: dict[torch.dtype, int] = {
-    torch.uint8: 1,
-    torch.int8: 1,
-    torch.bool: 1,
-    torch.int16: 2,
-    torch.float16: 2,
-    torch.bfloat16: 2,
-    torch.int32: 4,
-    torch.float32: 4,
-    torch.int64: 8,
-    torch.float64: 8,
-}
-
-
-def _dtype_size(dtype: torch.dtype) -> int:
-    sz = _DTYPE_ITEMSIZE.get(dtype)
-    if sz is not None:
-        return sz
-    return int(torch.empty((), dtype=dtype).element_size())
-
-
-def _align_up(n: int, align: int) -> int:
-    if align <= 1:
-        return int(n)
-    return ((int(n) + align - 1) // align) * align
-
-
-class _AlignedSlabSlot:
-    """One 4096-byte aligned contiguous `uint8` staging slab with bump-allocated typed views."""
-
-    def __init__(
-        self,
-        cap_bytes: int,
-        device: torch.device,
-        *,
-        pin_memory: bool = False,
-        pin_target_device: torch.device | None = None,
-    ) -> None:
-        req = max(int(cap_bytes), SLAB_ALIGNMENT_BYTES)
-        raw = torch.empty(req + SLAB_ALIGNMENT_BYTES, dtype=torch.uint8, device=device)
-        if device.type == "cpu" and pin_memory:
-            # Pin BEFORE computing alignment slice so data_ptr() reflects the pinned allocation.
-            raw = safe_pin_memory(raw, device=pin_target_device, enabled=True)
-        offset = (
-            SLAB_ALIGNMENT_BYTES - (int(raw.data_ptr()) % SLAB_ALIGNMENT_BYTES)
-        ) % SLAB_ALIGNMENT_BYTES
-        self.raw: torch.Tensor = raw
-        self.buf: torch.Tensor = raw[offset : offset + req]
-        self.cap_bytes: int = req
-        self.device: torch.device = device
-        self.cursor: int = 0
-        self.event: Any = None
-        self.pending_callbacks: list[Callable[[], None]] = []
-
-    @property
-    def alloc_bytes(self) -> int:
-        return int(self.raw.numel())
-
-    @property
-    def is_pinned(self) -> bool:
-        return self.device.type == "cpu" and bool(self.raw.is_pinned())
-
-    def reset(self) -> None:
-        self.cursor = 0
-
-    def wait_and_drain(self) -> None:
-        if self.event is not None:
-            ev = self.event
-            self.event = None
-            ev.synchronize()
-        if self.pending_callbacks:
-            cbs = self.pending_callbacks
-            self.pending_callbacks = []
-            for cb in cbs:
-                cb()
-
-    def view(
-        self,
-        dtype: torch.dtype,
-        shape: tuple[int, ...] | torch.Size,
-        *,
-        align: int = 256,
-    ) -> torch.Tensor:
-        """Allocate a contiguous typed tensor view from the slab at an aligned byte offset."""
-        sh = tuple(int(s) for s in shape)
-        numel = math.prod(sh) if sh else 1
-        elem_sz = _dtype_size(dtype)
-        eff_align = max(int(align), elem_sz)
-        off = _align_up(self.cursor, eff_align)
-        nbytes = numel * elem_sz
-        if off + nbytes > self.cap_bytes:
-            raise BufferError(
-                f"Aligned slab overflow: need {off + nbytes} B (off={off}, nbytes={nbytes}) "
-                f"exceeds cap_bytes={self.cap_bytes}"
-            )
-        self.cursor = off + nbytes
-        if nbytes == 0:
-            return torch.empty(sh, dtype=dtype, device=self.device)
-        return self.buf[off : off + nbytes].view(dtype).reshape(sh)
-
-    alloc_view = view
-
-    def used_slice(self) -> torch.Tensor:
-        return self.buf[: self.cursor]
-
-
-class _AlignedSlabPool:
-    """Reusable ring-buffered pool of 4096-byte aligned host/device contiguous staging slabs."""
-
-    def __init__(self, *, prefetch_depth: int = 2) -> None:
-        self.n_slots: int = max(2, int(prefetch_depth))
-        self._rings: dict[
-            tuple[str, int], list[tuple[_AlignedSlabSlot, _AlignedSlabSlot | None]]
-        ] = {}
-        self._next_idx: dict[tuple[str, int], int] = {}
-
-    @staticmethod
-    def _dev_key(device: torch.device) -> tuple[str, int]:
-        if device.type == "cpu":
-            return ("cpu", -1)
-        if device.index is not None:
-            return (device.type, int(device.index))
-        mod = get_device_module(device)
-        return (device.type, int(mod.current_device()))
-
-    @staticmethod
-    def estimate_packed_bytes(
-        specs: Iterable[tuple[torch.dtype, tuple[int, ...] | torch.Size]],
-        *,
-        align: int = 256,
-    ) -> int:
-        total = 0
-        for dtype, shape in specs:
-            sh = tuple(int(s) for s in shape)
-            numel = math.prod(sh) if sh else 1
-            elem_sz = _dtype_size(dtype)
-            eff_align = max(int(align), elem_sz)
-            total = _align_up(total, eff_align) + numel * elem_sz
-        return _align_up(total, SLAB_ALIGNMENT_BYTES)
-
-    def _ensure_ring(
-        self,
-        device: torch.device,
-        min_bytes: int,
-        *,
-        need_device: bool,
-        use_pin_memory: bool,
-        pinned_slots: set[int] | None = None,
-    ) -> tuple[tuple[str, int], list[tuple[_AlignedSlabSlot, _AlignedSlabSlot | None]]]:
-        key = self._dev_key(device)
-        ring = self._rings.get(key)
-        req = _align_up(max(int(min_bytes), SLAB_ALIGNMENT_BYTES), SLAB_ALIGNMENT_BYTES)
-        pin_target = device if device.type != "cpu" else None
-        if ring is None:
-            ring = []
-            for _ in range(self.n_slots):
-                h_slot = _AlignedSlabSlot(
-                    req,
-                    torch.device("cpu"),
-                    pin_memory=use_pin_memory,
-                    pin_target_device=pin_target,
-                )
-                d_slot = (
-                    _AlignedSlabSlot(req, device)
-                    if (need_device and device.type != "cpu")
-                    else None
-                )
-                ring.append((h_slot, d_slot))
-            self._rings[key] = ring
-            self._next_idx[key] = 0
-            return key, ring
-        protected = pinned_slots or set()
-        for idx, (h_slot, d_slot) in enumerate(ring):
-            if idx in protected:
-                # Never reallocate or orphan a slot currently held by an unconsumed prefetch!
-                continue
-            need_h = h_slot.cap_bytes < req
-            need_d = (
-                need_device and device.type != "cpu" and (d_slot is None or d_slot.cap_bytes < req)
-            )
-            if need_h or need_d:
-                h_slot.wait_and_drain()
-                if d_slot is not None:
-                    d_slot.wait_and_drain()
-                new_cap = max(req, h_slot.cap_bytes, d_slot.cap_bytes if d_slot is not None else 0)
-                if need_h:
-                    h_slot = _AlignedSlabSlot(
-                        new_cap,
-                        torch.device("cpu"),
-                        pin_memory=use_pin_memory,
-                        pin_target_device=pin_target,
-                    )
-                if need_d:
-                    d_slot = _AlignedSlabSlot(new_cap, device)
-                ring[idx] = (h_slot, d_slot)
-        return key, ring
-
-    def acquire_slot(
-        self,
-        device: torch.device,
-        min_bytes: int,
-        *,
-        slot_idx: int | None = None,
-        need_device: bool = True,
-        use_pin_memory: bool = True,
-        pinned_slots: set[int] | None = None,
-    ) -> tuple[int, _AlignedSlabSlot, _AlignedSlabSlot | None]:
-        protected = pinned_slots or set()
-        key, ring = self._ensure_ring(
-            device,
-            min_bytes,
-            need_device=need_device,
-            use_pin_memory=use_pin_memory,
-            pinned_slots=protected,
-        )
-        n_ring = len(ring)
-        chosen: int | None = None
-        if slot_idx is None:
-            start = self._next_idx[key] % n_ring
-            for off in range(n_ring):
-                cand = (start + off) % n_ring
-                if cand not in protected:
-                    chosen = cand
-                    self._next_idx[key] = (cand + 1) % n_ring
-                    break
-        else:
-            cand0 = int(slot_idx) % n_ring
-            if cand0 not in protected:
-                chosen = cand0
-            else:
-                for off in range(1, n_ring):
-                    cand = (cand0 + off) % n_ring
-                    if cand not in protected:
-                        chosen = cand
-                        break
-        if chosen is None:
-            # Every existing slot is pinned by an in-flight prefetch -> grow ring with a fresh slot.
-            req = _align_up(max(int(min_bytes), SLAB_ALIGNMENT_BYTES), SLAB_ALIGNMENT_BYTES)
-            pin_target = device if device.type != "cpu" else None
-            h_new = _AlignedSlabSlot(
-                req, torch.device("cpu"), pin_memory=use_pin_memory, pin_target_device=pin_target
-            )
-            d_new = (
-                _AlignedSlabSlot(req, device) if (need_device and device.type != "cpu") else None
-            )
-            chosen = len(ring)
-            ring.append((h_new, d_new))
-            self._next_idx[key] = (chosen + 1) % len(ring)
-        idx = chosen
-        h_slot, d_slot = ring[idx]
-        # Wait only when reusing this ring slot (no global per-parameter sync).
-        h_slot.wait_and_drain()
-        if d_slot is not None:
-            d_slot.wait_and_drain()
-        h_slot.reset()
-        if d_slot is not None:
-            d_slot.reset()
-        return idx, h_slot, d_slot
-
-    def get_slot(
-        self, device: torch.device, slot_idx: int
-    ) -> tuple[_AlignedSlabSlot, _AlignedSlabSlot | None] | None:
-        key = self._dev_key(device)
-        ring = self._rings.get(key)
-        if ring is None:
-            return None
-        return ring[int(slot_idx) % len(ring)]
-
-    def flush_async(self) -> None:
-        for ring in self._rings.values():
-            for h_slot, d_slot in ring:
-                h_slot.wait_and_drain()
-                if d_slot is not None:
-                    d_slot.wait_and_drain()
-
-    def host_bytes(self) -> int:
-        return sum(h_slot.alloc_bytes for ring in self._rings.values() for h_slot, _d_slot in ring)
-
-    def pinned_host_bytes(self) -> int:
-        return sum(
-            h_slot.alloc_bytes
-            for ring in self._rings.values()
-            for h_slot, _d_slot in ring
-            if h_slot.is_pinned
-        )
-
-    def device_bytes(self) -> int:
-        return sum(
-            d_slot.alloc_bytes
-            for ring in self._rings.values()
-            for _h_slot, d_slot in ring
-            if d_slot is not None
-        )
-
-    def clear(self) -> None:
-        self.flush_async()
-        self._rings.clear()
-        self._next_idx.clear()
+from ..runtime.host_dma import SLAB_ALIGNMENT_BYTES as SLAB_ALIGNMENT_BYTES
+from ..runtime.host_dma import PinnedSlabArena as _AlignedSlabPool
+from ..runtime.host_dma import SlabSlot as _AlignedSlabSlot
+from ..runtime.host_dma import (
+    create_device_event,
+    create_device_stream,
+    safe_pin_memory,
+)
 
 
 def _pin_if_possible(
@@ -648,7 +353,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         streams = self._copy_streams.get(key)
         n_streams = max(2, self.prefetch_depth)
         if streams is None:
-            streams = [mod.Stream(device=device) for _ in range(n_streams)]
+            streams = [create_device_stream(device) for _ in range(n_streams)]
             self._copy_streams[key] = streams
         return streams
 
@@ -811,7 +516,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         st_stream = streams[s_idx % len(streams)]
         with mod.stream(st_stream):
             d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
-            ev_h2d = mod.Event()
+            ev_h2d = create_device_event(dev)
             ev_h2d.record(st_stream)
         self._prefetched_params[pid] = (dev, s_idx, host_st, dev_st, (ev_h2d, transfers))
         return True
@@ -895,7 +600,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
                     s0 = streams[0]
                     with mod.stream(s0):
                         dev_st = _state_dict_to_device(host_st, p_dev, capturable=capturable)
-                        ev_h2d = mod.Event()
+                        ev_h2d = create_device_event(p_dev)
                         ev_h2d.record(s0)
                     cur_stream.wait_event(ev_h2d)
                     self.base_optimizer.state[p] = dev_st
@@ -903,7 +608,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
                         self.base_optimizer._step_one_param(
                             p, group, local_idx, global_idx, grad_override=g_ovr, lr_scale=lr_sc
                         )
-                        ev_cmp = mod.Event()
+                        ev_cmp = create_device_event(p_dev)
                         ev_cmp.record(cur_stream)
                         s0.wait_event(ev_cmp)
                         with mod.stream(s0):
@@ -914,7 +619,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
                                 target_device=p_dev,
                                 ref_param=p,
                             )
-                            ev_d2h = mod.Event()
+                            ev_d2h = create_device_event(p_dev)
                             ev_d2h.record(s0)
                         ev_d2h.synchronize()
                     finally:
@@ -926,7 +631,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
                 st_stream = streams[s_idx % len(streams)]
                 with mod.stream(st_stream):
                     d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
-                    ev_h2d = mod.Event()
+                    ev_h2d = create_device_event(p_dev)
                     ev_h2d.record(st_stream)
                 cur_stream.wait_event(ev_h2d)
 
@@ -941,12 +646,12 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
                     for k, v in dev_st.items()
                     if k not in ("step",) and k not in {tk for tk, _th, _hv, _dv in transfers}
                 }
-                ev_cmp = mod.Event()
+                ev_cmp = create_device_event(p_dev)
                 ev_cmp.record(cur_stream)
                 st_stream.wait_event(ev_cmp)
                 with mod.stream(st_stream):
                     h_slot.used_slice().copy_(d_slot.used_slice(), non_blocking=h_slot.is_pinned)
-                    ev_d2h = mod.Event()
+                    ev_d2h = create_device_event(p_dev)
                     ev_d2h.record(st_stream)
                 h_slot.event = ev_d2h
                 d_slot.event = ev_d2h
