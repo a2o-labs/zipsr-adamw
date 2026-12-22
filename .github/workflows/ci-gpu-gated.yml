@@ -64,7 +64,8 @@ jobs:
 
       - name: Install package and run CUDA GPU tests
         run: |
-          python3 -m pip install -e ".[dev]"
+          python3 -m pip install --no-cache-dir --require-hashes --no-deps -r .github/requirements/gpu-test.txt
+          python3 -m pip install --no-deps -e .
           pytest tests/gpu/ -v -rs --junitxml=gpu-cuda-junit.xml
 
       - name: Upload CUDA JUnit XML
@@ -112,7 +113,7 @@ jobs:
       - name: Install without overriding bundled ROCm Triton and run GPU tests
         run: |
           # NEVER install `zipsr-adamw[triton]` on ROCm; reuse pre-installed pytorch-triton-rocm.
-          python3 -m pip install "pytest>=8.0"
+          python3 -m pip install --no-cache-dir --require-hashes --no-deps -r .github/requirements/gpu-test.txt
           python3 -m pip install --no-deps -e .
           pytest tests/gpu/ -v -rs --junitxml=gpu-rocm-junit.xml
 

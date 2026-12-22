@@ -107,8 +107,8 @@ GHA_INTEGRATION_ID = 15368
 
 required_checks = [
     {"context": "lint-and-type", "integration_id": GHA_INTEGRATION_ID},
-    {"context": "cpu-tests (py310-torch24)", "integration_id": GHA_INTEGRATION_ID},
-    {"context": "cpu-tests (py313-torch25)", "integration_id": GHA_INTEGRATION_ID},
+    {"context": "cpu-tests (py310-torch24-core)", "integration_id": GHA_INTEGRATION_ID},
+    {"context": "cpu-tests (py310-torch29)", "integration_id": GHA_INTEGRATION_ID},
     {"context": "cpu-tests (py311-latest)", "integration_id": GHA_INTEGRATION_ID},
     {"context": "cpu-tests (py313-latest)", "integration_id": GHA_INTEGRATION_ID},
     {"context": "package-smoke", "integration_id": GHA_INTEGRATION_ID},
@@ -126,7 +126,7 @@ if mode == "solo-maintainer":
     main_bypass = [
         {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request"}
     ]
-    require_last_push = False
+    require_last_push = True
 else:
     main_bypass = []
     require_last_push = True

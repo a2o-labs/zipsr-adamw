@@ -12,7 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-python3 -m pip install --no-deps --no-build-isolation .
+WHEEL_DIR="$(mktemp -d)"
+python3 -m pip wheel --no-deps --no-build-isolation -w "${WHEEL_DIR}" .
+python3 -m pip install --no-deps "${WHEEL_DIR}"/*.whl
+rm -rf "${WHEEL_DIR}"
 cp fuzz/fuzz_schema.py "$OUT/fuzz_schema.py"
 chmod +x "$OUT/fuzz_schema.py"
 compile_python_fuzzer "$OUT/fuzz_schema.py"

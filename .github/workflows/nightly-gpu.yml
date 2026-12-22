@@ -41,16 +41,10 @@ jobs:
           restore-keys: |
             nightly-124m-baseline-${{ matrix.backend }}-
 
-      - name: Install package
-        env:
-          BACKEND: ${{ matrix.backend }}
+      - name: Install hash-pinned pytest and editable package
         run: |
-          if [ "${BACKEND}" = "rocm" ]; then
-            python3 -m pip install "pytest>=8.0"
-            python3 -m pip install --no-deps -e .
-          else
-            python3 -m pip install -e ".[dev]"
-          fi
+          python3 -m pip install --no-cache-dir --require-hashes --no-deps -r .github/requirements/gpu-test.txt
+          python3 -m pip install --no-deps -e .
 
       - name: Run GPU test suite
         run: pytest tests/gpu/ -v -rs
