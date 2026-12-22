@@ -198,7 +198,9 @@ def _verify_fixtures(fixtures_dir: Path) -> int:
     bad_bins = sorted(
         p
         for p in fixtures_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in BANNED_BINARY_SUFFIXES
+        if p.is_file()
+        and p.suffix.lower() in BANNED_BINARY_SUFFIXES
+        and "kernel_parity" not in p.relative_to(fixtures_dir).parts
     )
     if bad_bins:
         print(

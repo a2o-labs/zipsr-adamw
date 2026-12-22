@@ -71,8 +71,7 @@ def _pack_state_dict_for_safetensors(sd: dict[str, Any]) -> dict[str, Any]:
     if not pgs:
         return out
     meta = out.pop("zipsr_meta", None)
-    if meta is not None:
-        pgs[0][_META_JSON_KEY] = json.dumps(meta, sort_keys=True)
+    packed_meta: dict[str, Any] = copy.deepcopy(meta) if isinstance(meta, dict) else {}
 
     tuple_keys_map: dict[str, list[str]] = {}
     scalar_keys_map: dict[str, list[str]] = {}
@@ -123,12 +122,16 @@ def _pack_state_dict_for_safetensors(sd: dict[str, Any]) -> dict[str, Any]:
             float_keys_map[pid_key] = f_keys
         new_state[pid] = st_out
 
+    # Fold dynamic key maps inside the always-present `_zipsr_meta_json` envelope so
+    # strict recursive key checks (e.g. LeRobot's deserialize_json_into_object) see
+    # identical `param_groups` keys before and after `step()`.
     if tuple_keys_map:
-        pgs[0][_TUPLE_KEYS_KEY] = tuple_keys_map
+        packed_meta[_TUPLE_KEYS_KEY] = tuple_keys_map
     if scalar_keys_map:
-        pgs[0][_SCALAR_KEYS_KEY] = scalar_keys_map
+        packed_meta[_SCALAR_KEYS_KEY] = scalar_keys_map
     if float_keys_map:
-        pgs[0][_FLOAT_KEYS_KEY] = float_keys_map
+        packed_meta[_FLOAT_KEYS_KEY] = float_keys_map
+    pgs[0][_META_JSON_KEY] = json.dumps(packed_meta, sort_keys=True)
 
     out["param_groups"] = pgs
     out["state"] = new_state
@@ -143,11 +146,30 @@ def _unpack_state_dict_from_safetensors(sd: dict[str, Any]) -> dict[str, Any]:
         return out
     g0 = pgs[0]
     meta_json = g0.pop(_META_JSON_KEY, None)
+    parsed: dict[str, Any] = {}
     if meta_json is not None:
-        out["zipsr_meta"] = json.loads(meta_json) if isinstance(meta_json, str) else meta_json
-    tuple_keys_map: dict[str, list[str]] = dict(g0.pop(_TUPLE_KEYS_KEY, {}) or {})
-    scalar_keys_map: dict[str, list[str]] = dict(g0.pop(_SCALAR_KEYS_KEY, {}) or {})
-    float_keys_map: dict[str, list[str]] = dict(g0.pop(_FLOAT_KEYS_KEY, {}) or {})
+        raw_parsed = json.loads(meta_json) if isinstance(meta_json, str) else meta_json
+        if isinstance(raw_parsed, dict):
+            parsed = dict(raw_parsed)
+    # Read folded key maps from `_zipsr_meta_json` first, falling back to legacy v0.2.3-v0.2.5
+    # top-level `param_groups[0]` keys for backward-compatible checkpoint resume.
+    env_tuple = parsed.pop(_TUPLE_KEYS_KEY, None)
+    env_scalar = parsed.pop(_SCALAR_KEYS_KEY, None)
+    env_float = parsed.pop(_FLOAT_KEYS_KEY, None)
+    leg_tuple = g0.pop(_TUPLE_KEYS_KEY, None)
+    leg_scalar = g0.pop(_SCALAR_KEYS_KEY, None)
+    leg_float = g0.pop(_FLOAT_KEYS_KEY, None)
+    tuple_keys_map: dict[str, list[str]] = dict(
+        (env_tuple if env_tuple is not None else leg_tuple) or {}
+    )
+    scalar_keys_map: dict[str, list[str]] = dict(
+        (env_scalar if env_scalar is not None else leg_scalar) or {}
+    )
+    float_keys_map: dict[str, list[str]] = dict(
+        (env_float if env_float is not None else leg_float) or {}
+    )
+    if parsed:
+        out["zipsr_meta"] = parsed
 
     new_state: dict[Any, dict[str, Any]] = {}
     for pid, st in sd.get("state", {}).items():
