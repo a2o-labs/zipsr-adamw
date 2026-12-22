@@ -49,10 +49,11 @@ run_tlc() {
   local metadir="${WORK_DIR}/meta_${cfg%.cfg}"
   local log="${WORK_DIR}/${cfg%.cfg}.log"
   mkdir -p "$metadir"
+  cp "${SCRIPT_DIR}/${spec}" "${SCRIPT_DIR}/${cfg}" "$metadir/"
 
   set +e
   (
-    cd "$SCRIPT_DIR"
+    cd "$metadir"
     java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC \
       -workers 1 -cleanup -metadir "$metadir" \
       -config "$cfg" "$spec"
