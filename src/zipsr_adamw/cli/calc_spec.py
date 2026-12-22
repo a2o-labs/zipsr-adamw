@@ -16,11 +16,12 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-ZIPSR_VERSION = "0.2.6"
+ZIPSR_VERSION = "0.2.7"
 FORMULA_OVERHEAD_FACTOR = 1.07
 FORMULA_CUDA_CTX_GIB = 0.85
 COLD_WEIGHT_DEFAULT = "bfloat16"
@@ -1034,3 +1035,250 @@ def render_calculator_html(
     return tmpl.replace("__ZIPSR_CALC_DATA_JSON__", data_json).replace(
         "__ZIPSR_VERSION__", ZIPSR_VERSION
     )
+
+
+# ---------------------------------------------------------------------------
+# RL Fleet & Compute Island Sizer (zero-torch; Baseten Ep #1 & Kimi K3 refs)
+# ---------------------------------------------------------------------------
+
+RL_BW_PRESETS_GBPS: tuple[float, ...] = (10.0, 100.0, 400.0, 3200.0)
+
+RL_GPU_SKUS: dict[str, dict[str, float]] = {
+    "B200_192GB": {"total_gb": 192.0, "hbm_gb": 180.0, "usable_gb": 136.4},
+    "H200_141GB": {"total_gb": 141.0, "hbm_gb": 141.0, "usable_gb": 100.0},
+    "H100_80GB": {"total_gb": 80.0, "hbm_gb": 80.0, "usable_gb": 56.8},
+    "RTX_PRO_6000_96GB": {"total_gb": 96.0, "hbm_gb": 96.0, "usable_gb": 68.2},
+}
+
+RL_OPTIMIZER_BPP: dict[str, float] = {
+    "fp32_adamw": 16.0,
+    "zipsr_sr": 3.0625,
+    "zipsr_kahan": 4.0625,
+}
+
+RL_SYNC_BYTES_PER_CHANGED: dict[str, float] = {
+    "full_bf16": 2.0,
+    "sparse_xor_raw": 6.0,
+    "sparse_xor_zstd": 2.0,
+}
+
+RL_PRESETS: dict[str, dict[str, Any]] = {
+    "glm53-750b": {
+        "display_name": "GLM-5.3 (~750B MoE, Baseten Ep #1)",
+        "total_params_b": 750.0,
+        "active_params_b": 40.0,
+        "is_moe": True,
+        "rollout_seq_len": 200_000,
+        "rollout_steps_per_ep": 100,
+        "rollouts_per_step": 1024,
+        "target_step_wall_s": 600.0,
+        "prefill_tps_per_gpu": 13_128.25,
+        "decode_tps_per_gpu": 853.34,
+        "async_overlap_eff": 0.61,
+        "source": "Baseten Ep #1 (eAQ5M44b4lw): 750B, 1024x200K tok / 600s, 88 trainer + 26 prefill + 400 decode B200s",
+    },
+    "kimi-k3-2.8t": {
+        "display_name": "Kimi K3 (2.8T / 104.2B active LatentMoE)",
+        "total_params_b": 2800.0,
+        "active_params_b": 104.2,
+        "is_moe": True,
+        "rollout_seq_len": 200_000,
+        "rollout_steps_per_ep": 100,
+        "rollouts_per_step": 1024,
+        "target_step_wall_s": 600.0,
+        "prefill_tps_per_gpu": 5_040.0,
+        "decode_tps_per_gpu": 327.6,
+        "async_overlap_eff": 0.61,
+        "source": "Kimi K3 arXiv:2607.24653 (2.8T total / 104.2B active; analytical rollout throughput scaled by active params)",
+    },
+}
+
+
+@dataclass(frozen=True)
+class RLFleetInput:
+    total_params_b: float = 750.0
+    active_params_b: float = 40.0
+    is_moe: bool = True
+    rollout_seq_len: int = 200_000
+    rollout_steps_per_ep: int = 100
+    rollouts_per_step: int = 1024
+    target_step_wall_s: float = 600.0
+    inter_island_bw_gbps: float = 100.0
+    gpu_sku: str = "B200_192GB"
+    optimizer_mode: str = "zipsr_kahan"
+    sync_mode: str = "sparse_xor_zstd"
+    flip_ratio: float = 0.02
+    async_overlap_eff: float = 0.61
+    headroom_factor: float = 1.4
+    prefill_tps_per_gpu: float = 13_128.25
+    decode_tps_per_gpu: float = 853.34
+    preset_id: str | None = None
+
+
+@dataclass(frozen=True)
+class RLFleetOutput:
+    total_params_b: float
+    active_params_b: float
+    optimizer_mode: str
+    optimizer_bpp: float
+    gpu_sku: str
+    sync_mode: str
+    flip_ratio: float
+    inter_island_bw_gbps: float
+    target_step_wall_s: float
+    target_tok_per_s: float
+    trainer_mem_tb: float
+    trainer_mem_gib: float
+    trainer_gpus_mem_floor: int
+    trainer_gpus_with_headroom: int
+    prefill_gpus: int
+    decode_gpus: int
+    total_gpus: int
+    total_gpus_async: int
+    full_sync_gb: float
+    delta_sync_gb: float
+    full_sync_s: float
+    delta_sync_s: float
+    full_sync_pct_of_step: float
+    sync_pct_of_step: float
+    baseline_mirror_host_gb: float
+    headroom_factor: float
+    provenance: str
+    notes: str
+
+
+def rl_fleet_input_from_preset(preset_id: str, **overrides: Any) -> RLFleetInput:
+    key = preset_id.strip().lower()
+    if key not in RL_PRESETS:
+        valid = ", ".join(RL_PRESETS.keys())
+        raise ValueError(f"Unknown RL fleet preset {preset_id!r}. Valid presets: {valid}")
+    p = RL_PRESETS[key]
+    kwargs: dict[str, Any] = {
+        "total_params_b": float(p["total_params_b"]),
+        "active_params_b": float(p["active_params_b"]),
+        "is_moe": bool(p["is_moe"]),
+        "rollout_seq_len": int(p["rollout_seq_len"]),
+        "rollout_steps_per_ep": int(p["rollout_steps_per_ep"]),
+        "rollouts_per_step": int(p["rollouts_per_step"]),
+        "target_step_wall_s": float(p["target_step_wall_s"]),
+        "prefill_tps_per_gpu": float(p["prefill_tps_per_gpu"]),
+        "decode_tps_per_gpu": float(p["decode_tps_per_gpu"]),
+        "async_overlap_eff": float(p["async_overlap_eff"]),
+        "preset_id": key,
+    }
+    for ok, ov in overrides.items():
+        if ov is not None:
+            kwargs[ok] = ov
+    return RLFleetInput(**kwargs)
+
+
+def size_rl_fleet(inp: RLFleetInput) -> RLFleetOutput:
+    """Analytical PD-disaggregated async-RL trainer/rollout fleet & WAN delta-sync sizer."""
+    if inp.total_params_b <= 0.0:
+        raise ValueError(f"total_params_b must be > 0, got {inp.total_params_b}")
+    if inp.active_params_b <= 0.0 or inp.active_params_b > inp.total_params_b:
+        raise ValueError(
+            f"active_params_b must be in (0, total_params_b], got {inp.active_params_b}"
+        )
+    if inp.target_step_wall_s <= 0.0:
+        raise ValueError(f"target_step_wall_s must be > 0, got {inp.target_step_wall_s}")
+    if inp.inter_island_bw_gbps <= 0.0:
+        raise ValueError(f"inter_island_bw_gbps must be > 0, got {inp.inter_island_bw_gbps}")
+    if not (0.0 <= inp.flip_ratio <= 1.0):
+        raise ValueError(f"flip_ratio must be in [0, 1], got {inp.flip_ratio}")
+    if not (0.0 <= inp.async_overlap_eff < 1.0):
+        raise ValueError(f"async_overlap_eff must be in [0, 1), got {inp.async_overlap_eff}")
+    if inp.headroom_factor < 1.0:
+        raise ValueError(f"headroom_factor must be >= 1.0, got {inp.headroom_factor}")
+    if inp.gpu_sku not in RL_GPU_SKUS:
+        raise ValueError(f"Unknown gpu_sku {inp.gpu_sku!r}; choose from {tuple(RL_GPU_SKUS)}")
+    if inp.optimizer_mode not in RL_OPTIMIZER_BPP:
+        raise ValueError(
+            f"Unknown optimizer_mode {inp.optimizer_mode!r}; choose from {tuple(RL_OPTIMIZER_BPP)}"
+        )
+    if inp.sync_mode not in RL_SYNC_BYTES_PER_CHANGED:
+        raise ValueError(
+            f"Unknown sync_mode {inp.sync_mode!r}; choose from {tuple(RL_SYNC_BYTES_PER_CHANGED)}"
+        )
+
+    sku = RL_GPU_SKUS[inp.gpu_sku]
+    usable_gb = sku["usable_gb"]
+    bpp = RL_OPTIMIZER_BPP[inp.optimizer_mode]
+    trainer_mem_gb = inp.total_params_b * bpp
+    trainer_mem_tb = trainer_mem_gb / 1000.0
+    trainer_mem_gib = (inp.total_params_b * 1e9 * bpp) / float(1024**3)
+    trainer_gpus_floor = math.ceil(trainer_mem_gb / usable_gb)
+    eff_headroom = 1.0 if inp.optimizer_mode == "fp32_adamw" else inp.headroom_factor
+    trainer_gpus_headroom = math.ceil((trainer_mem_gb * eff_headroom) / usable_gb)
+
+    target_tok_per_s = (inp.rollouts_per_step * inp.rollout_seq_len) / inp.target_step_wall_s
+    prefill_gpus = math.ceil(target_tok_per_s / max(1e-6, inp.prefill_tps_per_gpu))
+    decode_gpus = math.ceil(target_tok_per_s / max(1e-6, inp.decode_tps_per_gpu))
+    total_gpus = trainer_gpus_headroom + prefill_gpus + decode_gpus
+    total_gpus_async = math.ceil(total_gpus * (1.0 - inp.async_overlap_eff))
+
+    full_sync_gb = inp.total_params_b * 2.0
+    if inp.sync_mode == "full_bf16":
+        delta_sync_gb = full_sync_gb
+    else:
+        delta_sync_gb = (
+            inp.total_params_b * inp.flip_ratio * RL_SYNC_BYTES_PER_CHANGED[inp.sync_mode]
+        )
+    full_sync_s = (full_sync_gb * 8.0) / inp.inter_island_bw_gbps
+    delta_sync_s = (delta_sync_gb * 8.0) / inp.inter_island_bw_gbps
+    full_sync_pct = 100.0 * full_sync_s / inp.target_step_wall_s
+    sync_pct = 100.0 * delta_sync_s / inp.target_step_wall_s
+    baseline_mirror_host_gb = full_sync_gb if inp.optimizer_mode == "fp32_adamw" else 0.0
+
+    src_note = (
+        RL_PRESETS[inp.preset_id]["source"]
+        if inp.preset_id in RL_PRESETS
+        else "Custom analytical RL fleet projection"
+    )
+    notes = (
+        f"{src_note}; usable_gb={usable_gb:.1f} GB/{inp.gpu_sku} "
+        f"(headroom={eff_headroom:.2f}x; Baseten 88x B200 already folds activation/EP headroom into 136.4 GB/GPU)."
+    )
+    return RLFleetOutput(
+        total_params_b=round(inp.total_params_b, 3),
+        active_params_b=round(inp.active_params_b, 3),
+        optimizer_mode=inp.optimizer_mode,
+        optimizer_bpp=bpp,
+        gpu_sku=inp.gpu_sku,
+        sync_mode=inp.sync_mode,
+        flip_ratio=inp.flip_ratio,
+        inter_island_bw_gbps=inp.inter_island_bw_gbps,
+        target_step_wall_s=inp.target_step_wall_s,
+        target_tok_per_s=round(target_tok_per_s, 1),
+        trainer_mem_tb=round(trainer_mem_tb, 4),
+        trainer_mem_gib=round(trainer_mem_gib, 1),
+        trainer_gpus_mem_floor=trainer_gpus_floor,
+        trainer_gpus_with_headroom=trainer_gpus_headroom,
+        prefill_gpus=prefill_gpus,
+        decode_gpus=decode_gpus,
+        total_gpus=total_gpus,
+        total_gpus_async=total_gpus_async,
+        full_sync_gb=round(full_sync_gb, 3),
+        delta_sync_gb=round(delta_sync_gb, 3),
+        full_sync_s=round(full_sync_s, 3),
+        delta_sync_s=round(delta_sync_s, 3),
+        full_sync_pct_of_step=round(full_sync_pct, 3),
+        sync_pct_of_step=round(sync_pct, 3),
+        baseline_mirror_host_gb=round(baseline_mirror_host_gb, 3),
+        headroom_factor=eff_headroom,
+        provenance="analytical",
+        notes=notes,
+    )
+
+
+def export_rl_fleet_spec() -> dict[str, Any]:
+    return {
+        "schema_version": "zipsr_calc.rl_fleet.v1",
+        "presets": RL_PRESETS,
+        "gpu_skus": RL_GPU_SKUS,
+        "bw_presets_gbps": list(RL_BW_PRESETS_GBPS),
+        "optimizer_bpp": RL_OPTIMIZER_BPP,
+        "sync_bytes_per_changed": RL_SYNC_BYTES_PER_CHANGED,
+        "default_flip_ratio": 0.02,
+        "default_headroom_factor": 1.4,
+    }

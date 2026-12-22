@@ -98,3 +98,19 @@ Caveats:
 - CPU parity tests in `test/test_low_bit_optim.py` at `u = 0` across 16 `Dyn4` levels and scales `(1e-6 .. 1e3)`.
 - `torch.compile()` traceability test confirming zero graph breaks on `OptimState4bit` subclasses.
 - `benchmarks/benchmark_low_bit_adam.py` run reporting `max_memory_allocated`, `max_memory_reserved`, and tokens/s.
+
+## v0.2.7 Root-Cause Addendum (2026-12-23)
+
+All three open caveats noted in the A100 head-to-head section above have now been root-caused (with the peak-allocation bug fixed in `v0.2.7` on `RX 7800 XT ROCm 6.4`, `torchao 0.16.0`; A100 `1.5B/3.5B` re-measurement remains queued):
+
+1. **Peak allocation (`+0.6–3.3 GiB` at `1.5B/3.5B`) — real `_mt_cache` bug fixed**:
+   - `build_or_get_mt_bucket` in `src/zipsr_adamw/core/step_dispatch.py` kept `bucket["entries"][i]["g"] = it["g_local"]` inside `optimizer._mt_cache` across steps even after `opt.zero_grad(set_to_none=True)`.
+   - Releasing `entry["g"] = None` in `finally:` immediately after `launch_mt_fn(...)` frees **`169` dead gradient refs (`2.4189 GiB`)** on `1.5B` (`RX 7800 XT`):
+     - Peak alloc: **`11.7756 GiB → 9.5998 GiB` (`-2.1758 GiB`)** — now below the A100 `torchao C` reference (`11.1761 GiB`).
+     - Post-`zero_grad` alloc: **`9.1112 GiB → 6.6913 GiB` (`-2.4199 GiB`, `0` stale refs)**.
+2. **`17.8×` isolated microbench vs `2.24×` in-loop gap — CPU Dynamo dispatch bound**:
+   - `torchao/optim/adam.py:142` invokes `torch.compile(single_param_adam, fullgraph=True, dynamic=False)` inside the `for p in group["params"]` loop under `disable_cache_limit()`.
+   - On `RX 7800 XT` (`124M`), isolated `arm_c` is 100% CPU-dispatch-bound (`24.2642 ms` CPU submit vs `24.2565 ms` GPU event). Inside a training loop, backward work overlaps those CPU Dynamo guard checks (`24.26 → 14.52 ms` on ROCm; `67.73 → 6.67 ms` on A100), confirming **`2.24×` in-loop** is the right conservative metric.
+3. **`D1` (`5.1772`) vs `torchao C` (`5.1455`, `+0.0317` nats) — unsigned linear `v` implicit damping**:
+   - CPU quantizer ablation (`2,048×128`, `2%` `15×` outlier grads) compares `torchao` `OptimState4bit` (`subclass_4bit.py:35-41`: `create_dynamic_map(True, 3, 4)` `m`, unsigned linear `[0.0625..1.0]` `v` with **no zero**, RTN) against ZipSR (`NF4` `m` RTN + `Dyn4` `[0.0..1.0]` preconditioner-space SR).
+   - `torchao`'s missing `0.0` floors `v >= 0.0625 * amax` (`v_rel_rmse=0.63044` vs ZipSR `0.04939`), damping small-element steps in outlier blocks to **`0.20843×`** (`update_norm_ratio=0.41496×`). That implicit variance-floor damping landed slightly below FP32 AdamW (`5.1455` vs `5.1758`) on 1,000-step 124M FineWeb @ `lr=6e-4`, whereas ZipSR `D1` faithfully tracks FP32 AdamW (`5.1772`, Δ=`+0.0014`) and wins the anisotropic quadratic (`0.083957` vs `0.120429`; Cautious `0.019087`).

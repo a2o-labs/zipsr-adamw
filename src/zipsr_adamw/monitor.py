@@ -14,7 +14,10 @@
 """Zero-sync GPU-resident `ZipSRMonitor` ring buffer and lazy telemetry sinks (`M3.4`).
 
 Invariants:
-  - Fixed `[ring_capacity, 8]` FP32 ring (`8,192` bytes at default `ring_capacity=256`).
+  - Fixed `[ring_capacity, 16]` FP32 ring (`16,384` bytes at default `ring_capacity=256`).
+  - Slots `0..7` preserve 100% backward compatibility; slot `8` tracks
+    `zipsr/step_weight_flip_ratio`, slots `9..10` reserve async-RL delta/anchor metrics,
+    and slots `11..15` are reserved.
   - Zero `.item()`, zero host sync, and zero optional-framework top-level imports during
     `begin_step`, `record_metrics`, and `record_step_stats_from_tensors`.
   - Periodic `non_blocking=True` D2H flush on CUDA (with Event fence) and synchronous copy
@@ -39,7 +42,7 @@ from .core.plugin import (
 )
 from .runtime.host_dma import create_device_event, safe_pin_memory
 
-MONITOR_NUM_METRICS: int = 8
+MONITOR_NUM_METRICS: int = 16
 
 MONITOR_METRIC_KEYS: tuple[str, ...] = (
     "zipsr/sub_ulp_update_ratio",
@@ -50,6 +53,14 @@ MONITOR_METRIC_KEYS: tuple[str, ...] = (
     "zipsr/hsdp_hash_drift_flag",
     "zipsr/cold_expert_skip_ratio",
     "zipsr/nonfinite_step_flag",
+    "zipsr/step_weight_flip_ratio",
+    "zipsr/delta_overflow_block_ratio",
+    "zipsr/anchor_staleness_lambda",
+    "zipsr/reserved_slot_11",
+    "zipsr/reserved_slot_12",
+    "zipsr/reserved_slot_13",
+    "zipsr/reserved_slot_14",
+    "zipsr/reserved_slot_15",
 )
 
 _METRIC_NAME_TO_IDX: dict[str, int] = {}
@@ -233,7 +244,7 @@ class ZipSRMonitor:
         self.enabled = bool(enabled)
         self.sinks: list[Any] = list(sinks) if sinks is not None else []
 
-        # Fixed device-resident ring storage: [256, 8] FP32 == 8,192 bytes.
+        # Fixed device-resident ring storage: [256, 16] FP32 == 16,384 bytes (1 cacheline/row).
         self.ring = torch.zeros(
             (self.ring_capacity, MONITOR_NUM_METRICS),
             dtype=torch.float32,
@@ -347,9 +358,27 @@ class ZipSRMonitor:
         if "flush_count" in state:
             self._flush_count = int(state["flush_count"])
         if "ring" in state and isinstance(state["ring"], torch.Tensor):
-            self.ring.copy_(state["ring"].to(device=self.device, dtype=self.ring.dtype))
+            src_r = state["ring"].to(device=self.device, dtype=self.ring.dtype)
+            if (
+                src_r.ndim == 2
+                and src_r.shape[0] == self.ring.shape[0]
+                and src_r.shape[1] < self.ring.shape[1]
+            ):
+                self.ring.zero_()
+                self.ring[:, : src_r.shape[1]].copy_(src_r)
+            else:
+                self.ring.copy_(src_r)
         if "counts" in state and isinstance(state["counts"], torch.Tensor):
-            self.counts.copy_(state["counts"].to(device=self.device, dtype=self.counts.dtype))
+            src_c = state["counts"].to(device=self.device, dtype=self.counts.dtype)
+            if (
+                src_c.ndim == 2
+                and src_c.shape[0] == self.counts.shape[0]
+                and src_c.shape[1] < self.counts.shape[1]
+            ):
+                self.counts.zero_()
+                self.counts[:, : src_c.shape[1]].copy_(src_c)
+            else:
+                self.counts.copy_(src_c)
         if "step_ids" in state and isinstance(state["step_ids"], torch.Tensor):
             self.step_ids.copy_(state["step_ids"].to(device=self.device, dtype=self.step_ids.dtype))
         if "cursor" in state and isinstance(state["cursor"], torch.Tensor):
@@ -459,9 +488,12 @@ class ZipSRMonitor:
         hsdp_hash_drift_flag: torch.Tensor | float | None = None,
         cold_expert_skip_ratio: torch.Tensor | float | None = None,
         nonfinite_step_flag: torch.Tensor | float | None = None,
+        step_weight_flip_ratio: torch.Tensor | float | None = None,
+        delta_overflow_block_ratio: torch.Tensor | float | None = None,
+        anchor_staleness_lambda: torch.Tensor | float | None = None,
         weight: torch.Tensor | float | None = None,
     ) -> None:
-        """Accumulate any subset of the 8 telemetry metrics purely on device (zero `.item()`)."""
+        """Accumulate any subset of the 16 telemetry metrics purely on device (zero `.item()`)."""
         if not self.enabled:
             return
         slot_int, slot_1d = self._resolve_slot_1d(step)
@@ -488,6 +520,9 @@ class ZipSRMonitor:
             (5, hsdp_hash_drift_flag),
             (6, cold_expert_skip_ratio),
             (7, nonfinite_step_flag),
+            (8, step_weight_flip_ratio),
+            (9, delta_overflow_block_ratio),
+            (10, anchor_staleness_lambda),
         )
         for col, val in named:
             if val is not None:
@@ -524,6 +559,7 @@ class ZipSRMonitor:
         sub_ulp_update_ratio: torch.Tensor | None = None,
         cautious_active_rate: torch.Tensor | None = None,
         hsdp_hash_drift_flag: torch.Tensor | float | None = None,
+        step_weight_flip_ratio: torch.Tensor | None = None,
     ) -> None:
         """Compute and accumulate device-only health metrics with zero `.item()` sync."""
         if not self.enabled:
@@ -535,6 +571,8 @@ class ZipSRMonitor:
             kwargs["cautious_active_rate"] = cautious_active_rate
         if hsdp_hash_drift_flag is not None:
             kwargs["hsdp_hash_drift_flag"] = hsdp_hash_drift_flag
+        if step_weight_flip_ratio is not None:
+            kwargs["step_weight_flip_ratio"] = step_weight_flip_ratio
         if m_scale is not None and m_scale.numel() > 0:
             ms_f = m_scale.detach().to(device=self.device, dtype=torch.float32)
             kwargs["m_scale_log_mean"] = torch.log10(torch.clamp(ms_f, min=1e-30)).mean()

@@ -482,8 +482,18 @@ def collect_triton_moe3d(device: torch.device) -> dict[str, dict[str, torch.Tens
     for idx, (tag, shape, dtype, wmode, caut, mstoc, use_lut, cap, use_mon) in enumerate(configs):
         p, grads = _make_inputs(shape, dtype, 3000 + idx, device)
         st = init_moe3d_expert_state(p, weight_mode=wmode, device=device)
-        mon_row = torch.zeros(4, dtype=torch.float32, device=device) if use_mon else None
-        mon_cnt = torch.zeros(4, dtype=torch.float32, device=device) if use_mon else None
+        from zipsr_adamw.monitor import MONITOR_NUM_METRICS
+
+        mon_row = (
+            torch.zeros(MONITOR_NUM_METRICS, dtype=torch.float32, device=device)
+            if use_mon
+            else None
+        )
+        mon_cnt = (
+            torch.zeros(MONITOR_NUM_METRICS, dtype=torch.float32, device=device)
+            if use_mon
+            else None
+        )
         lr_arg: float | torch.Tensor = (
             torch.tensor(1e-3, dtype=torch.float32, device=device) if cap else 1e-3
         )
@@ -702,19 +712,36 @@ def _assert_nested_bitwise_equal(
         assert set(g_case.keys()) == set(r_case.keys()), f"{suite_name}/{case_name}: tensor keys"
         for tname in sorted(r_case.keys()):
             gt, rt = g_case[tname], r_case[tname]
-            assert gt.dtype == rt.dtype and gt.shape == rt.shape, (
-                f"{suite_name}/{case_name}/{tname}: meta mismatch "
-                f"{gt.dtype}/{tuple(gt.shape)} vs {rt.dtype}/{tuple(rt.shape)}"
+            assert gt.dtype == rt.dtype, (
+                f"{suite_name}/{case_name}/{tname}: dtype mismatch {gt.dtype} vs {rt.dtype}"
             )
+            # v0.2.7 widened ZipSRMonitor ring rows from 8 (legacy 4-slot fixture) to 16 slots
+            # and added slot 8 = zipsr/step_weight_flip_ratio; keep slots 0..rt.numel() bitwise identical.
+            if tname in ("monitor_row", "monitor_cnt") and gt.shape[0] > rt.shape[0]:
+                gt_head = gt[: rt.shape[0]]
+                if tname == "monitor_row":
+                    flip_val = float(gt[8].view(torch.float32).item())
+                    assert 0.0 <= flip_val, f"{suite_name}/{case_name}: bad slot8 flip={flip_val}"
+                else:
+                    cnt8 = float(gt[8].view(torch.float32).item())
+                    assert cnt8 > 0.0, (
+                        f"{suite_name}/{case_name}: slot8 monitor_cnt not incremented"
+                    )
+            else:
+                assert gt.shape == rt.shape, (
+                    f"{suite_name}/{case_name}/{tname}: meta mismatch "
+                    f"{gt.dtype}/{tuple(gt.shape)} vs {rt.dtype}/{tuple(rt.shape)}"
+                )
+                gt_head = gt
             # Multi-expert FP32 atomic_add on monitor_row has non-deterministic reduction order
             # (<= 1-2 FP32 ULPs); single-expert monitor_row and all other tensors stay torch.equal.
             if tname == "monitor_row" and "single_expert" not in case_name:
-                diff = (gt.view(torch.float32) - rt.view(torch.float32)).abs().max().item()
+                diff = (gt_head.view(torch.float32) - rt.view(torch.float32)).abs().max().item()
                 assert diff <= 1e-6, f"{suite_name}/{case_name}/{tname}: atomic monitor diff={diff}"
             else:
-                assert torch.equal(gt, rt), (
+                assert torch.equal(gt_head, rt), (
                     f"{suite_name}/{case_name}/{tname}: BITWISE MISMATCH "
-                    f"({int((gt != rt).sum().item())}/{gt.numel()} elements differ)"
+                    f"({int((gt_head != rt).sum().item())}/{gt_head.numel()} elements differ)"
                 )
 
 

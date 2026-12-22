@@ -921,30 +921,22 @@ def flush_mt_buckets(
             tuple(id(it["p_local"]) for it in m_items),
         )
         bucket = optimizer._build_or_get_mt_bucket(topo_key, m_items, blocks_per_program=bpp_mt)
-        launch_mt_fn(
-            bucket,
-            lr=first["lr_f"],
-            beta1=first["b1"],
-            beta2=first["b2"],
-            inv_bc1=inv_bc1,
-            bc1=bc1,
-            inv_sqrt_bc2=inv_sqrt_bc2,
-            eps=first["eps"],
-            eco_ef_gain=optimizer.eco_ef_gain,
-            eco_ef_cap=optimizer.eco_ef_cap,
-            step_counter=first["step_next"],
-            blocks_per_program=bpp_mt,
-            is_first_step=first["is_first"],
-            weight_mode=first["eff_mode"],
-            use_cautious=first["use_cautious"],
-            m_stochastic=optimizer.m_nf4_sr,
-            use_l1_lut=optimizer.use_l1_lut,
-            philox_rounds=optimizer.philox_rounds,
-            num_warps=optimizer.triton_num_warps,
-            num_stages=optimizer.triton_num_stages,
-            maxnreg=optimizer.triton_maxnreg,
-            waves_per_eu=optimizer.triton_waves_per_eu,
-        )
+        try:
+            launch_mt_fn(
+                bucket, lr=first["lr_f"], beta1=first["b1"], beta2=first["b2"],
+                inv_bc1=inv_bc1, bc1=bc1, inv_sqrt_bc2=inv_sqrt_bc2, eps=first["eps"],
+                eco_ef_gain=optimizer.eco_ef_gain, eco_ef_cap=optimizer.eco_ef_cap,
+                step_counter=first["step_next"], blocks_per_program=bpp_mt,
+                is_first_step=first["is_first"], weight_mode=first["eff_mode"],
+                use_cautious=first["use_cautious"], m_stochastic=optimizer.m_nf4_sr,
+                use_l1_lut=optimizer.use_l1_lut, philox_rounds=optimizer.philox_rounds,
+                num_warps=optimizer.triton_num_warps, num_stages=optimizer.triton_num_stages,
+                maxnreg=optimizer.triton_maxnreg, waves_per_eu=optimizer.triton_waves_per_eu,
+            )  # fmt: skip
+        finally:
+            # Release transient grad refs so _mt_cache never pins dead grads across steps.
+            for entry in bucket["entries"]:
+                entry["g"] = None
         if optimizer.monitor is not None and getattr(optimizer.monitor, "enabled", True):
             m_step = active_monitor_step(optimizer)
             for it in m_items:

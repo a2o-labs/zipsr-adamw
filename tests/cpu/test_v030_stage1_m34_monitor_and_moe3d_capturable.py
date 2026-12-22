@@ -101,8 +101,16 @@ def test_monitor_ring_geometry_zero_item_and_wrap_around() -> None:
         "zipsr/hsdp_hash_drift_flag",
         "zipsr/cold_expert_skip_ratio",
         "zipsr/nonfinite_step_flag",
+        "zipsr/step_weight_flip_ratio",
+        "zipsr/delta_overflow_block_ratio",
+        "zipsr/anchor_staleness_lambda",
+        "zipsr/reserved_slot_11",
+        "zipsr/reserved_slot_12",
+        "zipsr/reserved_slot_13",
+        "zipsr/reserved_slot_14",
+        "zipsr/reserved_slot_15",
     )
-    assert MONITOR_NUM_METRICS == 8
+    assert MONITOR_NUM_METRICS == 16
     assert MONITOR_METRIC_KEYS == expected_keys
 
     sink_rows: list[tuple[int, dict[str, float]]] = []
@@ -112,10 +120,10 @@ def test_monitor_ring_geometry_zero_item_and_wrap_around() -> None:
         flush_every=50,
         sinks=[CallbackSink(lambda row, step: sink_rows.append((step, row)))],
     )
-    assert tuple(mon.ring.shape) == (256, 8)
+    assert tuple(mon.ring.shape) == (256, 16)
     assert mon.ring.dtype is torch.float32
-    assert mon.ring_nbytes() == 8192
-    assert tuple(mon.counts.shape) == (256, 8)
+    assert mon.ring_nbytes() == 16384
+    assert tuple(mon.counts.shape) == (256, 16)
     assert tuple(mon.step_ids.shape) == (256,)
     assert tuple(mon.cursor.shape) == (1,)
 
@@ -132,6 +140,7 @@ def test_monitor_ring_geometry_zero_item_and_wrap_around() -> None:
                 sub_ulp_update_ratio=torch.tensor(0.25),
                 cautious_active_rate=torch.tensor(0.5),
                 hsdp_hash_drift_flag=torch.tensor(0.0),
+                step_weight_flip_ratio=torch.tensor(0.03),
             )
             mon.record_step_stats_from_tensors(
                 m_scale=torch.tensor([0.1, 10.0]),
@@ -161,7 +170,18 @@ def test_monitor_ring_geometry_zero_item_and_wrap_around() -> None:
     assert math.isclose(row5["zipsr/cold_expert_skip_ratio"], 0.5, rel_tol=1e-6)
     assert math.isclose(row5["zipsr/lagged_clip_triggered"], 1.0, rel_tol=1e-6)
     assert math.isclose(row5["zipsr/nonfinite_step_flag"], 0.0, rel_tol=1e-6)
+    assert math.isclose(row5["zipsr/step_weight_flip_ratio"], 0.03, rel_tol=1e-6)
     assert math.isclose(flushed_periodic[298]["zipsr/nonfinite_step_flag"], 1.0, rel_tol=1e-6)
+
+    # Backward-compat load_state_dict from legacy 8-column checkpoint.
+    legacy_state = mon.state_dict()
+    legacy_state["ring"] = legacy_state["ring"][:, :8].clone()
+    legacy_state["counts"] = legacy_state["counts"][:, :8].clone()
+    mon_loaded = ZipSRMonitor(device="cpu", ring_capacity=256, flush_every=50)
+    mon_loaded.load_state_dict(legacy_state)
+    assert tuple(mon_loaded.ring.shape) == (256, 16)
+    assert float(mon_loaded.ring[:, 8:].abs().sum().item()) == 0.0
+    assert torch.equal(mon_loaded.ring[:, :8], legacy_state["ring"])
 
     # Ring wrap-around without intermediate flushing keeps latest 256 rows in chronological order.
     mon.reset()
@@ -532,7 +552,7 @@ def test_optimizer_and_controller_monitor_wiring_zero_item() -> None:
 
 
 def test_stage0_invariants_preserved_in_dev1() -> None:
-    assert zipsr_adamw.__version__ == "0.2.6"
+    assert zipsr_adamw.__version__ == "0.2.7"
     optim_lines = sum(1 for _ in (SRC_ROOT / "optim.py").open(encoding="utf-8"))
     triton_lines = sum(1 for _ in (SRC_ROOT / "kernels" / "triton_v3.py").open(encoding="utf-8"))
     # Adjusted for v0.2.2 mechanical `ruff format` (841->1017 and 732->1163, 0 logic growth).
@@ -563,7 +583,7 @@ class Blocker(importlib.abc.MetaPathFinder):
 sys.meta_path[:0] = [Blocker()]
 sys.path[:0] = [sys.argv[1]]
 import zipsr_adamw
-assert zipsr_adamw.__version__ == "0.2.6"
+assert zipsr_adamw.__version__ == "0.2.7"
 bare = [m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw.")]
 assert len(bare) == 1, bare
 assert "ZipSRMonitor" in zipsr_adamw.__all__

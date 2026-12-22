@@ -40,14 +40,24 @@ if __package__ in (None, ""):
         GPU_TIERS_GIB,
         MODEL_SPECS,
         RAM_TIERS_GB,
+        RL_BW_PRESETS_GBPS,
+        RL_GPU_SKUS,
+        RL_OPTIMIZER_BPP,
+        RL_PRESETS,
+        RL_SYNC_BYTES_PER_CHANGED,
         ZIPSR_VERSION,
         CrossoverRow,
         ModelSpec,
+        RLFleetInput,
+        RLFleetOutput,
         default_html_path,
         default_template_path,
         export_calculator_spec_json,
+        export_rl_fleet_spec,
         render_calculator_html,
         resolve_model,
+        rl_fleet_input_from_preset,
+        size_rl_fleet,
     )
 else:
     from .calc_spec import (
@@ -61,14 +71,24 @@ else:
         GPU_TIERS_GIB,
         MODEL_SPECS,
         RAM_TIERS_GB,
+        RL_BW_PRESETS_GBPS,
+        RL_GPU_SKUS,
+        RL_OPTIMIZER_BPP,
+        RL_PRESETS,
+        RL_SYNC_BYTES_PER_CHANGED,
         ZIPSR_VERSION,
         CrossoverRow,
         ModelSpec,
+        RLFleetInput,
+        RLFleetOutput,
         default_html_path,
         default_template_path,
         export_calculator_spec_json,
+        export_rl_fleet_spec,
         render_calculator_html,
         resolve_model,
+        rl_fleet_input_from_preset,
+        size_rl_fleet,
     )
 
 __all__ = [
@@ -82,15 +102,26 @@ __all__ = [
     "GPU_TIERS_GIB",
     "MODEL_SPECS",
     "RAM_TIERS_GB",
+    "RL_BW_PRESETS_GBPS",
+    "RL_GPU_SKUS",
+    "RL_OPTIMIZER_BPP",
+    "RL_PRESETS",
+    "RL_SYNC_BYTES_PER_CHANGED",
     "ZIPSR_VERSION",
     "CrossoverRow",
     "ModelSpec",
+    "RLFleetInput",
+    "RLFleetOutput",
     "check_html_sync",
     "evaluate_config",
     "export_calculator_spec_json",
     "export_calibration_table",
+    "export_rl_fleet_spec",
+    "format_rl_fleet_report",
     "render_calculator_html",
     "resolve_model",
+    "rl_fleet_input_from_preset",
+    "size_rl_fleet",
 ]
 
 
@@ -740,6 +771,7 @@ def export_calibration_table() -> dict[str, Any]:
         },
         "models": [asdict(spec) for spec in MODEL_SPECS],
         "matrix_128g_bs1_seq1024_ckpt": matrix,
+        "rl_fleet": export_rl_fleet_spec(),
     }
 
 
@@ -858,9 +890,123 @@ def check_html_sync(
     return True, f"Calculator HTML is in sync: {target_html}"
 
 
+def format_rl_fleet_report(out: RLFleetOutput) -> str:
+    lines = [
+        f"ZipSR-Calc RL Fleet Sizer (zipsr-adamw v{ZIPSR_VERSION}) — analytical",
+        f"Model           : {out.total_params_b:.1f}B total / {out.active_params_b:.1f}B active | target={out.target_tok_per_s:,.1f} tok/s (step={out.target_step_wall_s:.0f}s)",
+        f"Optimizer / SKU : {out.optimizer_mode} ({out.optimizer_bpp:.4f} B/p) on {out.gpu_sku} (headroom={out.headroom_factor:.2f}x)",
+        f"Trainer Memory  : {out.trainer_mem_tb:.4f} TB ({out.trainer_mem_gib:,.1f} GiB) | baseline host mirror={out.baseline_mirror_host_gb:,.1f} GB",
+        f"GPU Breakdown   : trainer={out.trainer_gpus_mem_floor} floor / {out.trainer_gpus_with_headroom} w/ headroom | prefill={out.prefill_gpus} | decode={out.decode_gpus}",
+        f"Fleet Totals    : sync={out.total_gpus} GPUs | async~={out.total_gpus_async} GPUs",
+        f"Weight Sync     : mode={out.sync_mode} | flip={out.flip_ratio * 100.0:.2f}% | bw={out.inter_island_bw_gbps:.0f} Gbps",
+        f"  Full BF16     : {out.full_sync_gb:,.2f} GB -> {out.full_sync_s:,.2f} s ({out.full_sync_pct_of_step:.2f}% of step)",
+        f"  Delta Payload : {out.delta_sync_gb:,.2f} GB -> {out.delta_sync_s:,.2f} s ({out.sync_pct_of_step:.2f}% of step)",
+        f"Notes           : {out.notes}",
+    ]
+    return "\n".join(lines)
+
+
+def build_rl_fleet_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="zipsr-calc rl-fleet",
+        description="PD-disaggregated async-RL trainer/rollout fleet & WAN delta-sync sizer (zero-torch).",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=tuple(RL_PRESETS.keys()),
+        default="glm53-750b",
+        help="RL fleet preset (default: glm53-750b).",
+    )
+    parser.add_argument("--total-params-b", type=float, default=None, help="Total params (B).")
+    parser.add_argument("--active-params-b", type=float, default=None, help="Active params (B).")
+    parser.add_argument("--rollout-seq-len", type=int, default=None, help="Tokens per rollout.")
+    parser.add_argument("--rollouts-per-step", type=int, default=None, help="Rollouts per RL step.")
+    parser.add_argument(
+        "--target-step-wall-s", type=float, default=None, help="Target step wall time (s)."
+    )
+    parser.add_argument(
+        "--bw-gbps",
+        type=float,
+        default=100.0,
+        help="Inter-island bandwidth in Gbps (e.g. 10, 100, 400, 3200).",
+    )
+    parser.add_argument(
+        "--gpu-sku",
+        choices=tuple(RL_GPU_SKUS.keys()),
+        default="B200_192GB",
+        help="Trainer GPU SKU (default: B200_192GB).",
+    )
+    parser.add_argument(
+        "--optimizer-mode",
+        choices=tuple(RL_OPTIMIZER_BPP.keys()),
+        default="zipsr_kahan",
+        help="Optimizer memory mode (default: zipsr_kahan).",
+    )
+    parser.add_argument(
+        "--sync-mode",
+        choices=tuple(RL_SYNC_BYTES_PER_CHANGED.keys()),
+        default="sparse_xor_zstd",
+        help="Weight sync encoding (default: sparse_xor_zstd).",
+    )
+    parser.add_argument(
+        "--flip-ratio",
+        type=float,
+        default=0.02,
+        help="Per-step BF16 flip ratio in [0, 1] (default: 0.02).",
+    )
+    parser.add_argument(
+        "--async-overlap-eff",
+        type=float,
+        default=None,
+        help="Fraction of fleet reduced by async overlap in [0, 1).",
+    )
+    parser.add_argument(
+        "--headroom-factor",
+        type=float,
+        default=1.4,
+        help="Trainer activation/EP headroom factor for ZipSR modes (default: 1.4).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("table", "json"),
+        default="table",
+        help="Output format: table|json.",
+    )
+    return parser
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] == "rl-fleet":
+        rl_args = build_rl_fleet_parser().parse_args(raw_argv[1:])
+        try:
+            inp = rl_fleet_input_from_preset(
+                rl_args.preset,
+                total_params_b=rl_args.total_params_b,
+                active_params_b=rl_args.active_params_b,
+                rollout_seq_len=rl_args.rollout_seq_len,
+                rollouts_per_step=rl_args.rollouts_per_step,
+                target_step_wall_s=rl_args.target_step_wall_s,
+                inter_island_bw_gbps=rl_args.bw_gbps,
+                gpu_sku=rl_args.gpu_sku,
+                optimizer_mode=rl_args.optimizer_mode,
+                sync_mode=rl_args.sync_mode,
+                flip_ratio=rl_args.flip_ratio,
+                async_overlap_eff=rl_args.async_overlap_eff,
+                headroom_factor=rl_args.headroom_factor,
+            )
+            out = size_rl_fleet(inp)
+        except ValueError as exc:
+            print(f"zipsr-calc rl-fleet error: {exc}", file=sys.stderr)
+            return 2
+        if rl_args.format == "json":
+            print(json.dumps(asdict(out), indent=2))
+        else:
+            print(format_rl_fleet_report(out))
+        return 0
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     if args.list_models:
         print(format_model_list())

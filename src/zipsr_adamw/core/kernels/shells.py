@@ -190,6 +190,7 @@ def zipsr_single_shell_kernel(
     cta_amax = tl.full((), 0.0, dtype=tl.float32)
     mon_sub_sum = 0.0
     mon_caut_sum = 0.0
+    mon_flip_sum = 0.0
     mon_valid_sum = 0.0
     dummy_mask = offs_128 >= 0
     dummy_vf = tl.full([128], 1.0, dtype=tl.float32)
@@ -199,7 +200,7 @@ def zipsr_single_shell_kernel(
         if blk_id_64 < n_blk_64:
             elem_base = blk_id_64 * 128
             byte_base = blk_id_64 * 64
-            cta_amax, m_sub, m_caut, m_val = _zipsr_adamw_block_step_device(
+            cta_amax, m_sub, m_caut, m_flip, m_val = _zipsr_adamw_block_step_device(
                 p_ptr + elem_base,
                 g_ptr + elem_base,
                 m_q_ptr + byte_base,
@@ -264,6 +265,7 @@ def zipsr_single_shell_kernel(
             if EPILOGUE == 3:
                 mon_sub_sum += m_sub
                 mon_caut_sum += m_caut
+                mon_flip_sum += m_flip
                 mon_valid_sum += m_val
 
     if EPILOGUE == 1 and FP8_SUBMODE == 2 and HAS_AMAX_OUT:
@@ -274,6 +276,8 @@ def zipsr_single_shell_kernel(
             tl.atomic_add(monitor_cnt_ptr + 0, 1.0)
             tl.atomic_add(monitor_row_ptr + 1, mon_caut_sum / mon_valid_sum)
             tl.atomic_add(monitor_cnt_ptr + 1, 1.0)
+            tl.atomic_add(monitor_row_ptr + 8, mon_flip_sum / mon_valid_sum)
+            tl.atomic_add(monitor_cnt_ptr + 8, 1.0)
 
 
 @_triton_jit
@@ -377,6 +381,7 @@ def zipsr_multitensor_shell_kernel(
     dummy_one = tl.full((), 1.0, dtype=tl.float32)
     mon_sub_sum = 0.0
     mon_caut_sum = 0.0
+    mon_flip_sum = 0.0
     mon_valid_sum = 0.0
 
     for b_iter in range(BLOCKS_PER_PROGRAM):
@@ -384,7 +389,7 @@ def zipsr_multitensor_shell_kernel(
         if blk_id_64 < n_blk_64:
             elem_base = blk_id_64 * 128
             byte_base = blk_id_64 * 64
-            _amax, m_sub, m_caut, m_val = _zipsr_adamw_block_step_device(
+            _amax, m_sub, m_caut, m_flip, m_val = _zipsr_adamw_block_step_device(
                 p_ptr + elem_base,
                 g_ptr + elem_base,
                 m_q_ptr + byte_base,
@@ -445,6 +450,7 @@ def zipsr_multitensor_shell_kernel(
             if EPILOGUE == 3:
                 mon_sub_sum += m_sub
                 mon_caut_sum += m_caut
+                mon_flip_sum += m_flip
                 mon_valid_sum += m_val
 
     if EPILOGUE == 3:
@@ -453,6 +459,8 @@ def zipsr_multitensor_shell_kernel(
             tl.atomic_add(monitor_cnt_ptr + 0, 1.0)
             tl.atomic_add(monitor_row_ptr + 1, mon_caut_sum / mon_valid_sum)
             tl.atomic_add(monitor_cnt_ptr + 1, 1.0)
+            tl.atomic_add(monitor_row_ptr + 8, mon_flip_sum / mon_valid_sum)
+            tl.atomic_add(monitor_cnt_ptr + 8, 1.0)
 
 
 @_triton_jit
@@ -560,6 +568,7 @@ def zipsr_moe3d_shell_kernel(
     dummy_one = tl.full((), 1.0, dtype=tl.float32)
     mon_sub_sum = 0.0
     mon_caut_sum = 0.0
+    mon_flip_sum = 0.0
     mon_valid_sum = 0.0
 
     for b_iter in range(BLOCKS_PER_PROGRAM):
@@ -570,7 +579,7 @@ def zipsr_moe3d_shell_kernel(
             idx_128 = elem_base + offs_128.to(tl.int64)
             mask_128 = idx_128 < e_numel
             valid_f = mask_128.to(tl.float32)
-            _amax, m_sub, m_caut, m_val = _zipsr_adamw_block_step_device(
+            _amax, m_sub, m_caut, m_flip, m_val = _zipsr_adamw_block_step_device(
                 p_e_ptr + elem_base,
                 g_e_ptr + elem_base,
                 mq_e_ptr + byte_base,
@@ -631,6 +640,7 @@ def zipsr_moe3d_shell_kernel(
             if EPILOGUE == 3:
                 mon_sub_sum += m_sub
                 mon_caut_sum += m_caut
+                mon_flip_sum += m_flip
                 mon_valid_sum += m_val
 
     if EPILOGUE == 3:
@@ -639,6 +649,8 @@ def zipsr_moe3d_shell_kernel(
             tl.atomic_add(monitor_cnt_ptr + 0, 1.0)
             tl.atomic_add(monitor_row_ptr + 1, mon_caut_sum / mon_valid_sum)
             tl.atomic_add(monitor_cnt_ptr + 1, 1.0)
+            tl.atomic_add(monitor_row_ptr + 8, mon_flip_sum / mon_valid_sum)
+            tl.atomic_add(monitor_cnt_ptr + 8, 1.0)
 
 
 @_triton_jit

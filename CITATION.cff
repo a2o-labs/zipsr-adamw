@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use zipsr-adamw in research or engineering, please cite it as below."
 title: "zipsr-adamw: Masterless BF16 + 4-bit Stochastic-Rounded AdamW Optimizer"
-version: "0.2.5"
+version: "0.2.7"
 license: Apache-2.0
 repository-code: "https://github.com/a2o-labs/zipsr-adamw"
 url: "https://a2o-labs.github.io/zipsr-adamw/"

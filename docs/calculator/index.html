@@ -358,7 +358,7 @@
   <div class="wrap">
     <header>
       <div class="brand">
-        <h1>ZipSR-Calc <span class="badge badge-info">v0.1.3 / v0.2.0 / v0.2.6</span></h1>
+        <h1>ZipSR-Calc <span class="badge badge-info">v0.1.3 / v0.2.0 / v0.2.7</span></h1>
         <p>Zero-backend VRAM, Host-RAM &amp; config sizer anchored to measured Blackwell SM120 / ROCm runs + transparent MoE projections</p>
       </div>
       <div class="header-actions">
@@ -367,6 +367,12 @@
       </div>
     </header>
 
+    <div class="tabs" id="view-switch" style="margin-bottom:14px;">
+      <button type="button" class="btn active" data-view="vram">VRAM &amp; Config Sizer</button>
+      <button type="button" class="btn" data-view="rl">RL Fleet &amp; Compute Island Sizer</button>
+    </div>
+
+    <div id="view-vram">
     <div class="grid-main">
       <section class="card" aria-label="Configuration Controls">
         <h2>Workload Inputs</h2>
@@ -497,11 +503,86 @@
       </div>
       <div class="foot-note">Click any matrix cell to load that model and GPU tier above. MoE `weights_and_states` defaults strictly to BF16 cold weights (no FP8 cold-weight default).</div>
     </section>
+    </div>
+
+    <div id="view-rl" style="display:none;">
+      <div class="grid-main">
+        <section class="card" aria-label="RL Fleet Inputs">
+          <h2>Async-RL Island Inputs</h2>
+          <div class="field">
+            <label for="rl-preset">Preset Model</label>
+            <select id="rl-preset"></select>
+          </div>
+          <div class="field">
+            <label for="rl-sku">Trainer GPU SKU</label>
+            <select id="rl-sku"></select>
+          </div>
+          <div class="field">
+            <label for="rl-opt">Optimizer Mode</label>
+            <select id="rl-opt">
+              <option value="fp32_adamw">fp32_adamw (16.0 B/p + 2 B/p mirror)</option>
+              <option value="zipsr_sr">zipsr_sr (3.0625 B/p, 0 mirror)</option>
+              <option value="zipsr_kahan" selected>zipsr_kahan (4.0625 B/p, 0 mirror)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="rl-sync">Weight Sync Encoding</label>
+            <select id="rl-sync">
+              <option value="full_bf16">full_bf16 (2 B/param)</option>
+              <option value="sparse_xor_raw">sparse_xor_raw (6 B/changed)</option>
+              <option value="sparse_xor_zstd" selected>sparse_xor_zstd (2 B/changed)</option>
+            </select>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="rl-flip">Flip Ratio (%)</label>
+              <input id="rl-flip" type="number" min="0" max="100" step="0.1" value="2.0">
+            </div>
+            <div class="field">
+              <label for="rl-bw">Link BW (Gbps)</label>
+              <select id="rl-bw"></select>
+            </div>
+          </div>
+          <div class="foot-note" id="rl-source-line">Source: analytical</div>
+        </section>
+
+        <section class="card" aria-label="RL Fleet Sizing Output">
+          <h2>Island Footprint &amp; Sync Wall-Clock</h2>
+          <div class="kpis">
+            <div class="kpi">
+              <div class="k-label">Trainer Memory</div>
+              <div class="k-val" id="rl-kpi-mem">—</div>
+              <div class="k-sub" id="rl-kpi-mirror">—</div>
+            </div>
+            <div class="kpi">
+              <div class="k-label">Trainer GPUs</div>
+              <div class="k-val" id="rl-kpi-tgpu">—</div>
+              <div class="k-sub" id="rl-kpi-tfloor">—</div>
+            </div>
+            <div class="kpi">
+              <div class="k-label">Fleet Sync / Async</div>
+              <div class="k-val" id="rl-kpi-fleet">—</div>
+              <div class="k-sub" id="rl-kpi-rollout">—</div>
+            </div>
+            <div class="kpi">
+              <div class="k-label">Delta Sync Time</div>
+              <div class="k-val" id="rl-kpi-sync">—</div>
+              <div class="k-sub" id="rl-kpi-sync-pct">—</div>
+            </div>
+          </div>
+
+          <div style="overflow-x:auto;">
+            <table class="matrix" id="rl-bw-table"></table>
+          </div>
+          <div class="callout" id="rl-note-box" style="margin-top:12px;">—</div>
+        </section>
+      </div>
+    </div>
   </div>
 
   <script id="zipsr-calc-data" type="application/json">{
   "schema_version": "zipsr_calc.table.v1",
-  "zipsr_version": "0.2.6",
+  "zipsr_version": "0.2.7",
   "gpu_tiers_gib": [
     16,
     24,
@@ -2121,7 +2202,80 @@
         }
       }
     }
-  ]
+  ],
+  "rl_fleet": {
+    "schema_version": "zipsr_calc.rl_fleet.v1",
+    "presets": {
+      "glm53-750b": {
+        "display_name": "GLM-5.3 (~750B MoE, Baseten Ep #1)",
+        "total_params_b": 750.0,
+        "active_params_b": 40.0,
+        "is_moe": true,
+        "rollout_seq_len": 200000,
+        "rollout_steps_per_ep": 100,
+        "rollouts_per_step": 1024,
+        "target_step_wall_s": 600.0,
+        "prefill_tps_per_gpu": 13128.25,
+        "decode_tps_per_gpu": 853.34,
+        "async_overlap_eff": 0.61,
+        "source": "Baseten Ep #1 (eAQ5M44b4lw): 750B, 1024x200K tok / 600s, 88 trainer + 26 prefill + 400 decode B200s"
+      },
+      "kimi-k3-2.8t": {
+        "display_name": "Kimi K3 (2.8T / 104.2B active LatentMoE)",
+        "total_params_b": 2800.0,
+        "active_params_b": 104.2,
+        "is_moe": true,
+        "rollout_seq_len": 200000,
+        "rollout_steps_per_ep": 100,
+        "rollouts_per_step": 1024,
+        "target_step_wall_s": 600.0,
+        "prefill_tps_per_gpu": 5040.0,
+        "decode_tps_per_gpu": 327.6,
+        "async_overlap_eff": 0.61,
+        "source": "Kimi K3 arXiv:2607.24653 (2.8T total / 104.2B active; analytical rollout throughput scaled by active params)"
+      }
+    },
+    "gpu_skus": {
+      "B200_192GB": {
+        "total_gb": 192.0,
+        "hbm_gb": 180.0,
+        "usable_gb": 136.4
+      },
+      "H200_141GB": {
+        "total_gb": 141.0,
+        "hbm_gb": 141.0,
+        "usable_gb": 100.0
+      },
+      "H100_80GB": {
+        "total_gb": 80.0,
+        "hbm_gb": 80.0,
+        "usable_gb": 56.8
+      },
+      "RTX_PRO_6000_96GB": {
+        "total_gb": 96.0,
+        "hbm_gb": 96.0,
+        "usable_gb": 68.2
+      }
+    },
+    "bw_presets_gbps": [
+      10.0,
+      100.0,
+      400.0,
+      3200.0
+    ],
+    "optimizer_bpp": {
+      "fp32_adamw": 16.0,
+      "zipsr_sr": 3.0625,
+      "zipsr_kahan": 4.0625
+    },
+    "sync_bytes_per_changed": {
+      "full_bf16": 2.0,
+      "sparse_xor_raw": 6.0,
+      "sparse_xor_zstd": 2.0
+    },
+    "default_flip_ratio": 0.02,
+    "default_headroom_factor": 1.4
+  }
 }</script>
   <script>
     (function () {
@@ -2677,6 +2831,98 @@
         });
 
         render();
+        initRlFleet();
+      }
+
+      function initRlFleet() {
+        var RL = DATA.rl_fleet;
+        if (!RL) return;
+        var vBtns = document.querySelectorAll("#view-switch .btn");
+        vBtns.forEach(function (b) {
+          b.addEventListener("click", function () {
+            var v = b.getAttribute("data-view");
+            vBtns.forEach(function (x) { x.classList.toggle("active", x === b); });
+            document.getElementById("view-vram").style.display = v === "vram" ? "" : "none";
+            document.getElementById("view-rl").style.display = v === "rl" ? "" : "none";
+          });
+        });
+
+        var pSel = document.getElementById("rl-preset");
+        Object.keys(RL.presets).forEach(function (k) {
+          var o = document.createElement("option");
+          o.value = k;
+          o.textContent = RL.presets[k].display_name;
+          pSel.appendChild(o);
+        });
+        var sSel = document.getElementById("rl-sku");
+        Object.keys(RL.gpu_skus).forEach(function (k) {
+          var o = document.createElement("option");
+          o.value = k;
+          o.textContent = k + " (" + RL.gpu_skus[k].usable_gb + " GB usable)";
+          sSel.appendChild(o);
+        });
+        var bSel = document.getElementById("rl-bw");
+        RL.bw_presets_gbps.forEach(function (bw) {
+          var o = document.createElement("option");
+          o.value = String(bw);
+          o.textContent = bw + " Gbps";
+          if (bw === 100) o.selected = true;
+          bSel.appendChild(o);
+        });
+
+        function renderRl() {
+          var p = RL.presets[pSel.value];
+          var skuName = sSel.value;
+          var usableGb = RL.gpu_skus[skuName].usable_gb;
+          var optMode = document.getElementById("rl-opt").value;
+          var syncMode = document.getElementById("rl-sync").value;
+          var flipPct = Math.max(0, Math.min(100, Number(document.getElementById("rl-flip").value) || 0));
+          var flipRatio = flipPct / 100.0;
+          var bwGbps = Number(bSel.value) || 100;
+          var bpp = RL.optimizer_bpp[optMode];
+          var memGb = p.total_params_b * bpp;
+          var floorG = Math.ceil(memGb / usableGb);
+          var hdr = optMode === "fp32_adamw" ? 1.0 : RL.default_headroom_factor;
+          var tGpus = Math.ceil((memGb * hdr) / usableGb);
+          var tps = (p.rollouts_per_step * p.rollout_seq_len) / p.target_step_wall_s;
+          var prefG = Math.ceil(tps / p.prefill_tps_per_gpu);
+          var decG = Math.ceil(tps / p.decode_tps_per_gpu);
+          var syncTot = tGpus + prefG + decG;
+          var asyncTot = Math.ceil(syncTot * (1.0 - p.async_overlap_eff));
+          var fullGb = p.total_params_b * 2.0;
+          var deltaGb = syncMode === "full_bf16" ? fullGb : p.total_params_b * flipRatio * RL.sync_bytes_per_changed[syncMode];
+          var deltaS = (deltaGb * 8.0) / bwGbps;
+          var mirrorGb = optMode === "fp32_adamw" ? fullGb : 0.0;
+
+          document.getElementById("rl-kpi-mem").textContent = (memGb / 1000.0).toFixed(3) + " TB";
+          document.getElementById("rl-kpi-mirror").textContent = "mirror: " + mirrorGb.toFixed(0) + " GB host";
+          document.getElementById("rl-kpi-tgpu").textContent = tGpus + " " + skuName.split("_")[0];
+          document.getElementById("rl-kpi-tfloor").textContent = "floor " + floorG + " (hdr " + hdr.toFixed(2) + "x)";
+          document.getElementById("rl-kpi-fleet").textContent = syncTot + " / ~" + asyncTot;
+          document.getElementById("rl-kpi-rollout").textContent = "prefill " + prefG + " + decode " + decG;
+          document.getElementById("rl-kpi-sync").textContent = deltaS.toFixed(2) + " s";
+          document.getElementById("rl-kpi-sync-pct").textContent = (100.0 * deltaS / p.target_step_wall_s).toFixed(2) + "% of " + p.target_step_wall_s + "s";
+          document.getElementById("rl-source-line").textContent = "Source: " + p.source;
+          document.getElementById("rl-note-box").textContent =
+            "ANALYTICAL: full BF16 = " + fullGb.toFixed(1) + " GB, active delta = " + deltaGb.toFixed(2) +
+            " GB @ " + flipPct.toFixed(2) + "% flip. Target rollout rate: " + Math.round(tps).toLocaleString() + " tok/s.";
+
+          var tbl = "<thead><tr><th>Link BW</th><th>Full BF16 (s)</th><th>Sparse Raw 6B (s)</th><th>Sparse zstd 2B (s)</th><th>zstd % of Step</th></tr></thead><tbody>";
+          RL.bw_presets_gbps.forEach(function (bw) {
+            var sFull = (fullGb * 8.0) / bw;
+            var sRaw = (p.total_params_b * flipRatio * RL.sync_bytes_per_changed.sparse_xor_raw * 8.0) / bw;
+            var sZstd = (p.total_params_b * flipRatio * RL.sync_bytes_per_changed.sparse_xor_zstd * 8.0) / bw;
+            tbl += "<tr><td>" + bw + " Gbps</td><td>" + sFull.toFixed(1) + " s</td><td>" + sRaw.toFixed(2) + " s</td><td>" + sZstd.toFixed(2) + " s</td><td>" + (100.0 * sZstd / p.target_step_wall_s).toFixed(2) + "%</td></tr>";
+          });
+          tbl += "</tbody>";
+          document.getElementById("rl-bw-table").innerHTML = tbl;
+        }
+
+        ["rl-preset", "rl-sku", "rl-opt", "rl-sync", "rl-flip", "rl-bw"].forEach(function (id) {
+          document.getElementById(id).addEventListener("input", renderRl);
+          document.getElementById(id).addEventListener("change", renderRl);
+        });
+        renderRl();
       }
 
       init();

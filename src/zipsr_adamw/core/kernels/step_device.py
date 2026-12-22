@@ -182,7 +182,7 @@ def _zipsr_adamw_block_step_device(
 ):
     """Single canonical block-128 ZipSR-AdamW step core with composable `tl.constexpr EPILOGUE`.
 
-    Returns `(cta_amax_out, mon_sub_ulp_add, mon_caut_add, mon_valid_add)`.
+    Returns `(cta_amax_out, mon_sub_ulp_add, mon_caut_add, mon_flip_add, mon_valid_add)`.
     """
     flt_max_f: tl.constexpr = 3.4028234663852886e38
     tgt_seed_xor: tl.constexpr = 0x517CC1B727220A95
@@ -386,6 +386,19 @@ def _zipsr_adamw_block_step_device(
         else:
             m_store = m_new + tl.minimum(tl.maximum(fb, -cap), cap)
 
+    mon_flip_add = 0.0
+    if EPILOGUE == 3:
+        if WEIGHT_MODE == 0:
+            _w_old_bits = w.to(tl.uint32, bitcast=True)
+            _w_new_bits = w_post_f32.to(tl.uint32, bitcast=True)
+        else:
+            _w_old_bits = w.to(tl.bfloat16).to(tl.uint16, bitcast=True)
+            _w_new_bits = w_post_f32.to(tl.bfloat16).to(tl.uint16, bitcast=True)
+        _mon_flip = ((_w_old_bits ^ _w_new_bits) != 0).to(tl.float32)
+        if HAS_MASK:
+            _mon_flip = _mon_flip * valid_f
+        mon_flip_add = tl.sum(_mon_flip, axis=0)
+
     cta_amax_out = cta_amax_in
     if EPILOGUE == 1:
         if FP8_SUBMODE == 0 or FP8_SUBMODE == 3:
@@ -519,7 +532,7 @@ def _zipsr_adamw_block_step_device(
                 TARGET_MODE=TARGET_MODE,
             )
 
-    return cta_amax_out, mon_sub_add, mon_caut_add, mon_valid_add
+    return cta_amax_out, mon_sub_add, mon_caut_add, mon_flip_add, mon_valid_add
 
 
 __all__ = [
