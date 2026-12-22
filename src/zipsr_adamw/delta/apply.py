@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import warnings
@@ -268,6 +269,40 @@ def _load_tensor_bundle(
     return tensors, md
 
 
+def _aggregate_energy_metrics(
+    entries: Sequence[tuple[str, float, float, float, float]],
+) -> dict[str, Any]:
+    """Compute Frobenius-squared weighted global energy and worst-layer diagnostics."""
+    if not entries:
+        return {
+            "global_energy_captured": 1.0,
+            "min_layer_energy_captured": 1.0,
+            "min_layer_energy_key": "",
+        }
+    min_key, min_cap, _, _, _ = min(entries, key=lambda item: (item[1], item[0]))
+    all_finite_sq = all(math.isfinite(ke) and math.isfinite(te) for _, _, ke, te, _ in entries)
+    sum_te = sum(te for _, _, _, te, _ in entries)
+    if all_finite_sq and sum_te > 0.0 and math.isfinite(sum_te):
+        global_e = sum(ke for _, _, ke, _, _ in entries) / sum_te
+    else:
+        max_fro = max(fn for _, _, _, _, fn in entries)
+        if max_fro == 0.0:
+            global_e = 1.0
+        else:
+            weights = [(fn / max_fro) ** 2 for _, _, _, _, fn in entries]
+            w_sum = sum(weights)
+            global_e = (
+                sum(w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True)) / w_sum
+                if w_sum > 0.0
+                else 1.0
+            )
+    return {
+        "global_energy_captured": float(global_e),
+        "min_layer_energy_captured": float(min_cap),
+        "min_layer_energy_key": str(min_key),
+    }
+
+
 def export_delta(
     base_source: Mapping[str, torch.Tensor] | str | Path,
     ft_source: Mapping[str, torch.Tensor] | str | Path,
@@ -336,6 +371,7 @@ def export_delta(
     layer_stats: dict[str, Any] = {}
     base_bytes = 0
     rel_errors: list[float] = []
+    energy_entries: list[tuple[str, float, float, float, float]] = []
 
     if norm_fmt in ("peft-lora", "diffusers-lora", "comfyui-lora"):
         explicit_targets = set(target_modules) if target_modules else set()
@@ -388,9 +424,19 @@ def export_delta(
             layer_stats[key] = st
             base_bytes += int(w_ft.numel() * w_ft.element_size())
             rel_errors.append(float(st["rel_fro_error"]))
+            energy_entries.append(
+                (
+                    key,
+                    float(st["energy_captured"]),
+                    float(st["kept_energy"]),
+                    float(st["total_energy"]),
+                    float(st["fro_norm"]),
+                )
+            )
 
         if not out_tensors:
             raise ValueError("export_delta matched 0 2D layers for LoRA export.")
+        energy_metrics = _aggregate_energy_metrics(energy_entries)
 
         if norm_fmt == "peft-lora":
             # Preserve unique non-colliding module suffixes when leaf names collide across branches.
@@ -432,6 +478,7 @@ def export_delta(
                 "delta_bytes": delta_bytes,
                 "compression_ratio": (delta_bytes / base_bytes) if base_bytes > 0 else 1.0,
                 "mean_rel_fro_error": sum(rel_errors) / len(rel_errors),
+                **energy_metrics,
                 "rank_pattern": rank_pattern,
                 "layers": layer_stats,
                 "out_path": str(out_p),
@@ -462,6 +509,7 @@ def export_delta(
             "delta_bytes": delta_bytes,
             "compression_ratio": (delta_bytes / base_bytes) if base_bytes > 0 else 1.0,
             "mean_rel_fro_error": sum(rel_errors) / len(rel_errors),
+            **energy_metrics,
             "out_path": str(saved),
         }
 
@@ -532,8 +580,18 @@ def export_delta(
         meta_ls[key] = {"shape": [int(d) for d in w_ft.shape], "dtype": dtype, "stats": st_ls}
         base_bytes += int(w_ft.numel() * w_ft.element_size())
         rel_errors.append(float(st_ls["rel_fro_error"]))
+        energy_entries.append(
+            (
+                key,
+                float(st_ls["energy_captured"]),
+                float(st_ls["kept_energy"]),
+                float(st_ls["total_energy"]),
+                float(st_ls["fro_norm"]),
+            )
+        )
     if not meta_ls:
         raise ValueError("lora-sparse matched 0 2D tensors.")
+    energy_metrics = _aggregate_energy_metrics(energy_entries)
     saved = _save_tensor_bundle(
         out_tensors,
         out_p,
@@ -553,6 +611,7 @@ def export_delta(
         "delta_bytes": delta_bytes,
         "compression_ratio": (delta_bytes / base_bytes) if base_bytes > 0 else 1.0,
         "mean_rel_fro_error": sum(rel_errors) / len(rel_errors),
+        **energy_metrics,
         "out_path": str(saved),
     }
 

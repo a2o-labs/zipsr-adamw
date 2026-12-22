@@ -566,8 +566,10 @@ import zipsr_adamw
 assert zipsr_adamw.__version__ == "0.2.5"
 bare = [m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw.")]
 assert len(bare) == 1, bare
-for attr in ("ZipSRMonitor", "MONITOR_METRIC_KEYS", "WandBSink", "PrometheusOTelSink", "CallbackSink"):
-    assert attr in zipsr_adamw.__all__
+assert "ZipSRMonitor" in zipsr_adamw.__all__
+for attr in ("MONITOR_METRIC_KEYS", "WandBSink", "PrometheusOTelSink", "CallbackSink"):
+    assert attr in zipsr_adamw._COMPAT_EXPORTS
+    assert hasattr(zipsr_adamw, attr)
 _ = zipsr_adamw.ZipSRMonitor
 blocked_loaded = [m for m in sys.modules if m.split(".")[0] in BLOCKED]
 assert blocked_loaded == [], blocked_loaded

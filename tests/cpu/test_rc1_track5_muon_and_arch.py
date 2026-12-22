@@ -214,18 +214,19 @@ def test_rt20_16_17_v013_compat_add_group_nan_guard_state_dup_and_bf16_ns() -> N
 
 def test_rt20_19_lazy_imports_and_public_all_exports(tmp_path: Path) -> None:
     # Top-level and kernels exports include M2.1 / M2.3 / M2.5 public symbols.
+    assert "ZipSRWeightSync" in zipsr_adamw.__all__
+    assert hasattr(zipsr_adamw, "ZipSRWeightSync")
     for sym in (
         "DualPagedMoEHandle",
         "ExpertLRUCache",
         "attach_dual_paged_moe_hooks",
-        "ZipSRWeightSync",
         "sr_cast_fp32_to_bf16",
         "default_moe_weight_mapper",
         "FlattenedTensorMetadata",
         "ZipSRFlattenedTensorBucket",
         "compute_muon_trunk_bytes_per_param",
     ):
-        assert sym in zipsr_adamw.__all__
+        assert sym in zipsr_adamw._COMPAT_EXPORTS
         assert hasattr(zipsr_adamw, sym)
 
     for ksym in (

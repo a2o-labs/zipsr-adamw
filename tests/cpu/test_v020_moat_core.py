@@ -478,12 +478,16 @@ def test_rt12_fixes_and_public_graduation() -> None:
     for sym in (
         "HostPolyakEMA",
         "ExpertPagedZipSR",
-        "estimate_moe_host_ram_bytes",
         "FSDP2StepInBackwardController",
+    ):
+        assert sym in zipsr_adamw.__all__, f"Missing public export: {sym}"
+    for sym in (
+        "estimate_moe_host_ram_bytes",
         "ZeroSyncInBackwardClipper",
         "validate_or_rescale_ema_norm_for_world_size",
     ):
-        assert sym in zipsr_adamw.__all__, f"Missing public export: {sym}"
+        assert sym in zipsr_adamw._COMPAT_EXPORTS, f"Missing compat export: {sym}"
+        assert hasattr(zipsr_adamw, sym)
     assert FSDP2StepInBackwardController in (
         zipsr_adamw.FSDP2StepInBackwardController,
         zdist.FSDP2StepInBackwardController,

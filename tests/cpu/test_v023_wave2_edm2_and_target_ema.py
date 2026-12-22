@@ -61,15 +61,12 @@ def _make_qstate(p: torch.Tensor, *, with_kahan: bool = False) -> dict[str, Any]
 
 
 def test_wave2_exports_and_edm2_cubic_accuracy() -> None:
-    assert len(zipsr_adamw.__all__) == 103
-    for sym in (
-        "HostEDM2MultiEMA",
-        "TargetEMAEpilogueHandle",
-        "attach_target_encoder_ema_epilogue",
-        "edm2_exp_to_std",
-        "edm2_std_to_exp",
-    ):
+    assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
+    for sym in ("HostEDM2MultiEMA", "attach_target_encoder_ema_epilogue"):
         assert sym in zipsr_adamw.__all__
+    for sym in ("TargetEMAEpilogueHandle", "edm2_exp_to_std", "edm2_std_to_exp"):
+        assert sym in zipsr_adamw._COMPAT_EXPORTS
+        assert hasattr(zipsr_adamw, sym)
 
     for s_rel in (0.01, 0.05, 0.10, 0.20, 12.0**-0.5):
         gamma = edm2_std_to_exp(s_rel)

@@ -448,7 +448,7 @@ if __name__ == "__main__":
 
 def test_stage2_invariants_and_lazy_imports() -> None:
     assert zipsr_adamw.__version__ == "0.2.5"
-    assert len(zipsr_adamw.__all__) == 103
+    assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     optim_lines = sum(1 for _ in (SRC_ROOT / "optim.py").open(encoding="utf-8"))
     triton_lines = sum(1 for _ in (SRC_ROOT / "kernels" / "triton_v3.py").open(encoding="utf-8"))
     # Adjusted for v0.2.2 mechanical `ruff format` (841->1017 and 732->1163, 0 logic growth).
@@ -482,8 +482,11 @@ import zipsr_adamw
 assert zipsr_adamw.__version__ == "0.2.5"
 bare = [m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw.")]
 assert len(bare) == 1, bare
-for attr in ("HSDPReplicaHashPatrol", "clip_grad_norm_4d_mesh", "build_zipsr_mp_policy_kwargs", "compute_tensor_fnv64_xor_ref"):
+for attr in ("HSDPReplicaHashPatrol", "clip_grad_norm_4d_mesh"):
     assert attr in zipsr_adamw.__all__
+for attr in ("build_zipsr_mp_policy_kwargs", "compute_tensor_fnv64_xor_ref"):
+    assert attr in zipsr_adamw._COMPAT_EXPORTS
+    assert hasattr(zipsr_adamw, attr)
 _ = (
     zipsr_adamw.HSDPReplicaHashPatrol,
     zipsr_adamw.clip_grad_norm_4d_mesh,
@@ -501,7 +504,7 @@ print("DEV2_LAZY_OK", len(bare), len(zipsr_adamw.__all__))
         check=False,
     )
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
-    assert "DEV2_LAZY_OK 1 103" in proc.stdout
+    assert f"DEV2_LAZY_OK 1 {len(zipsr_adamw.__all__)}" in proc.stdout
 
     m_lin = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
     with pytest.raises(ValueError):

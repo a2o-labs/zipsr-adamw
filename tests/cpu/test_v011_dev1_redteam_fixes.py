@@ -622,7 +622,8 @@ def test_rt11_rt13_packaging_mixin_and_fsdp2_hardening() -> None:
     """RT-11 & RT-13/RT-10: version 0.1.3, org URLs, mixin safe default, Direction #3 graduated."""
     assert zipsr_adamw.__version__ == "0.2.5"
     assert "FSDP2StepInBackwardController" in zipsr_adamw.__all__
-    assert "ZeroSyncInBackwardClipper" in zipsr_adamw.__all__
+    assert "ZeroSyncInBackwardClipper" in zipsr_adamw._COMPAT_EXPORTS
+    assert hasattr(zipsr_adamw, "ZeroSyncInBackwardClipper")
     assert "FSDP2StepInBackwardController" in zdist.__all__
     assert "ZeroSyncInBackwardClipper" in zdist.__all__
     assert ZipSRTrainerMixin.zipsr_optimizer_overrides is None

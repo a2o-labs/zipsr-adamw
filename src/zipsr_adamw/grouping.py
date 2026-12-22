@@ -281,11 +281,19 @@ _HEAD_ONLY_MODALITY_FP32_TOKENS: tuple[str, ...] = (
     "proj_out_2",
     "norm_out",
 )
-_NON_HEAD_MODALITY_FP32_TOKENS: tuple[str, ...] = _VLA_FP32_HEAD_TOKENS + tuple(
-    t for t in _DIT_COND_FP32_TOKENS if t not in _HEAD_ONLY_MODALITY_FP32_TOKENS
+_QWEN4_SMALL_ROUTING_FP32_TOKENS: tuple[str, ...] = (
+    "block_inject_weight",
+    "index_qk_proj",
+)
+_NON_HEAD_MODALITY_FP32_TOKENS: tuple[str, ...] = (
+    _VLA_FP32_HEAD_TOKENS
+    + tuple(t for t in _DIT_COND_FP32_TOKENS if t not in _HEAD_ONLY_MODALITY_FP32_TOKENS)
+    + _QWEN4_SMALL_ROUTING_FP32_TOKENS
 )
 
-_MODALITY_FP32_TOKENS: tuple[str, ...] = _VLA_FP32_HEAD_TOKENS + _DIT_COND_FP32_TOKENS
+_MODALITY_FP32_TOKENS: tuple[str, ...] = (
+    _VLA_FP32_HEAD_TOKENS + _DIT_COND_FP32_TOKENS + _QWEN4_SMALL_ROUTING_FP32_TOKENS
+)
 _ADALN_CLASS_PREFIXES: tuple[str, ...] = ("AdaLayerNorm", "AdaRMSNorm")
 
 
@@ -972,6 +980,16 @@ def _build_groups_from_named_params(
         if not params:
             continue
         grp: dict[str, Any] = dict(extra_group_meta) if extra_group_meta is not None else {}
+        grp_emb_mode: str | None
+        if is_emb:
+            if is_emb_rowv:
+                grp_emb_mode = canon_emb_mode
+            elif is_fp32_state and canon_emb_mode == "row_v_int8_m":
+                grp_emb_mode = "fp32"
+            else:
+                grp_emb_mode = canon_emb_mode
+        else:
+            grp_emb_mode = None
         grp.update(
             {
                 "params": params,
@@ -981,6 +999,8 @@ def _build_groups_from_named_params(
                 "eps": eff_eps,
                 "weight_decay": eff_wd,
                 "zipsr_emb": bool(is_emb),
+                "is_embedding": bool(is_emb),
+                "emb_state_mode": grp_emb_mode,
                 "zipsr_norm": bool(is_norm),
                 "fp32_state": bool(is_fp32_state),
                 "cautious_exempt": bool(is_exempt),
@@ -1124,6 +1144,8 @@ def split_zipsr_param_groups(
     Attaches plain JSON-safe metadata keys to each group dictionary so optimizer semantics
     survive `state_dict` / `load_state_dict` and do not rely solely on `id(p)`:
       - `zipsr_emb` (`bool`): embedding and learnable multimodal token parameters
+      - `is_embedding` (`bool`): canonical alias matching `zipsr_emb`
+      - `emb_state_mode` (`str | None`): embedding optimizer mode (`"4bit"`, `"fp32"`, `"row_v_int8_m"`, or `None`)
       - `zipsr_norm` (`bool`): 1D normalization / AdaLayerNorm / SSM parameters
       - `fp32_state` (`bool`): keep optimizer state in FP32
       - `cautious_exempt` (`bool`): skip Cautious masking
@@ -1210,6 +1232,8 @@ def tag_zipsr_param_groups(
         "eps",
         "weight_decay",
         "zipsr_emb",
+        "is_embedding",
+        "emb_state_mode",
         "zipsr_norm",
         "fp32_state",
         "cautious_exempt",

@@ -159,7 +159,7 @@ import zipsr_adamw
 assert zipsr_adamw.__version__ == "0.2.5", zipsr_adamw.__version__
 bare_mods = sorted(m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw."))
 assert len(bare_mods) == 1, f"Expected bare import=1, got {bare_mods}"
-assert len(zipsr_adamw.__all__) >= 70, len(zipsr_adamw.__all__)
+assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}, len(zipsr_adamw.__all__)
 
 import zipsr_adamw.kernels
 triton_submods = sorted(m for m in sys.modules if m.startswith("zipsr_adamw.kernels.triton_"))

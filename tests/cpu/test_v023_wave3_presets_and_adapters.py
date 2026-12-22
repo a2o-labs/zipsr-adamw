@@ -61,7 +61,7 @@ class _MiniVLM(nn.Module):
 
 
 def test_wave3_exports_and_all_five_presets_plus_rlvr_champion() -> None:
-    assert len(zipsr_adamw.__all__) == 103
+    assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     assert "PRESET_CONFIGS" in zipsr_adamw.__all__
     assert "build_zipsr_preset" in zipsr_adamw.__all__
     assert set(PRESET_CONFIGS.keys()) == {

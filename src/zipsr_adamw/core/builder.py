@@ -15,9 +15,10 @@
 
 from __future__ import annotations
 
+import logging
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -27,9 +28,11 @@ from .._dtensor import unwrap_local
 from ..controller import DEFAULT_TRANSIENT_FP32_MIN_GA, ZipsrEmb32StepController
 from ..distributed.ddp_controller import DDPTransientFP32GradController
 from ..grouping import (
+    _SSM_FP32_TOKENS,
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
     ParamOverrideRule,
     _collect_module_maps,
+    _is_conv_param_name,
     _is_inside_repeating_block,
     _name_matches_patterns,
     is_modality_fp32_param_name,
@@ -40,6 +43,8 @@ from ..grouping import (
 
 if TYPE_CHECKING:
     from ..optim import ZipSRAdamW
+
+_GROUPING_LOGGER = logging.getLogger("zipsr_adamw")
 
 
 @dataclass
@@ -54,6 +59,118 @@ class ZipSRBundle:
     ema: Any | None = None
     target_ema_handle: Any | None = None
     anchor: Any | None = None
+    grouping_summary: dict[str, Any] = field(default_factory=dict)
+
+
+def _collapse_param_pattern(name: str) -> str:
+    if not name:
+        return "<unnamed>"
+    return ".".join("N" if seg.isdigit() else seg for seg in str(name).split("."))
+
+
+def _compute_grouping_summary(
+    groups: Sequence[Mapping[str, Any]],
+    *,
+    mode: str,
+    adaln_ids: set[int],
+    conv_ids: set[int],
+) -> dict[str, Any]:
+    seen_ids: set[int] = set()
+    total_params = 0
+    quant_params = 0
+    quant_tensors = 0
+    rowv_params = 0
+    rowv_tensors = 0
+    fp32_params = 0
+    fp32_tensors = 0
+    fp32_breakdown: dict[str, int] = {
+        "embeddings": 0,
+        "norms": 0,
+        "ssm": 0,
+        "adaln": 0,
+        "conv": 0,
+        "modality": 0,
+        "other": 0,
+    }
+    fp32_patterns: dict[str, list[int]] = {}
+
+    for grp in groups:
+        params = grp["params"]
+        p_names = grp.get("param_names") or [""] * len(params)
+        is_fp32_grp_state = (
+            bool(grp.get("fp32_state", False)) or str(grp.get("mode", mode)) == "fp32_master"
+        )
+        is_emb_grp = bool(grp.get("zipsr_emb", False))
+        is_norm_grp = bool(grp.get("zipsr_norm", False))
+        is_rowv_grp = bool(grp.get("emb_row_v_int8_m", False))
+        for name, p in zip(p_names, params, strict=True):
+            if not p.requires_grad:
+                continue
+            pid = id(p)
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            p_loc = unwrap_local(p)
+            n_elem = int(p_loc.numel())
+            total_params += n_elem
+            if is_fp32_grp_state:
+                fp32_params += n_elem
+                fp32_tensors += 1
+                if is_emb_grp:
+                    fp32_breakdown["embeddings"] += n_elem
+                elif name and _name_matches_patterns(name, _SSM_FP32_TOKENS):
+                    fp32_breakdown["ssm"] += n_elem
+                elif pid in adaln_ids:
+                    fp32_breakdown["adaln"] += n_elem
+                elif is_norm_grp:
+                    fp32_breakdown["norms"] += n_elem
+                elif pid in conv_ids or (name and _is_conv_param_name(name, p)):
+                    fp32_breakdown["conv"] += n_elem
+                elif name and is_modality_fp32_param_name(name):
+                    fp32_breakdown["modality"] += n_elem
+                else:
+                    fp32_breakdown["other"] += n_elem
+                pat = _collapse_param_pattern(name)
+                entry = fp32_patterns.get(pat)
+                if entry is None:
+                    fp32_patterns[pat] = [1, n_elem]
+                else:
+                    entry[0] += 1
+                    entry[1] += n_elem
+            elif is_rowv_grp:
+                rowv_params += n_elem
+                rowv_tensors += 1
+            else:
+                quant_params += n_elem
+                quant_tensors += 1
+
+    denom = float(total_params)
+    top_patterns = [
+        {
+            "pattern": pat,
+            "count": cnt,
+            "params": p_cnt,
+            "fraction": (p_cnt / denom) if total_params > 0 else 0.0,
+        }
+        for pat, (cnt, p_cnt) in sorted(
+            fp32_patterns.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0])
+        )[:3]
+    ]
+    return {
+        "mode": str(mode),
+        "total_trainable_params": total_params,
+        "quant_4bit_params": quant_params,
+        "quant_4bit_tensors": quant_tensors,
+        "quant_4bit_fraction": (quant_params / denom) if total_params > 0 else 0.0,
+        "row_v_int8_m_params": rowv_params,
+        "row_v_int8_m_tensors": rowv_tensors,
+        "row_v_int8_m_fraction": (rowv_params / denom) if total_params > 0 else 0.0,
+        "fp32_state_params": fp32_params,
+        "fp32_state_tensors": fp32_tensors,
+        "fp32_state_fraction": (fp32_params / denom) if total_params > 0 else 0.0,
+        "fp32_breakdown": fp32_breakdown,
+        "top_fp32_patterns": top_patterns,
+    }
 
 
 def build_zipsr_adamw(
@@ -115,6 +232,8 @@ def build_zipsr_adamw(
     ) = None,
     param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     warn_non_multiple: str = "summary",
+    log_grouping_summary: bool = True,
+    fp32_warn_threshold: float = 0.15,
 ) -> ZipSRBundle:
     """Build a configured `ZipSRAdamW` optimizer plus optional step/DDP controllers."""
     if use_ddp_transient_hook and step_in_backward:
@@ -201,6 +320,68 @@ def build_zipsr_adamw(
 
     exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats)
     all_groups = quant_groups + fp32_groups
+    _param_mod_map, conv_ids, adaln_ids = _collect_module_maps(model)
+    grouping_summary = _compute_grouping_summary(
+        all_groups,
+        mode=mode,
+        adaln_ids=adaln_ids,
+        conv_ids=conv_ids,
+    )
+    if log_grouping_summary:
+        _GROUPING_LOGGER.info(
+            "ZipSR grouping (mode=%s, trainable=%d): quant_4bit=%d (%.2f%%), "
+            "row_v_int8_m=%d (%.2f%%), fp32_state=%d (%.2f%%)",
+            mode,
+            grouping_summary["total_trainable_params"],
+            grouping_summary["quant_4bit_params"],
+            grouping_summary["quant_4bit_fraction"] * 100.0,
+            grouping_summary["row_v_int8_m_params"],
+            grouping_summary["row_v_int8_m_fraction"] * 100.0,
+            grouping_summary["fp32_state_params"],
+            grouping_summary["fp32_state_fraction"] * 100.0,
+        )
+        bd = grouping_summary["fp32_breakdown"]
+        _GROUPING_LOGGER.info(
+            "ZipSR fp32 breakdown: embeddings=%d, norms=%d, ssm=%d, adaln=%d, "
+            "conv=%d, modality=%d, other=%d",
+            bd["embeddings"],
+            bd["norms"],
+            bd["ssm"],
+            bd["adaln"],
+            bd["conv"],
+            bd["modality"],
+            bd["other"],
+        )
+        top_str = (
+            ", ".join(
+                f"{item['pattern']}(n={item['count']}, {item['params']} params, "
+                f"{item['fraction'] * 100.0:.2f}%)"
+                for item in grouping_summary["top_fp32_patterns"]
+            )
+            if grouping_summary["top_fp32_patterns"]
+            else "none"
+        )
+        _GROUPING_LOGGER.info("ZipSR top fp32 patterns: %s", top_str)
+
+    if (
+        float(fp32_warn_threshold) > 0.0
+        and mode != "fp32_master"
+        and grouping_summary["total_trainable_params"] > 0
+        and grouping_summary["fp32_state_fraction"] > float(fp32_warn_threshold)
+    ):
+        top_warn = ", ".join(
+            f"{item['pattern']} ({item['params']} params, {item['fraction'] * 100.0:.2f}%)"
+            for item in grouping_summary["top_fp32_patterns"]
+        )
+        warnings.warn(
+            f"ZipSR FP32-state trainable parameters are "
+            f"{grouping_summary['fp32_state_fraction'] * 100.0:.2f}% "
+            f"({grouping_summary['fp32_state_params']}/{grouping_summary['total_trainable_params']}), "
+            f"exceeding fp32_warn_threshold={float(fp32_warn_threshold) * 100.0:.1f}%. "
+            f"Top FP32 patterns: {top_warn or 'none'}.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     optimizer = _ZipSRAdamWCls(
         all_groups,
@@ -284,6 +465,7 @@ def build_zipsr_adamw(
         ddp_controller=ddp_ctl,
         emb_param_ids=emb_ids,
         norm_param_ids=norm_ids,
+        grouping_summary=grouping_summary,
     )
 
 

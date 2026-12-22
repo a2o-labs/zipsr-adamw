@@ -48,7 +48,8 @@ def _bit_pattern_bf16(bits_u16: list[int]) -> torch.Tensor:
 
 def test_v024_exports_and_sft_low_forget_preset() -> None:
     assert zipsr_adamw.__version__ == "0.2.5"
-    assert len(zipsr_adamw.__all__) == 103
+    assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
+    assert set(zipsr_adamw._PUBLIC_EXPORTS).isdisjoint(zipsr_adamw._COMPAT_EXPORTS)
     assert "HostAnchorW0" in zipsr_adamw.__all__
     assert "wise_ft_blend" in zipsr_adamw.__all__
     cfg = PRESET_CONFIGS["sft_low_forget"]

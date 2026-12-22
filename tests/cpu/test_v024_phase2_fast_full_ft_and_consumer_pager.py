@@ -102,7 +102,7 @@ def _install_mock_liger(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, A
 def test_phase2_lazy_exports_and_no_eager_liger_import() -> None:
     for name in ("FastFullFTBundle", "activation_offload_context", "enable_fast_full_ft"):
         assert name in zipsr_adamw.__all__
-    assert len(zipsr_adamw.__all__) == 103
+    assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     repo_src = Path(__file__).resolve().parents[2] / "src"
     code = (
         "import sys;"
@@ -119,7 +119,7 @@ def test_phase2_lazy_exports_and_no_eager_liger_import() -> None:
         capture_output=True,
         text=True,
     )
-    assert "P2_LAZY_OK 103" in proc.stdout
+    assert f"P2_LAZY_OK {len(zipsr_adamw.__all__)}" in proc.stdout
 
 
 def test_liger_conflict_guard_zipsr_vs_liger_lm_head(monkeypatch: pytest.MonkeyPatch) -> None:

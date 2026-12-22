@@ -120,6 +120,8 @@ def randomized_svd_lowrank(
             {
                 "rank": r_zero,
                 "energy_captured": 1.0,
+                "kept_energy": 0.0,
+                "total_energy": 0.0,
                 "fro_norm": 0.0,
                 "fro_error": 0.0,
                 "rel_fro_error": 0.0,
@@ -179,10 +181,22 @@ def randomized_svd_lowrank(
     rel_err = fro_err_scaled / fro_norm_scaled if fro_norm_scaled > 0.0 else 0.0
     kept_e_scaled = float((s_r * s_r).sum().item())
     energy_cap = kept_e_scaled / total_energy_scaled if total_energy_scaled > 0.0 else 1.0
+    scale_sq = scale * scale
+    if math.isfinite(scale_sq) and scale_sq > 0.0:
+        total_energy = total_energy_scaled * scale_sq
+        kept_energy = kept_e_scaled * scale_sq
+    elif scale > 1.0:
+        total_energy = float("inf")
+        kept_energy = float("inf") if kept_e_scaled > 0.0 else 0.0
+    else:
+        total_energy = 0.0
+        kept_energy = 0.0
 
     stats: dict[str, Any] = {
         "rank": int(r_eff),
         "energy_captured": energy_cap,
+        "kept_energy": kept_energy,
+        "total_energy": total_energy,
         "fro_norm": fro_norm,
         "fro_error": fro_err,
         "rel_fro_error": rel_err,

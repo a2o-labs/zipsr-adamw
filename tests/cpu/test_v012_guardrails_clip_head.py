@@ -69,7 +69,8 @@ def test_version_and_exports_v012_dev0() -> None:
     assert ZipSRFSDP2LMHead is LossesZipSRFSDP2LMHead
     assert "ZipSRFSDP2LMHead" in zipsr_adamw.__all__
     assert "FSDP2StepInBackwardController" in zipsr_adamw.__all__
-    assert "ZeroSyncInBackwardClipper" in zipsr_adamw.__all__
+    assert "ZeroSyncInBackwardClipper" in zipsr_adamw._COMPAT_EXPORTS
+    assert hasattr(zipsr_adamw, "ZeroSyncInBackwardClipper")
 
 
 def test_item2_direct_module_and_named_params_autogroup_no_mutation() -> None:
