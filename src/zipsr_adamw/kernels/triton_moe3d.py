@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -780,7 +780,7 @@ def step_moe3d_cpu_ref(
         )
 
     if isinstance(lr_scale, torch.Tensor):
-        sc_f = float(lr_scale.detach().reshape(()).tolist())
+        sc_f = float(cast(float, lr_scale.detach().reshape(()).tolist()))
     elif lr_scale is not None:
         sc_f = float(lr_scale)
     else:
@@ -1332,9 +1332,14 @@ def launch_zipsr_moe3d_step(
         if expert_id_map is not None
         else (dummies["dummy_i64"] if use_captured else p_2d)
     )
-    has_monitor = monitor_row is not None and monitor_cnt is not None
-    mon_row_arg = monitor_row if has_monitor else dummies["dummy_f32"]
-    mon_cnt_arg = monitor_cnt if has_monitor else dummies["dummy_f32"]
+    if monitor_row is not None and monitor_cnt is not None:
+        has_monitor = True
+        mon_row_arg = monitor_row
+        mon_cnt_arg = monitor_cnt
+    else:
+        has_monitor = False
+        mon_row_arg = dummies["dummy_f32"]
+        mon_cnt_arg = dummies["dummy_f32"]
 
     lkwargs = triton_launch_kwargs(
         dev,

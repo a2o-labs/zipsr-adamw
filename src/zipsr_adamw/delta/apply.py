@@ -122,7 +122,7 @@ def _load_pt_safe(path: Path, *, allow_unsafe_pickle: bool = False) -> Any:
 def _load_safetensors_file(path: Path) -> dict[str, torch.Tensor]:
     _reject_symlink(path, "input")
     try:
-        from safetensors.torch import load_file as st_load_file  # type: ignore[import-not-found]
+        from safetensors.torch import load_file as st_load_file
     except ImportError as exc:
         raise ImportError("Loading .safetensors requires optional package 'safetensors'.") from exc
     return dict(st_load_file(str(path), device="cpu"))
@@ -135,7 +135,7 @@ def _save_safetensors_file(
 ) -> None:
     _reject_symlink(path, "output")
     try:
-        from safetensors.torch import save_file as st_save_file  # type: ignore[import-not-found]
+        from safetensors.torch import save_file as st_save_file
     except ImportError as exc:
         raise ImportError("Saving .safetensors requires optional package 'safetensors'.") from exc
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -260,10 +260,10 @@ def _load_tensor_bundle(
                 )
         return {str(k): v for k, v in raw.items() if isinstance(v, torch.Tensor)}, {}
     try:
-        from safetensors import safe_open  # type: ignore[import-not-found]
+        from safetensors import safe_open
     except ImportError as exc:
         raise ImportError("Loading .safetensors requires optional package 'safetensors'.") from exc
-    with safe_open(str(path), framework="pt", device="cpu") as f:  # type: ignore[attr-defined]
+    with safe_open(str(path), framework="pt", device="cpu") as f:
         md = dict(f.metadata() or {})
         tensors = {k: f.get_tensor(k) for k in f.keys()}
     return tensors, md

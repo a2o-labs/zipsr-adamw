@@ -30,7 +30,7 @@ Aligns with ROCm/CUDA/XPU-safe pinned host offload semantics:
 from __future__ import annotations
 
 import math
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -593,7 +593,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         self.use_pin_memory = bool(pin_memory)
         self.double_buffer = bool(double_buffer)
         self.prefetch_depth = max(1, int(prefetch_depth))
-        self.host_state: dict[torch.Tensor, dict[str, Any]] = {}
+        self.host_state: defaultdict[torch.Tensor, Any] = defaultdict(dict)
         self._copy_streams: dict[tuple[str, int], list[Any]] = {}
         self._slab_pool = _AlignedSlabPool(prefetch_depth=max(2, self.prefetch_depth))
         self._prefetched_params: dict[
@@ -630,11 +630,11 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         self.base_optimizer.defaults = value
 
     @property
-    def state(self) -> dict[torch.Tensor, dict[str, Any]]:  # type: ignore[override]
+    def state(self) -> defaultdict[torch.Tensor, Any]:
         return self.host_state
 
     @state.setter
-    def state(self, value: dict[torch.Tensor, dict[str, Any]]) -> None:
+    def state(self, value: defaultdict[torch.Tensor, Any]) -> None:
         self.host_state = value
 
     @property
@@ -1070,7 +1070,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         """Serialize Schema v2 `state_dict` directly from host-resident state."""
         self.flush_async()
         saved_dev = self.base_optimizer.state
-        self.base_optimizer.state = self.host_state  # type: ignore[assignment]
+        self.base_optimizer.state = self.host_state
         try:
             return self.base_optimizer.state_dict()
         finally:
@@ -1093,7 +1093,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
             allow_dcp_stripped=allow_dcp_stripped,
             _map_device=torch.device("cpu"),
         )
-        new_host: dict[torch.Tensor, dict[str, Any]] = {}
+        new_host: defaultdict[torch.Tensor, Any] = defaultdict(dict)
         for p, st in self.base_optimizer.state.items():
             p_dev = _unwrap_local(p).device
             new_host[p] = _state_dict_to_host(

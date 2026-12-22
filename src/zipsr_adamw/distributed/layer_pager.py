@@ -32,7 +32,7 @@ import math
 import sys
 import types
 import warnings
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -183,7 +183,8 @@ def _discover_transformer_layers(model: nn.Module, *, dedup: bool = True) -> lis
     for cand in candidates:
         if isinstance(cand, (nn.ModuleList, list, tuple)) and len(cand) > 0:
             if all(isinstance(m, nn.Module) for m in cand):
-                return _dedup_layers(cand) if dedup else list(cand)
+                mod_list: list[nn.Module] = [m for m in cand if isinstance(m, nn.Module)]
+                return _dedup_layers(mod_list) if dedup else mod_list
     raise ValueError(
         "LayerPagedZipSR could not auto-discover transformer layers via "
         "'.layers', '.model.layers', or '.transformer.h'; pass layers=<Sequence[nn.Module]>."
@@ -219,7 +220,7 @@ def _assert_no_ddp(model: nn.Module) -> None:
         )
     fsdp_cls: tuple[type[Any], ...] = ()
     try:
-        from torch.distributed.fsdp import FSDPModule  # type: ignore[attr-defined]
+        from torch.distributed.fsdp import FSDPModule
 
         fsdp_cls = (FSDPModule,)
     except ImportError:
@@ -231,7 +232,7 @@ def _assert_no_ddp(model: nn.Module) -> None:
         dtensor_cls = (DTensor,)
     except ImportError:
         try:
-            from torch.distributed._tensor import DTensor  # type: ignore[no-redef]
+            from torch.distributed._tensor import DTensor
 
             dtensor_cls = (DTensor,)
         except ImportError:
@@ -437,13 +438,13 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         if hasattr(self, "_patch_step_function"):
             self._patch_step_function()
 
-        self.host_state: dict[torch.Tensor, dict[str, Any]] = {}
+        self.host_state: defaultdict[torch.Tensor, Any] = defaultdict(dict)
         self.host_weights: dict[nn.Parameter, torch.Tensor] = {}
         self._host_weight_raws: dict[nn.Parameter, torch.Tensor] = {}
         self._host_weight_pinned: dict[nn.Parameter, bool] = {}
         self._orig_meta: dict[nn.Parameter, tuple[torch.device, torch.dtype, tuple[int, ...]]] = {}
-        self._pending_grads: dict[nn.Parameter, torch.Tensor] = {}
-        self._staged_grads: dict[nn.Parameter, list[torch.Tensor]] = {}
+        self._pending_grads: dict[torch.Tensor, torch.Tensor] = {}
+        self._staged_grads: dict[torch.Tensor, list[torch.Tensor]] = {}
         self._ckpt_layers: set[int] = set()
         self._fwd_seen_layers: set[int] = set()
         self._active_fwd_tokens: set[int] = set()
@@ -491,7 +492,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self._attach_layers(layer_list, eligible_ids)
         self.base_optimizer._rebuild_param_index_cache()
         try:
-            model._zipsr_layer_pager = self  # type: ignore[attr-defined]
+            setattr(model, "_zipsr_layer_pager", self)  # noqa: B010 -- temporary until Wave 1 R3
         except (AttributeError, TypeError):
             pass
 
@@ -612,11 +613,11 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self.base_optimizer.defaults = value
 
     @property
-    def state(self) -> dict[torch.Tensor, dict[str, Any]]:  # type: ignore[override]
+    def state(self) -> defaultdict[torch.Tensor, Any]:
         return self.host_state
 
     @state.setter
-    def state(self, value: dict[torch.Tensor, dict[str, Any]]) -> None:
+    def state(self, value: defaultdict[torch.Tensor, Any]) -> None:
         self.host_state = value
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
@@ -917,7 +918,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
 
                 return _paged_forward
 
-            mod.forward = _make_fwd(rec)  # type: ignore[method-assign]
+            mod.forward = _make_fwd(rec)
 
             def _sd_hook(
                 _module: nn.Module,
@@ -973,16 +974,16 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             rec.ld_post_hook_handle = mod.register_load_state_dict_post_hook(_ld_post_hook)
 
             def _commit_staged(p_sent: torch.Tensor) -> None:
-                staged = self._staged_grads.pop(p_sent, None)  # type: ignore[arg-type]
+                staged = self._staged_grads.pop(p_sent, None)
                 if staged:
-                    acc = self._pending_grads.get(p_sent)  # type: ignore[arg-type]
+                    acc = self._pending_grads.get(p_sent)
                     for g_part in staged:
                         if acc is None:
                             acc = g_part.clone()
                         else:
                             acc.add_(g_part)
                     assert acc is not None
-                    self._pending_grads[p_sent] = acc  # type: ignore[index]
+                    self._pending_grads[p_sent] = acc
                 p_sent.grad = None
 
             for p in unique_params:
@@ -1359,7 +1360,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         """Return full optimizer state dict sourced from `self.host_state`."""
         self.flush_async()
         saved = self.base_optimizer.state
-        self.base_optimizer.state = self.host_state  # type: ignore[assignment]
+        self.base_optimizer.state = self.host_state
         try:
             sd = self.base_optimizer.state_dict()
         finally:
@@ -1389,7 +1390,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self.flush_async()
         self._detached = True
         for rec in reversed(self._layer_records):
-            rec.module.forward = rec.orig_forward  # type: ignore[method-assign]
+            rec.module.forward = rec.orig_forward
             if rec.sd_hook_handle is not None:
                 rec.sd_hook_handle.remove()
             if rec.ld_hook_handle is not None:

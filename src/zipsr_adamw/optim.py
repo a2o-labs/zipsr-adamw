@@ -408,7 +408,7 @@ class ZipSRAdamW(Optimizer):
         if p_local.ndim not in (3, 4) or math.prod(p_local.shape[1:]) < self.block_size:
             return False
         if hasattr(p, "placements"):
-            for pl in p.placements:  # type: ignore[attr-defined]
+            for pl in p.placements:
                 if type(pl).__name__ == "Shard" and int(pl.dim) != 0:
                     pid = id(p)
                     if pid not in self._warned_tp_moe3d_ids:

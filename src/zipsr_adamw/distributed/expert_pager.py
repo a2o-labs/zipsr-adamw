@@ -797,7 +797,10 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
             if moe_items and active_expert_masks is None and self.lazy_expert_step:
                 gpu_masks: list[tuple[int, torch.Tensor]] = []
                 for _g, _li, _gi, p in moe_items:
-                    g_loc = _unwrap_local(self._transient_grad_overrides.get(id(p), p.grad))
+                    raw_g = self._transient_grad_overrides.get(id(p), p.grad)
+                    if raw_g is None:
+                        continue
+                    g_loc = _unwrap_local(raw_g)
                     m = detect_active_expert_mask(g_loc)
                     if is_accelerator_tensor(m):
                         gpu_masks.append((id(p), m))

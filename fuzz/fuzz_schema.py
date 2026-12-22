@@ -28,9 +28,9 @@ import torch
 import torch.nn as nn
 
 try:
-    import atheris  # type: ignore[import-not-found]
+    import atheris
 except ImportError:
-    atheris = None  # type: ignore[assignment]
+    atheris = None
 
 if atheris is not None:
     with atheris.instrument_imports():

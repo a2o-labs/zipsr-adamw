@@ -297,7 +297,7 @@ def _iter_fsdp_scopes(
             yield True, scope_items
 
     # Emit remaining root / non-FSDP parameters strictly excluding already-pushed leaf FQNs.
-    rem = [
+    rem: list[tuple[str, torch.Tensor]] = [
         (full_name, p)
         for full_name, p in model.named_parameters()
         if full_name not in covered_names
@@ -401,7 +401,7 @@ class ZipSRWeightSync:
                 )
             try:
                 from vllm.distributed.utils import (
-                    StatelessProcessGroup,  # type: ignore[import-not-found]
+                    StatelessProcessGroup,
                 )
 
                 self._group = StatelessProcessGroup.create(
@@ -427,7 +427,7 @@ class ZipSRWeightSync:
                 )
             # Best-effort trainer-side StatelessProcessGroup init so rank-0 broadcast doesn't deadlock.
             try:
-                from sglang.srt.distributed.utils import (  # type: ignore[import-not-found]
+                from sglang.srt.distributed.utils import (
                     StatelessProcessGroup as _SGPG,
                 )
 
@@ -440,7 +440,7 @@ class ZipSRWeightSync:
             except Exception:
                 try:
                     from vllm.distributed.utils import (
-                        StatelessProcessGroup as _VPG,  # type: ignore[import-not-found]
+                        StatelessProcessGroup as _VPG,
                     )
 
                     self._group = _VPG.create(

@@ -46,7 +46,7 @@ def get_axolotl_base_plugin_cls() -> type[Any]:
     """Lazily import `axolotl.integrations.base.BasePlugin` without eager top-level coupling."""
     try:
         from axolotl.integrations.base import (
-            BasePlugin as _AxolotlBasePlugin,  # type: ignore[import-not-found]
+            BasePlugin as _AxolotlBasePlugin,
         )
 
         return _AxolotlBasePlugin

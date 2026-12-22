@@ -103,7 +103,7 @@ def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> An
 def make_zipsr_sft_trainer_cls(base_cls: type[Any]) -> type[Any]:
     """Create a `ZipSRSFTTrainer` subclass bound to `base_cls` (real `trl.SFTTrainer` or stub)."""
 
-    class _ZipSRSFTTrainer(base_cls):  # type: ignore[valid-type, misc]
+    class _ZipSRSFTTrainer(base_cls):
         """Drop-in TRL `SFTTrainer` pairing `build_zipsr_adamw` + `chunked_linear_cross_entropy`.
 
         Avoids deprecated TRL v2.0.0 `compute_loss_func` and rejects conflicting
@@ -170,7 +170,7 @@ def make_zipsr_sft_trainer_cls(base_cls: type[Any]) -> type[Any]:
 def make_zipsr_grpo_trainer_cls(base_cls: type[Any]) -> type[Any]:
     """Create a `ZipSRGRPOTrainer` subclass bound to `base_cls` (real `trl.GRPOTrainer` or stub)."""
 
-    class _ZipSRGRPOTrainer(base_cls):  # type: ignore[valid-type, misc]
+    class _ZipSRGRPOTrainer(base_cls):
         """Drop-in TRL `GRPOTrainer` pairing `build_zipsr_adamw` + `chunked_per_token_logps_and_entropy`."""
 
         def __init__(
@@ -302,7 +302,7 @@ def make_zipsr_grpo_trainer_cls(base_cls: type[Any]) -> type[Any]:
 def __getattr__(name: str) -> Any:
     if name in ("ZipSRSFTTrainer", "ZipSRGRPOTrainer"):
         try:
-            import trl  # type: ignore[import-not-found]
+            import trl
         except ImportError as exc:
             raise ImportError(
                 f"{name} requires optional dependency `trl` (pip install trl). "

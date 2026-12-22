@@ -19,7 +19,7 @@ import contextlib
 import math
 import warnings
 from collections.abc import Iterable, Iterator
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -120,7 +120,7 @@ class ZipsrEmb32StepController:
         self._final_step_touched_pids: set[int] = set()
         # Attach controller reference onto base optimizer so zero_grad() and dual-controller guards fire.
         base_opt = getattr(optimizer, "base_optimizer", optimizer)
-        base_opt._step_controller = self
+        setattr(base_opt, "_step_controller", self)  # noqa: B010 -- temporary until Wave 1 R3
 
         if self.step_in_backward:
             self._validate_step_in_backward()
@@ -326,7 +326,7 @@ class ZipsrEmb32StepController:
                 lagged_clip_triggered=(self._lagged_lr_scale_t < 1.0).to(dtype=torch.float32),
                 nonfinite_step_flag=self._step_has_nonfinite_t,
             )
-        nf_detected = bool(float(self._step_has_nonfinite_t.tolist()) > 0.0)
+        nf_detected = bool(float(cast(float, self._step_has_nonfinite_t.tolist())) > 0.0)
         self._accum_sq_norm_t.zero_()
         self._step_has_nonfinite_t.zero_()
         return nf_detected
@@ -564,9 +564,8 @@ class ZipsrEmb32StepController:
 
     def clip_grads(self) -> torch.Tensor | None:
         """Apply optional per-parameter (device-only) or global L2 gradient clipping."""
-        if self.max_grad_norm is not None and callable(
-            getattr(self.optimizer, "clip_grad_norm_", None)
-        ):
+        clip_fn = getattr(self.optimizer, "clip_grad_norm_", None)
+        if self.max_grad_norm is not None and callable(clip_fn):
             if self.per_param_clip_norm is not None:
                 overrides = getattr(self.optimizer, "_transient_grad_overrides", None)
                 for p in self._params:
@@ -577,7 +576,7 @@ class ZipsrEmb32StepController:
                     )
                     if g is not None:
                         self._clip_per_param_inplace(g)
-            return self.optimizer.clip_grad_norm_(float(self.max_grad_norm))
+            return clip_fn(float(self.max_grad_norm))
         overrides = getattr(self.optimizer, "_transient_grad_overrides", None)
         active_grads: list[torch.Tensor] = []
         for p in self._params:

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -471,7 +471,7 @@ def build_zipsr_adamw(
 
 def unfreeze_module_for_zipsr(
     model: nn.Module,
-    module_or_prefix: nn.Module | str,
+    module_or_prefix: nn.Module | str | Iterable[nn.Parameter],
     optimizer: ZipSRAdamW,
     *,
     lr: float | None = None,
@@ -505,11 +505,21 @@ def unfreeze_module_for_zipsr(
                     p.requires_grad_(True)
                 if pid not in existing_ids:
                     matched.append((str(name), p))
-    else:
-        prefix = str(module_or_prefix)
+    elif isinstance(module_or_prefix, str):
+        prefix = module_or_prefix
         for name, p in model.named_parameters(remove_duplicate=False):
             pid = id(p)
             if (name == prefix or name.startswith(prefix)) and pid not in seen:
+                seen.add(pid)
+                if not p.requires_grad:
+                    p.requires_grad_(True)
+                if pid not in existing_ids:
+                    matched.append((str(name), p))
+    else:
+        target_ids = {id(p) for p in module_or_prefix}
+        for name, p in model.named_parameters(remove_duplicate=False):
+            pid = id(p)
+            if pid in target_ids and pid not in seen:
                 seen.add(pid)
                 if not p.requires_grad:
                     p.requires_grad_(True)

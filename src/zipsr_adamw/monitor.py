@@ -87,7 +87,7 @@ class WandBSink:
 
     def emit(self, row: dict[str, float], step: int) -> None:
         try:
-            import wandb  # type: ignore[import-not-found]
+            import wandb
         except ImportError:
             self.dropped_rows += 1
             if self.strict:
@@ -131,7 +131,7 @@ class PrometheusOTelSink:
 
     def _try_emit_prometheus(self, row: dict[str, float]) -> bool:
         try:
-            import prometheus_client  # type: ignore[import-not-found]
+            import prometheus_client
         except ImportError:
             return False
         gauge_cls = prometheus_client.Gauge
@@ -149,7 +149,7 @@ class PrometheusOTelSink:
 
     def _try_emit_otel(self, row: dict[str, float]) -> bool:
         try:
-            import opentelemetry.metrics as otel_metrics  # type: ignore[import-not-found]
+            import opentelemetry.metrics as otel_metrics
         except ImportError:
             return False
         if self._otel_meter is None:

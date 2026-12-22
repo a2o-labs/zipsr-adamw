@@ -1310,9 +1310,9 @@ class HostPolyakEMA:
             self._active_swap_backups = prev_backups
             with torch.no_grad():
                 for name in reversed(copied_names):
-                    p = self._params_by_name.get(name)
-                    if p is not None:
-                        _unwrap_local(p).copy_(backups[name])
+                    p_orig = self._params_by_name.get(name)
+                    if p_orig is not None:
+                        _unwrap_local(p_orig).copy_(backups[name])
 
     def copy_to_model(self) -> None:
         """Permanently copy host FP32 shadow values into live model parameters (e.g., export)."""

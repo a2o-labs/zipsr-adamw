@@ -1094,8 +1094,14 @@ def launch_zipsr_fp8_epilogue_step(
     from .._dtensor import unwrap_local
 
     if state_format == "subclass":
+        from ..core.step_dispatch import is_zipsr_state_4bit
+
         m_obj = unwrap_local(st["exp_avg"])
         v_obj = unwrap_local(st["exp_avg_sq"])
+        if not is_zipsr_state_4bit(m_obj) or not is_zipsr_state_4bit(v_obj):
+            raise TypeError(
+                "state_format='subclass' requires ZipSRState4Bit for exp_avg and exp_avg_sq"
+            )
         m_q, m_scale, v_q, v_scale = m_obj.codes, m_obj.scale, v_obj.codes, v_obj.scale
     else:
         m_q = unwrap_local(st["m_q"])

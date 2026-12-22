@@ -863,7 +863,7 @@ def _infer_param_metadata(
     if model_items and model_sd is not None:
         has_any_names = any(bool(n) for _, n in flat_order)
         if not has_any_names:
-            matched_names = _match_model_names_to_flat_order(opt_sd, model_sd, flat_order)  # type: ignore[arg-type]
+            matched_names = _match_model_names_to_flat_order(opt_sd, model_sd, flat_order)
             for pid, mname in matched_names.items():
                 info[pid]["name"] = mname
 
@@ -1545,10 +1545,10 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
     if export_fmt == "safetensors":
         try:
             from safetensors.torch import (
-                load_file as st_load_file,  # type: ignore[import-not-found]
+                load_file as st_load_file,
             )
             from safetensors.torch import (
-                save_file as st_save_file,  # type: ignore[import-not-found]
+                save_file as st_save_file,
             )
         except ImportError as exc:
             raise ImportError(

@@ -349,16 +349,16 @@ import zipsr_adamw
 assert zipsr_adamw.__version__ == "0.2.5"
 bare = [m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw.")]
 assert len(bare) == 1, bare
-for attr in ("attach_te_fp8_epilogue", "attach_torchao_fp8_epilogue"):
-    assert attr in zipsr_adamw.__all__
-    assert getattr(zipsr_adamw, attr) is not None
 for attr in (
+    "attach_te_fp8_epilogue",
+    "attach_torchao_fp8_epilogue",
     "FP8EpilogueTarget",
     "SUPPORTED_FP8_EPILOGUE_MODES",
     "quantize_mxfp8_ue8m0_dual_ref",
     "quantize_mxfp8_ue8m0_rowwise_ref",
 ):
     assert attr in zipsr_adamw._COMPAT_EXPORTS
+    assert hasattr(zipsr_adamw, attr)
     assert getattr(zipsr_adamw, attr) is not None
 blocked_loaded = [m for m in sys.modules if m.split(".")[0] in BLOCKED]
 assert blocked_loaded == [], blocked_loaded

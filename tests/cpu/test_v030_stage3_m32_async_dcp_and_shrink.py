@@ -515,7 +515,8 @@ import zipsr_adamw
 assert zipsr_adamw.__version__ == "0.2.5"
 bare = [m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw.")]
 assert len(bare) == 1, bare
-assert "AsyncZipSRCheckpointAdapter" in zipsr_adamw.__all__
+assert "AsyncZipSRCheckpointAdapter" in zipsr_adamw._COMPAT_EXPORTS
+assert hasattr(zipsr_adamw, "AsyncZipSRCheckpointAdapter")
 assert "estimate_checkpoint_compression_vs_fp32" in zipsr_adamw._COMPAT_EXPORTS
 assert hasattr(zipsr_adamw, "estimate_checkpoint_compression_vs_fp32")
 _ = (zipsr_adamw.AsyncZipSRCheckpointAdapter, zipsr_adamw.estimate_checkpoint_compression_vs_fp32)

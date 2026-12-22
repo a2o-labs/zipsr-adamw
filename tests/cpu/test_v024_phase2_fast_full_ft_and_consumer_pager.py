@@ -100,8 +100,10 @@ def _install_mock_liger(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, A
 
 
 def test_phase2_lazy_exports_and_no_eager_liger_import() -> None:
-    for name in ("FastFullFTBundle", "activation_offload_context", "enable_fast_full_ft"):
-        assert name in zipsr_adamw.__all__
+    assert "enable_fast_full_ft" in zipsr_adamw.__all__
+    for name in ("FastFullFTBundle", "activation_offload_context"):
+        assert name in zipsr_adamw._COMPAT_EXPORTS
+        assert hasattr(zipsr_adamw, name)
     assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     repo_src = Path(__file__).resolve().parents[2] / "src"
     code = (

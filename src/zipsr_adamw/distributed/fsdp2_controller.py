@@ -407,7 +407,7 @@ class FSDP2StepInBackwardController:
         # Guard #6: Double CPU offload conflict (allow pure-CPU gloo where params live on CPU natively).
         has_cpu_params = any(_unwrap_local(p).device.type == "cpu" for p in self._all_params)
         is_cpu_mesh = any(
-            _is_dtensor(p) and getattr(p.device_mesh, "device_type", "") == "cpu"
+            _is_dtensor(p) and getattr(getattr(p, "device_mesh", None), "device_type", "") == "cpu"
             for p in self._all_params
         )
         is_pure_cpu_gloo = is_cpu_mesh or (
@@ -467,8 +467,8 @@ class FSDP2StepInBackwardController:
                 if _unwrap_local(p).ndim < 2 and not self.clipper.agc_exempt_1d:
                     has_shard0 = any(
                         getattr(pl, "dim", None) == 0 and type(pl).__name__ == "Shard"
-                        for pl in p.placements
-                    )  # type: ignore[attr-defined]
+                        for pl in getattr(p, "placements", ())
+                    )
                     if has_shard0:
                         if self.strict_shard_invariant:
                             raise ValueError(
@@ -611,7 +611,7 @@ class FSDP2StepInBackwardController:
             if not self._step_enabled:
                 return
             _check_not_compiled(self.root_module)
-            self._step_one_sharded_param(param)  # type: ignore[arg-type]
+            self._step_one_sharded_param(param)
 
         return _hook
 

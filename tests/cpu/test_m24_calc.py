@@ -205,7 +205,8 @@ def test_upstream_pr_docs_live_main_compliance() -> None:
         assert p.is_file(), f"Missing upstream PR doc: {p}"
         txt = p.read_text(encoding="utf-8")
         assert "0.1.3rc2" not in txt
-        assert "v0.1.3" in txt
+        assert "v0.2.5" in txt
+        assert "arXiv:2612.32866" in txt
 
     ao_txt = (UPSTREAM_DIR / "pytorch_ao_rfc.md").read_text(encoding="utf-8")
     assert "torchao/optim/" in ao_txt

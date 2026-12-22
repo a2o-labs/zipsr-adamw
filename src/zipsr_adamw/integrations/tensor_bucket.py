@@ -224,14 +224,14 @@ def resolve_sglang_bucket_primitives() -> tuple[Any | None, Any | None]:
     """Lazily resolve `(FlattenedTensorBucket, MultiprocessingSerializer)` from SGLang."""
     bucket_cls: Any | None = None
     try:
-        from sglang.srt.weight_sync.tensor_bucket import (  # type: ignore[import-not-found]
+        from sglang.srt.weight_sync.tensor_bucket import (
             FlattenedTensorBucket as _SGBucket,
         )
 
         bucket_cls = _SGBucket
     except Exception:
         try:
-            from sglang.srt.model_executor.model_runner import (  # type: ignore[import-not-found]
+            from sglang.srt.model_executor.model_runner import (
                 FlattenedTensorBucket as _SGLegacyBucket,
             )
 
@@ -241,7 +241,7 @@ def resolve_sglang_bucket_primitives() -> tuple[Any | None, Any | None]:
 
     serializer_cls: Any | None = None
     try:
-        from sglang.srt.utils import (  # type: ignore[import-not-found]
+        from sglang.srt.utils import (
             MultiprocessingSerializer as _SGSerializer,
         )
 

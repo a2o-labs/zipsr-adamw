@@ -33,7 +33,7 @@ def is_dtensor(t: Any) -> bool:
 def unwrap_local(t: torch.Tensor) -> torch.Tensor:
     """Return the rank-local tensor backing `t` (or `t` itself for plain tensors)."""
     if hasattr(t, "to_local"):
-        return t.to_local()  # type: ignore[no-any-return]
+        return t.to_local()
     return t
 
 
@@ -78,7 +78,7 @@ def wrap_like_dtensor(
         g_shape = torch.Size(int(d) for d in shape)
         g_stride = _contiguous_stride(g_shape) if stride is None else tuple(int(s) for s in stride)
 
-    wrapped = DTensor.from_local(
+    wrapped: torch.Tensor = DTensor.from_local(
         local,
         device_mesh=template.device_mesh,  # type: ignore[attr-defined]
         placements=template.placements,  # type: ignore[attr-defined]

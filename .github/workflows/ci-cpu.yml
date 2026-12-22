@@ -122,6 +122,10 @@ jobs:
             uv pip install --python .venv-cpu/bin/python "pytest-cov>=5.0" "diff-cover>=9.0"
           fi
 
+      - name: Mypy strict true-torch type check
+        if: matrix.coverage
+        run: .venv-cpu/bin/mypy src/zipsr_adamw fuzz
+
       - name: Run CPU test suite (with coverage)
         if: matrix.coverage
         run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20 --reruns 2 --reruns-delay 1 --only-rerun SIGABRT --cov=zipsr_adamw --cov-report=xml:coverage.xml --cov-report=term-missing
@@ -132,7 +136,7 @@ jobs:
 
       - name: Run CPU core compatibility suite (PyTorch 2.4)
         if: matrix.core_only
-        run: .venv-cpu/bin/pytest tests/cpu/test_p0_contracts.py tests/cpu/test_quant_and_chunked_ce.py tests/cpu/test_golden_checkpoints.py tests/cpu/test_emb_rowv_and_rlvr_preset.py tests/cpu/test_m24_calc.py tests/cpu/test_ast_zero_coupling.py tests/cpu/test_check_github_actions_pins.py tests/cpu/test_compare_nightly_bench.py tests/cpu/test_offload_and_muon.py tests/cpu/test_m26_layer_paged_megatrain.py -v --durations=20
+        run: .venv-cpu/bin/pytest tests/cpu/test_p0_contracts.py tests/cpu/test_quant_and_chunked_ce.py tests/cpu/test_golden_checkpoints.py tests/cpu/test_emb_rowv_and_rlvr_preset.py tests/cpu/test_m24_calc.py tests/cpu/test_ast_zero_coupling.py tests/cpu/test_ast_layer_boundaries.py tests/cpu/test_check_github_actions_pins.py tests/cpu/test_compare_nightly_bench.py tests/cpu/test_offload_and_muon.py tests/cpu/test_m26_layer_paged_megatrain.py -v --durations=20
 
       - name: Enforce PR diff coverage (>= 80%)
         if: matrix.coverage && github.event_name == 'pull_request'

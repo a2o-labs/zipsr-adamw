@@ -51,7 +51,8 @@ def test_v024_exports_and_sft_low_forget_preset() -> None:
     assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     assert set(zipsr_adamw._PUBLIC_EXPORTS).isdisjoint(zipsr_adamw._COMPAT_EXPORTS)
     assert "HostAnchorW0" in zipsr_adamw.__all__
-    assert "wise_ft_blend" in zipsr_adamw.__all__
+    assert "wise_ft_blend" in zipsr_adamw._COMPAT_EXPORTS
+    assert hasattr(zipsr_adamw, "wise_ft_blend")
     cfg = PRESET_CONFIGS["sft_low_forget"]
     assert cfg["mode"] == "bf16_int8_kahan"
     assert cfg["use_cautious"] is False

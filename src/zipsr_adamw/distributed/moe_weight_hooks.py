@@ -153,13 +153,13 @@ def _detect_expert_pair(module: nn.Module) -> tuple[str, str, bool] | None:
     if hasattr(module, "w13") and hasattr(module, "w2"):
         w13_m = module.w13
         w2_m = module.w2
-        gu = getattr(w13_m, "weight", None)
-        dn = getattr(w2_m, "weight", None)
+        gu_w: Any = getattr(w13_m, "weight", None)
+        dn_w: Any = getattr(w2_m, "weight", None)
         if (
-            isinstance(gu, nn.Parameter)
-            and isinstance(dn, nn.Parameter)
-            and gu.ndim in (3, 4)
-            and dn.ndim == 3
+            isinstance(gu_w, nn.Parameter)
+            and isinstance(dn_w, nn.Parameter)
+            and gu_w.ndim in (3, 4)
+            and dn_w.ndim == 3
         ):
             return "w13.weight", "w2.weight", True
     return None
@@ -193,7 +193,7 @@ def _is_inside_checkpoint_forward(max_depth: int = 24) -> bool:
 
 def _sync_host_weight_dtype_and_pin(
     pager: Any,
-    param: nn.Parameter,
+    param: torch.Tensor,
     target_device: torch.device,
 ) -> torch.Tensor:
     """Keep `pager.host_weights[param]` aligned with sentinel `.dtype` and lazily pin on GPU."""
@@ -333,7 +333,7 @@ def _writeback_active_weight_slice(
     pager: Any,
     layer_id: int,
     param_idx: int,
-    param: nn.Parameter,
+    param: torch.Tensor,
     active_idx_cpu: torch.Tensor,
     updated_active: torch.Tensor,
 ) -> None:
@@ -352,7 +352,7 @@ def _writeback_active_weight_slice(
 
 def _accumulate_pending_sparse_grad(
     pager: Any,
-    param: nn.Parameter,
+    param: torch.Tensor,
     active_idx_cpu: torch.Tensor,
     d_active: torch.Tensor,
     *,
@@ -377,7 +377,7 @@ def _accumulate_pending_sparse_grad(
 
 def commit_pending_sparse_grad(
     pager: Any,
-    param: nn.Parameter,
+    param: torch.Tensor,
     *,
     lr_scale: torch.Tensor | float | None = None,
 ) -> None:
@@ -805,7 +805,7 @@ class DualPagedMoEHandle:
         ):
             delattr(self.model, "_zipsr_expert_pager")
         for rec in self.records:
-            rec.module.forward = rec.orig_forward  # type: ignore[method-assign]
+            rec.module.forward = rec.orig_forward
             rec.sd_hook_handle.remove()
             rec.ld_hook_handle.remove()
             rec.ld_post_hook_handle.remove()
@@ -831,7 +831,7 @@ def attach_dual_paged_moe_hooks(model: nn.Module, pager: Any) -> DualPagedMoEHan
             "sentinels bypass DDP gradient all-reduce. Use FSDP2/single-rank or page_mode='states_only'."
         )
     handle = DualPagedMoEHandle(pager=pager, model=model)
-    model._zipsr_expert_pager = pager  # type: ignore[attr-defined]
+    model._zipsr_expert_pager = pager
     layer_id = 0
 
     for _mod_name, mod in model.named_modules():
@@ -893,7 +893,7 @@ def attach_dual_paged_moe_hooks(model: nn.Module, pager: Any) -> DualPagedMoEHan
 
             return _paged_forward
 
-        mod.forward = _make_fwd(lid, gu_param, dn_param)  # type: ignore[method-assign]
+        mod.forward = _make_fwd(lid, gu_param, dn_param)
 
         def _sd_hook(
             _module: nn.Module,
@@ -978,7 +978,7 @@ def attach_dual_paged_moe_hooks(model: nn.Module, pager: Any) -> DualPagedMoEHan
                         act_idx,
                         d_act,
                         layer_id=l_id,
-                        param_idx=p_idx,  # type: ignore[arg-type]
+                        param_idx=p_idx,
                     )
             p_sent.grad = None
 

@@ -169,13 +169,13 @@ def build_peft_adapter_config(
 def _try_import_zstd_backend() -> tuple[str, Any | None]:
     """Lazily locate `zstandard` or Python 3.14 `compression.zstd` without top-level deps."""
     try:
-        import zstandard  # type: ignore[import-not-found]
+        import zstandard
 
         return "zstandard", zstandard
     except ImportError:
         pass
     try:
-        from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+        from compression import zstd as stdlib_zstd
 
         return "compression.zstd", stdlib_zstd
     except ImportError:

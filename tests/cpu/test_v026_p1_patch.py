@@ -334,7 +334,7 @@ def test_export_delta_weighted_energy_metrics_and_extreme_scales(
 
 def test_converged_public_all_and_lazy_compat_exports() -> None:
     assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
-    assert 35 <= len(zipsr_adamw.__all__) <= 45
+    assert len(zipsr_adamw.__all__) == 14
     assert set(zipsr_adamw._PUBLIC_EXPORTS).isdisjoint(zipsr_adamw._COMPAT_EXPORTS)
     assert set(zipsr_adamw._EXPORTS) == set(zipsr_adamw._PUBLIC_EXPORTS) | set(
         zipsr_adamw._COMPAT_EXPORTS

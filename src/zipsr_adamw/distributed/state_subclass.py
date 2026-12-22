@@ -25,7 +25,7 @@ import math
 import pickle
 import sys
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, TypeGuard
 
 import torch
 from torch.utils._python_dispatch import return_and_correct_aliasing
@@ -46,7 +46,7 @@ def _resolve_torchao_base() -> tuple[type[torch.Tensor], bool]:
     if "torchao" in sys.modules:
         try:
             from torchao.utils import (
-                TorchAOBaseTensor as _OptionalTorchAOBase,  # type: ignore[import-not-found]
+                TorchAOBaseTensor as _OptionalTorchAOBase,
             )
 
             return _OptionalTorchAOBase, True
@@ -151,7 +151,7 @@ class ZipSRState4Bit(_BaseTensorClass):  # type: ignore[misc,valid-type]
             dtype=app_dtype,
             requires_grad=False,
         )
-        return obj  # type: ignore[return-value]
+        return obj
 
     def __init__(
         self,
@@ -424,7 +424,8 @@ def _op_empty_like(
 ) -> ZipSRState4Bit:
     x: ZipSRState4Bit = args[0]
     dev = kwargs.get("device", x.codes.device)
-    app_dtype = kwargs.get("dtype", x.dtype)
+    raw_dtype = kwargs.get("dtype", x.dtype)
+    app_dtype: torch.dtype = torch.float32 if raw_dtype is None else raw_dtype
     return ZipSRState4Bit.zeros(
         x._shape, kind=x.kind, device=dev, dtype=app_dtype, block_size=x.block_size
     )
@@ -436,7 +437,8 @@ def _op_new_empty(
     x: ZipSRState4Bit = args[0]
     size_t = torch.Size(tuple(int(s) for s in args[1]))
     dev = kwargs.get("device", x.codes.device)
-    app_dtype = kwargs.get("dtype", x.dtype)
+    raw_dtype = kwargs.get("dtype", x.dtype)
+    app_dtype: torch.dtype = torch.float32 if raw_dtype is None else raw_dtype
     numel = math.prod(size_t) if len(size_t) > 0 else 0
     if numel % x.block_size == 0:
         return ZipSRState4Bit.zeros(
@@ -730,6 +732,11 @@ def _register_builtin_ops() -> None:
 _register_builtin_ops()
 
 
+def is_zipsr_state_4bit(t: Any) -> TypeGuard[ZipSRState4Bit]:
+    """Narrow an arbitrary object or unwrapped Tensor to `ZipSRState4Bit`."""
+    return isinstance(t, ZipSRState4Bit)
+
+
 def wrap_local_state_for_dtensor(
     local_state: ZipSRState4Bit, ref_param: torch.Tensor
 ) -> torch.Tensor:
@@ -745,7 +752,7 @@ def wrap_local_state_for_dtensor(
     try:
         from torch.distributed.tensor import DTensor
     except ImportError:
-        from torch.distributed._tensor import DTensor  # type: ignore[no-redef]
+        from torch.distributed._tensor import DTensor
     out = DTensor.from_local(
         local_tensor=local_state,
         device_mesh=mesh,

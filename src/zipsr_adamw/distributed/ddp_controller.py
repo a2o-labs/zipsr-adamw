@@ -121,8 +121,9 @@ class DDPTransientFP32GradController:
     def register_hooks(self) -> None:
         if self._comm_hook_registered:
             return
-        if hasattr(self.ddp_model, "register_comm_hook"):
-            self.ddp_model.register_comm_hook(self, _fp32_transient_bucket_comm_hook)
+        reg_comm_hook = getattr(self.ddp_model, "register_comm_hook", None)
+        if callable(reg_comm_hook):
+            reg_comm_hook(self, _fp32_transient_bucket_comm_hook)
             self._comm_hook_registered = True
         for p in self._params_by_id.values():
             if hasattr(p, "register_post_accumulate_grad_hook"):
@@ -172,7 +173,7 @@ class DDPTransientFP32GradController:
 
     def _compute_param_offsets(
         self, bucket: dist.GradBucket
-    ) -> list[tuple[nn.Parameter, int, int]]:
+    ) -> list[tuple[torch.Tensor, int, int]]:
         """Resolve exact parameter slices inside `bucket.buffer()` via `bucket.gradients()`.
 
         Handles `gradient_as_bucket_view=True` alignment padding without assuming unpadded packing.
@@ -184,7 +185,7 @@ class DDPTransientFP32GradController:
         if len(grads) == len(params) and grads:
             buf_storage = buf.untyped_storage().data_ptr()
             buf_offset = int(buf.storage_offset())
-            entries: list[tuple[nn.Parameter, int, int]] = []
+            entries: list[tuple[torch.Tensor, int, int]] = []
             exact_ok = True
             for p, g in zip(params, grads, strict=True):
                 if (
@@ -203,7 +204,7 @@ class DDPTransientFP32GradController:
             if exact_ok:
                 return entries
 
-        entries_seq: list[tuple[nn.Parameter, int, int]] = []
+        entries_seq: list[tuple[torch.Tensor, int, int]] = []
         offset = 0
         for p in params:
             n = int(p.numel())
@@ -287,7 +288,9 @@ class DDPTransientFP32GradController:
             return raw_buf
 
         if _is_compiling() and world_size > 1 and hasattr(dist, "_functional_collectives"):
-            reduced = dist._functional_collectives.all_reduce(fp32_buf, "sum", self.process_group)
+            pg = self.process_group if self.process_group is not None else dist.group.WORLD
+            assert pg is not None
+            reduced = dist._functional_collectives.all_reduce(fp32_buf, "sum", pg)
             fut: torch.futures.Future = torch.futures.Future()
             fut.set_result(_store_and_return(reduced))
             return fut

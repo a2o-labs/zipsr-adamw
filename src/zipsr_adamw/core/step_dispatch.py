@@ -26,7 +26,11 @@ import torch
 import torch.nn as nn
 
 from .._dtensor import is_dtensor, unwrap_local, wrap_like_dtensor
-from ..distributed.state_subclass import ZipSRState4Bit, wrap_local_state_for_dtensor
+from ..distributed.state_subclass import (
+    ZipSRState4Bit,
+    is_zipsr_state_4bit,
+    wrap_local_state_for_dtensor,
+)
 from ..grouping import split_zipsr_named_params, split_zipsr_param_groups
 from ..kernels.backend import WEIGHT_MODE_BF16_INT8_KAHAN, resolve_backend_profile
 from ..kernels.triton_moe3d import (
@@ -121,7 +125,10 @@ def resolve_init_param_groups(
     is_untagged_group_dicts = (
         bool(params_list)
         and all(isinstance(item, dict) and "params" in item for item in params_list)
-        and not any("zipsr_emb" in item or "param_names" in item for item in params_list)
+        and not any(
+            isinstance(item, dict) and ("zipsr_emb" in item or "param_names" in item)
+            for item in params_list
+        )
     )
     if is_untagged_group_dicts and warn_untagged_params:
         flat_ps: list[torch.Tensor] = []
@@ -634,6 +641,10 @@ def extract_q_state(st: dict[str, Any], state_format: str) -> tuple[torch.Tensor
     if state_format == "subclass":
         m_obj = unwrap_local(st["exp_avg"])
         v_obj = unwrap_local(st["exp_avg_sq"])
+        if not is_zipsr_state_4bit(m_obj) or not is_zipsr_state_4bit(v_obj):
+            raise TypeError(
+                "state_format='subclass' requires ZipSRState4Bit for exp_avg and exp_avg_sq"
+            )
         return m_obj.codes, m_obj.scale, v_obj.codes, v_obj.scale
     return st["m_q"], st["m_scale"], st["v_q"], st["v_scale"]
 

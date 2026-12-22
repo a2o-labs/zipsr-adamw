@@ -128,7 +128,7 @@ class ZipSRTrainerMixin:
                 **dict(self.zipsr_optimizer_overrides or {}),
             )
             self.optimizer = factory(self.model, self.args)  # type: ignore[attr-defined]
-        return self.optimizer  # type: ignore[attr-defined]
+        return self.optimizer
 
     def compute_loss(
         self,

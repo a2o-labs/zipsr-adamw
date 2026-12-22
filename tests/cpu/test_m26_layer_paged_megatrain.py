@@ -107,12 +107,14 @@ class _MockCPUMasterModel:
 def test_top_level_lazy_exports_and_version() -> None:
     assert zipsr_adamw.__version__ == "0.2.5"
     assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
+    assert "LayerPagedZipSR" in zipsr_adamw.__all__
+    assert zipsr_adamw.LayerPagedZipSR is not None
     for name in (
-        "LayerPagedZipSR",
         "ZipSRHostOptimizer",
         "attach_zipsr_to_megatrain",
     ):
-        assert name in zipsr_adamw.__all__
+        assert name in zipsr_adamw._COMPAT_EXPORTS
+        assert hasattr(zipsr_adamw, name)
         assert getattr(zipsr_adamw, name) is not None
     assert "estimate_megatrain_vs_zipsr_host_ram" in zipsr_adamw._COMPAT_EXPORTS
     assert zipsr_adamw.estimate_megatrain_vs_zipsr_host_ram is not None

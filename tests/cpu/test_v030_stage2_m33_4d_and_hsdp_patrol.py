@@ -482,9 +482,12 @@ import zipsr_adamw
 assert zipsr_adamw.__version__ == "0.2.5"
 bare = [m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw.")]
 assert len(bare) == 1, bare
-for attr in ("HSDPReplicaHashPatrol", "clip_grad_norm_4d_mesh"):
-    assert attr in zipsr_adamw.__all__
-for attr in ("build_zipsr_mp_policy_kwargs", "compute_tensor_fnv64_xor_ref"):
+for attr in (
+    "HSDPReplicaHashPatrol",
+    "clip_grad_norm_4d_mesh",
+    "build_zipsr_mp_policy_kwargs",
+    "compute_tensor_fnv64_xor_ref",
+):
     assert attr in zipsr_adamw._COMPAT_EXPORTS
     assert hasattr(zipsr_adamw, attr)
 _ = (

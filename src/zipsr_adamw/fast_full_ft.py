@@ -220,7 +220,7 @@ def activation_offload_context(
         if not (
             isinstance(packed, tuple) and len(packed) == 5 and packed[0] == "__zipsr_offload__"
         ):
-            return packed  # type: ignore[no-any-return]
+            return packed
         _, host_buf, orig_device, orig_dtype, ev_d2h = packed
         if orig_device.type in ("cuda", "xpu"):
             mod = get_device_module(orig_device)

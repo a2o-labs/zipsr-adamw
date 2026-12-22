@@ -93,7 +93,7 @@ def wrap_host_tensor_for_dtensor(
     try:
         from torch.distributed.tensor import DTensor
     except ImportError:
-        from torch.distributed._tensor import DTensor  # type: ignore[no-redef]
+        from torch.distributed._tensor import DTensor
     if global_shape is None:
         g_shape = tuple(int(s) for s in ref_param.shape)
     else:
@@ -176,7 +176,7 @@ def _triton_xpu_probe_ok() -> bool:
     if _XPU_TRITON_PROBE_RESULT is False and not is_xpu_available():
         return False
     try:
-        import triton.runtime.driver as _drv  # type: ignore[import-not-found]
+        import triton.runtime.driver as _drv
 
         active = getattr(_drv, "active", None)
         target_fn = getattr(active, "get_current_target", None)

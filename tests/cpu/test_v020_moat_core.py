@@ -475,13 +475,10 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
 
 def test_rt12_fixes_and_public_graduation() -> None:
     assert zipsr_adamw.__version__ == "0.2.5"
+    assert "HostPolyakEMA" in zipsr_adamw.__all__, "Missing public export: HostPolyakEMA"
     for sym in (
-        "HostPolyakEMA",
         "ExpertPagedZipSR",
         "FSDP2StepInBackwardController",
-    ):
-        assert sym in zipsr_adamw.__all__, f"Missing public export: {sym}"
-    for sym in (
         "estimate_moe_host_ram_bytes",
         "ZeroSyncInBackwardClipper",
         "validate_or_rescale_ema_norm_for_world_size",

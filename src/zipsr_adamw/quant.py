@@ -125,6 +125,8 @@ def philox4x32(
         st_int = int(step_counter)
         ctr2 = torch.full_like(ctr0, st_int & _U32_MASK)
         ctr3 = torch.full_like(ctr0, (st_int >> 32) & _U32_MASK)
+    k0: int | torch.Tensor
+    k1: int | torch.Tensor
     if isinstance(seed, torch.Tensor):
         s_i64 = seed.to(device=offsets.device, dtype=torch.int64)
         k0 = s_i64 & _U32_MASK

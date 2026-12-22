@@ -26,9 +26,9 @@ from .._device import is_xpu_bf16_supported
 from ..quant import build_l1_tables
 
 try:
-    import triton  # type: ignore[import-not-found]
-    import triton.language as tl  # type: ignore[import-not-found]
-    from triton.language import random as tl_random  # type: ignore[import-not-found]
+    import triton
+    import triton.language as tl
+    from triton.language import random as tl_random
 
     _triton_jit = triton.jit
     TRITON_ZIPSR_AVAILABLE = True
@@ -233,7 +233,7 @@ def _supports_hip_launch_kwarg(
         except (TypeError, ValueError):
             pass
     try:
-        from triton.backends.amd.compiler import HIPOptions  # type: ignore[import-not-found]
+        from triton.backends.amd.compiler import HIPOptions
 
         return name in getattr(HIPOptions, "__dataclass_fields__", {}) or hasattr(HIPOptions, name)
     except Exception:
@@ -256,7 +256,7 @@ def _supports_maxnreg(kernel_fn: Any, *, available: bool | None = None) -> bool:
         except (TypeError, ValueError):
             pass
     try:
-        import triton.runtime.driver as _drv  # type: ignore[import-not-found]
+        import triton.runtime.driver as _drv
 
         _ = _drv
         ver = getattr(triton, "__version__", "0.0")

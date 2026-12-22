@@ -193,7 +193,7 @@ def attach_target_encoder_ema_epilogue(
             f"student_only={list(unmatched_stu)}, target_only={list(unmatched_tgt)}"
         )
 
-    validated: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+    validated: list[tuple[str, nn.Parameter, nn.Parameter]] = []
     for name in sorted(set(stu_map.keys()) & set(tgt_map.keys())):
         p_stu = stu_map[name]
         p_tgt = tgt_map[name]

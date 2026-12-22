@@ -27,7 +27,7 @@ Replaces `12.0 B/p` FP32 host master + states with masterless `2.0 B/p` BF16 wei
 from __future__ import annotations
 
 import warnings
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -359,7 +359,10 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
             and isinstance(raw_list[0][0], str)
             and isinstance(raw_list[0][1], torch.Tensor)
         ):
-            named_pairs = [(str(nm), p) for nm, p in raw_list]  # type: ignore[misc]
+            named_pairs: list[tuple[str, torch.Tensor]] = []
+            for entry in raw_list:
+                assert isinstance(entry, tuple) and len(entry) == 2
+                named_pairs.append((str(entry[0]), entry[1]))
             q_grps, f_grps, _emb_ids, _norm_ids = split_zipsr_named_params(
                 named_pairs,
                 lr=lr,
@@ -503,11 +506,11 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
         self.base_optimizer.defaults = value
 
     @property
-    def state(self) -> dict[torch.Tensor, dict[str, Any]]:  # type: ignore[override]
+    def state(self) -> defaultdict[torch.Tensor, Any]:
         return self.base_optimizer.state
 
     @state.setter
-    def state(self, value: dict[torch.Tensor, dict[str, Any]]) -> None:
+    def state(self, value: defaultdict[torch.Tensor, Any]) -> None:
         self.base_optimizer.state = value
 
     def _get_copy_streams(self, device: torch.device) -> list[Any]:
@@ -528,7 +531,7 @@ class ZipSRHostOptimizer(torch.optim.Optimizer):
             param_group,
             default_lr=float(self.base_optimizer.defaults.get("lr", 1e-4)),
             default_wd=float(self.base_optimizer.defaults.get("weight_decay", 0.1)),
-            default_betas=tuple(self.base_optimizer.defaults.get("betas", (0.9, 0.95))),  # type: ignore[arg-type]
+            default_betas=tuple(self.base_optimizer.defaults.get("betas", (0.9, 0.95))),
             default_eps=float(self.base_optimizer.defaults.get("eps", 1e-8)),
             emb_state_fp32=self.emb_state_fp32,
         )

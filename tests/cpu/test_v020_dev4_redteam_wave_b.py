@@ -498,6 +498,6 @@ def test_find14_15_19_21_conv_moe_flag_factories_ema_ws_and_axolotl_yaml() -> No
     verl_md = (_REPO_ROOT / "docs" / "upstream_prs" / "verl_v1_pr.md").read_text(encoding="utf-8")
     assert "RLVRKLISMonitor" not in verl_md
     for fname in ("axolotl_pr.md", "hf_trl_issue_and_pr.md", "pytorch_ao_rfc.md", "verl_v1_pr.md"):
-        assert "v0.1.3" in (_REPO_ROOT / "docs" / "upstream_prs" / fname).read_text(
-            encoding="utf-8"
-        )
+        doc_txt = (_REPO_ROOT / "docs" / "upstream_prs" / fname).read_text(encoding="utf-8")
+        assert "v0.2.5" in doc_txt
+        assert "arXiv:2612.32866" in doc_txt

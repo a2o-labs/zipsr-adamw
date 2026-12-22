@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 if __package__ in (None, ""):
-    from calc_spec import (  # type: ignore[import-not-found]
+    from calc_spec import (
         ALL_FORMATS,
         COLD_WEIGHT_DEFAULT,
         CONFIG_FORMATS,

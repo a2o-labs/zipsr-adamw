@@ -29,7 +29,7 @@ from __future__ import annotations
 import copy
 import math
 import warnings
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
@@ -70,7 +70,7 @@ def _wrap_row_state_dtensor(
         return local_t
     from torch.distributed.tensor import DTensor
 
-    placements = p.placements  # type: ignore[attr-defined]
+    placements = p.placements
     shard_dims = [int(pl.dim) for pl in placements if type(pl).__name__ == "Shard"]
     if is_scale and any(d != 0 for d in shard_dims):
         # Block-128 column scale tensors cannot always divide evenly across Shard(1) ranks;
@@ -93,7 +93,7 @@ def _wrap_row_state_dtensor(
         g_stride = tuple(strides)
     return DTensor.from_local(
         local_t.contiguous(),
-        device_mesh=p.device_mesh,  # type: ignore[attr-defined]
+        device_mesh=p.device_mesh,
         placements=placements,
         run_check=False,
         shape=g_shape,
@@ -110,11 +110,11 @@ def _all_gather_and_ortho(
 ) -> torch.Tensor:
     """Compute global Newton-Schulz orthogonalization for plain or sharded `DTensor` params."""
     if hasattr(p, "device_mesh") and hasattr(p, "placements"):
-        placements = p.placements  # type: ignore[attr-defined]
+        placements = p.placements
         if any(type(pl).__name__ == "Shard" for pl in placements):
             from torch.distributed.tensor import DTensor, Replicate
 
-            mesh = p.device_mesh  # type: ignore[attr-defined]
+            mesh = p.device_mesh
             g_shape = torch.Size(tuple(int(d) for d in p.shape))
             g_stride = (max(1, int(g_shape[1])), 1)
             upd_dt = DTensor.from_local(
@@ -140,11 +140,11 @@ def _all_gather_and_ortho(
     return newton_schulz_5(upd_local, steps=ns_steps, compute_dtype=compute_dtype)
 
 
-class _MuonLiveStateDict(dict):  # type: ignore[type-arg]
-    """Persistent `dict` backing `MuonWithZipSRAux.state` so external writes survive."""
+class _MuonLiveStateDict(defaultdict[torch.Tensor, Any]):
+    """Persistent `defaultdict` backing `MuonWithZipSRAux.state` so external writes survive."""
 
     def __init__(self, owner: MuonWithZipSRAux) -> None:
-        super().__init__()
+        super().__init__(dict)
         self._owner = owner
 
     def _sources(self) -> list[dict[torch.Tensor, dict[str, Any]]]:
@@ -513,7 +513,7 @@ class MuonWithZipSRAux(Optimizer):
 
         self.muon_state: dict[torch.Tensor, dict[str, Any]] = {}
         self.external_muon: Any | None = None
-        self._state_override: dict[torch.Tensor, dict[str, Any]] | None = None
+        self._state_override: defaultdict[torch.Tensor, Any] | None = None
         self._live_state: _MuonLiveStateDict = _MuonLiveStateDict(self)
 
         if muon_optimizer is not None:
@@ -566,17 +566,17 @@ class MuonWithZipSRAux(Optimizer):
         self._optimizer_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
         self._optimizer_load_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
         self._optimizer_load_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
-        self._hook_for_profile = None  # type: ignore[assignment]
+        self._hook_for_profile = None
         self._patch_step_function()
 
     @property
-    def state(self) -> dict[torch.Tensor, dict[str, Any]]:  # type: ignore[override]
+    def state(self) -> defaultdict[torch.Tensor, Any]:
         if self._state_override is not None:
             return self._state_override
         return self._live_state
 
     @state.setter
-    def state(self, value: dict[torch.Tensor, dict[str, Any]]) -> None:
+    def state(self, value: defaultdict[torch.Tensor, Any]) -> None:
         self._state_override = value
 
     def _sync_param_groups(self) -> None:

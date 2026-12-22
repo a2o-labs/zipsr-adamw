@@ -358,7 +358,7 @@ def make_precomputed_fp8_weight_cls(base_cls: type[Any]) -> type[Any]:
     def _build_ao_hit_metadata(pre_scale: torch.Tensor) -> Any | None:
         try:
             from torchao.float8.fsdp_utils import (
-                Float8AllGatherMetadata,  # type: ignore[import-not-found]
+                Float8AllGatherMetadata,
             )
         except Exception:
             return (pre_scale,)
@@ -550,7 +550,7 @@ def attach_torchao_fp8_epilogue(
     ao_base_cls: type[Any] | None = None
     try:
         from torchao.float8.fsdp_utils import (
-            WeightWithDynamicFloat8CastTensor,  # type: ignore[import-not-found]
+            WeightWithDynamicFloat8CastTensor,
         )
 
         ao_base_cls = WeightWithDynamicFloat8CastTensor
@@ -627,9 +627,9 @@ def attach_torchao_fp8_epilogue(
         ) -> None:
             _rebind_target_if_assigned(m, t, registry, invalidate_on_change=True)
             if t.is_fresh(_current_param_step(opt, t.param)):
-                m._zipsr_cached_fp8 = (t.row_data, t.row_scale)  # type: ignore[attr-defined]
+                setattr(m, "_zipsr_cached_fp8", (t.row_data, t.row_scale))  # noqa: B010 -- temporary until Wave 1 R3
             else:
-                m._zipsr_cached_fp8 = None  # type: ignore[attr-defined]
+                setattr(m, "_zipsr_cached_fp8", None)  # noqa: B010 -- temporary until Wave 1 R3
 
         def _load_post(
             m: nn.Module,
@@ -644,7 +644,7 @@ def attach_torchao_fp8_epilogue(
         hook_handles.append(mod.register_load_state_dict_post_hook(_load_post))
 
         def _clear_cached_fp8(m: nn.Module = mod) -> None:
-            m._zipsr_cached_fp8 = None
+            setattr(m, "_zipsr_cached_fp8", None)  # noqa: B010 -- temporary until Wave 1 R3
 
         on_detach.append(_clear_cached_fp8)
 
