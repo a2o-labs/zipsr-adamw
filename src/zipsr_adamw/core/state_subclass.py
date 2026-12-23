@@ -33,7 +33,6 @@ from torch.utils._python_dispatch import return_and_correct_aliasing
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DYN4_LEVELS_TUPLE,
-    NF4_LEVELS_TUPLE,
     dequantize_table_block128,
     make_codebook_tensor,
     pack_uint4,
@@ -57,13 +56,15 @@ def _resolve_torchao_base() -> tuple[type[torch.Tensor], bool]:
 
 _BaseTensorClass, TORCHAO_BASE_AVAILABLE = _resolve_torchao_base()
 
-_VALID_KINDS = ("nf4", "dyn4")
+_VALID_KINDS = ("nf4", "dyn4", "dyn_signed")
 aten = torch.ops.aten
 
 
 def _get_codebook(kind: str, device: torch.device) -> torch.Tensor:
-    if kind == "nf4":
-        return make_codebook_tensor(NF4_LEVELS_TUPLE, device)
+    if kind in ("nf4", "dyn_signed"):
+        from ..kernels.backend import m_codebook_levels
+
+        return make_codebook_tensor(m_codebook_levels(kind), device)
     return make_codebook_tensor(DYN4_LEVELS_TUPLE, device)
 
 
@@ -82,6 +83,15 @@ def _quantize_for_kind(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if kind == "nf4":
         return quantize_nf4_block128(tensor, block_size=block_size)
+    if kind == "dyn_signed":
+        from ..kernels.backend import quantize_m_rtn_codes
+
+        flat = tensor.reshape(-1).to(dtype=torch.float32)
+        n_blk = (flat.numel() + block_size - 1) // block_size
+        pad = n_blk * block_size - flat.numel()
+        blocks = (torch.nn.functional.pad(flat, (0, pad)) if pad else flat).view(n_blk, block_size)
+        scale = torch.clamp(blocks.abs().amax(dim=1), min=1e-12)
+        return pack_uint4(quantize_m_rtn_codes(blocks, (1.0 / scale).view(n_blk, 1), kind)), scale.contiguous()  # fmt: skip
     flat = torch.clamp(tensor.reshape(-1).to(dtype=torch.float32), min=0.0)
     numel = flat.numel()
     n_blk = (numel + block_size - 1) // block_size
@@ -185,7 +195,7 @@ class ZipSRState4Bit(_BaseTensorClass):  # type: ignore[misc,valid-type]
                 f"ZipSRState4Bit.zeros requires numel % {block_size} == 0, got {numel}"
             )
         n_blk = numel // block_size
-        fill_byte = 0x77 if kind == "nf4" else 0x00
+        fill_byte = 0x77 if kind in ("nf4", "dyn_signed") else 0x00
         codes = torch.full((numel // 2,), fill_byte, dtype=torch.uint8, device=device)
         scale = torch.full((n_blk,), 1e-12, dtype=torch.float32, device=device)
         return cls(codes, scale, kind=kind, shape=shape_t, block_size=block_size, dtype=dtype)
@@ -670,7 +680,7 @@ def _op_constant_pad_nd(
                     dtype=x.dtype,
                 )
             extra_elems = d0_right * row_stride
-            fill_byte = 0x77 if x.kind == "nf4" else 0x00
+            fill_byte = 0x77 if x.kind in ("nf4", "dyn_signed") else 0x00
             pad_codes = torch.full(
                 (extra_elems // 2,), fill_byte, dtype=torch.uint8, device=x.codes.device
             )

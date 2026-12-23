@@ -562,20 +562,30 @@ def test_item5_fsdp2_lm_head_plain_parity_mock_lifecycle_and_notebook() -> None:
     nb = json.loads(nb_text)
     assert nb["nbformat"] == 4 and len(nb["cells"]) >= 6
     joined_src = ""
+    joined_code = ""
     for cell in nb["cells"]:
         src = "".join(cell["source"])
         joined_src += "\n" + src
         if cell["cell_type"] == "code":
             py_lines = [ln for ln in src.splitlines() if not ln.lstrip().startswith("!")]
-            ast.parse("\n".join(py_lines))
+            code_txt = "\n".join(py_lines)
+            ast.parse(code_txt)
+            joined_code += "\n" + "\n".join(
+                ln for ln in code_txt.splitlines() if not ln.lstrip().startswith("#")
+            )
     for needle in (
-        "ZipSRAdamW(model",
-        "ZipSRFSDP2LMHead",
-        "3_000_000_000",
-        "make_zipsr_factory",
-        "transient_fp32_min_grad_accum=2",
+        "Qwen/Qwen2.5-1.5B",
+        "google/gemma-4-E2B-it",
+        "zipsr-adamw==0.2.7",
+        "build_zipsr_adamw(",
+        "gradient_checkpointing_enable()",
+        "openai/gsm8k",
+        "zipsr-export-delta",
+        "--ft",
+        "peft-lora",
     ):
         assert needle in joined_src, f"Notebook missing {needle!r}"
+    assert "Trainer(bf16=True)" not in joined_code
 
 
 def test_sm120_fsdp2_lm_head_compile_fullgraph_and_lagged_nan_norm_hold() -> None:

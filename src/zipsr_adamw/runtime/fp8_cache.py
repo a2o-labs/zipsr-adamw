@@ -600,6 +600,8 @@ def attach_torchao_fp8_epilogue(
     upstream `torchao` cannot consume `_zipsr_cached_fp8`; fails closed with `ValueError` unless
     `allow_shadow_cache=True` is explicitly set (Live SM120 fix + `RT030-16`).
     """
+    if str(getattr(optimizer, "m_codebook", "nf4")) != "nf4":
+        raise NotImplementedError("FP8/MXFP8 epilogue supports m_codebook='nf4' only.")
     if mode not in SUPPORTED_FP8_EPILOGUE_MODES:
         raise ValueError(
             f"Unsupported fp8 epilogue mode {mode!r}; expected one of {SUPPORTED_FP8_EPILOGUE_MODES}"
@@ -764,6 +766,8 @@ def attach_te_fp8_epilogue(
     Delayed-scale `fp8_rowwise` / `fp8_tensorwise` fail closed with `ValueError` so TE's
     `fp8_meta["scaling_fwd"]` `amax_history` / `_scale_inv` are never silently frozen.
     """
+    if str(getattr(optimizer, "m_codebook", "nf4")) != "nf4":
+        raise NotImplementedError("TE MXFP8 epilogue supports m_codebook='nf4' only.")
     if mode not in _TE_SUPPORTED_MODES:
         raise ValueError(
             f"attach_te_fp8_epilogue supports exact block-scaled modes {_TE_SUPPORTED_MODES} only "

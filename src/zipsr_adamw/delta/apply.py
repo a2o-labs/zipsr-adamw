@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -303,6 +304,83 @@ def _aggregate_energy_metrics(
     }
 
 
+class _TensorSourceView:
+    """Zero-copy streaming view over safetensors files/shards or an in-memory tensor mapping."""
+
+    def __init__(self, key_to_handle: Mapping[str, Any], handles: Mapping[str, Any] | None) -> None:
+        self._map = key_to_handle
+        self._handles = handles
+
+    def keys(self) -> list[str]:
+        return list(self._map.keys())
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._map
+
+    def get_shape(self, key: str) -> tuple[int, ...]:
+        if self._handles is None:
+            return tuple(int(d) for d in self._map[key].shape)
+        return tuple(int(d) for d in self._handles[self._map[key]].get_slice(key).get_shape())
+
+    def get_tensor(self, key: str) -> torch.Tensor:
+        if self._handles is None:
+            return self._map[key]
+        return self._handles[self._map[key]].get_tensor(key)
+
+
+@contextlib.contextmanager
+def _open_streaming_source(
+    source: Mapping[str, torch.Tensor] | str | Path,
+    *,
+    allow_unsafe_pickle: bool = False,
+) -> Any:
+    """Open safetensors lazily via `safe_open` (1 tensor at a time) to prevent Colab OOM."""
+    if isinstance(source, Mapping):
+        yield _TensorSourceView(
+            {str(k): v for k, v in source.items() if isinstance(v, torch.Tensor)}, None
+        )
+        return
+    p = Path(source)
+    _reject_symlink(p, "input")
+    if not p.exists():
+        raise FileNotFoundError(f"Checkpoint path does not exist: {p}")
+    st_files: list[Path] = []
+    if p.is_dir():
+        root = p.resolve(strict=True)
+        idx_path = root / "model.safetensors.index.json"
+        if idx_path.is_file():
+            _reject_symlink(idx_path, "index")
+            idx = json.loads(idx_path.read_text(encoding="utf-8"))
+            weight_map = idx.get("weight_map", {})
+            if not isinstance(weight_map, Mapping):
+                raise ValueError(f"Invalid weight_map in {idx_path}")
+            st_files = [
+                _resolve_shard_path(root, s) for s in sorted(set(map(str, weight_map.values())))
+            ]
+        elif (root / "model.safetensors").is_file():
+            st_files = [root / "model.safetensors"]
+    elif p.suffix == ".safetensors":
+        st_files = [p]
+    if not st_files:
+        yield _TensorSourceView(
+            load_state_dict_source(source, allow_unsafe_pickle=allow_unsafe_pickle), None
+        )
+        return
+    from safetensors import safe_open
+
+    with contextlib.ExitStack() as stack:
+        handles: dict[str, Any] = {}
+        key_map: dict[str, str] = {}
+        for sf in st_files:
+            _reject_symlink(sf, "safetensors shard")
+            h = stack.enter_context(safe_open(str(sf), framework="pt", device="cpu"))
+            tag = str(sf)
+            handles[tag] = h
+            for k in h.keys():
+                key_map[str(k)] = tag
+        yield _TensorSourceView(key_map, handles)
+
+
 def export_delta(
     base_source: Mapping[str, torch.Tensor] | str | Path,
     ft_source: Mapping[str, torch.Tensor] | str | Path,
@@ -334,12 +412,12 @@ def export_delta(
     if dtype not in _DTYPE_MAP:
         raise ValueError(f"Unsupported dtype={dtype!r}; expected one of {tuple(_DTYPE_MAP)}")
     out_dtype = _DTYPE_MAP[dtype]
-    base_sd = load_state_dict_source(base_source, allow_unsafe_pickle=allow_unsafe_pickle)
-    ft_sd = load_state_dict_source(ft_source, allow_unsafe_pickle=allow_unsafe_pickle)
     out_p = Path(out_path)
     _reject_symlink(out_p, "output")
 
     if norm_fmt == "ulp-diff":
+        base_sd = load_state_dict_source(base_source, allow_unsafe_pickle=allow_unsafe_pickle)
+        ft_sd = load_state_dict_source(ft_source, allow_unsafe_pickle=allow_unsafe_pickle)
         blob, stats = pack_ulp_diff_bytes(base_sd, ft_sd, compression=compression)
         _atomic_write_bytes(out_p, blob)
         stats["out_path"] = str(out_p)
@@ -356,7 +434,52 @@ def export_delta(
             raise ValueError(f"rank must be > 0, got {rank}")
         eff_global_rank = int(rank)
 
-    common_keys = sorted(k for k in ft_sd if k in base_sd)
+    with (
+        _open_streaming_source(base_source, allow_unsafe_pickle=allow_unsafe_pickle) as base_src,
+        _open_streaming_source(ft_source, allow_unsafe_pickle=allow_unsafe_pickle) as ft_src,
+    ):
+        return _export_delta_from_sources(
+            base_src,
+            ft_src,
+            out_p,
+            norm_fmt=norm_fmt,
+            eff_global_rank=eff_global_rank,
+            energy_threshold=energy_threshold,
+            sparse_ratio=sparse_ratio,
+            arch_prefix=arch_prefix,
+            base_model_name_or_path=base_model_name_or_path,
+            task_type=task_type,
+            target_modules=target_modules,
+            allow_non_vllm_rank=allow_non_vllm_rank,
+            dtype=dtype,
+            out_dtype=out_dtype,
+            seed=seed,
+            n_iter=n_iter,
+            per_row_bitdelta=per_row_bitdelta,
+        )
+
+
+def _export_delta_from_sources(
+    base_sd: _TensorSourceView,
+    ft_sd: _TensorSourceView,
+    out_p: Path,
+    *,
+    norm_fmt: str,
+    eff_global_rank: int,
+    energy_threshold: float | None,
+    sparse_ratio: float,
+    arch_prefix: str,
+    base_model_name_or_path: str,
+    task_type: str,
+    target_modules: Sequence[str] | None,
+    allow_non_vllm_rank: bool,
+    dtype: str,
+    out_dtype: torch.dtype,
+    seed: int,
+    n_iter: int,
+    per_row_bitdelta: bool,
+) -> dict[str, Any]:
+    common_keys = sorted(k for k in ft_sd.keys() if k in base_sd)
     if not common_keys:
         raise ValueError("export_delta found 0 matching keys between base and ft sources.")
 
@@ -377,13 +500,7 @@ def export_delta(
         explicit_targets = set(target_modules) if target_modules else set()
         matched_fqns: list[str] = []
         for key in common_keys:
-            w0 = base_sd[key]
-            w_ft = ft_sd[key]
-            if (
-                not w0.is_floating_point()
-                or w0.ndim != 2
-                or not _matches_targets(key, target_modules)
-            ):
+            if len(base_sd.get_shape(key)) != 2 or not _matches_targets(key, target_modules):
                 continue
             mod_fqn = strip_weight_suffix(key)
             leaf_name = mod_fqn.rsplit(".", 1)[-1]
@@ -395,11 +512,18 @@ def export_delta(
                 and mod_fqn not in explicit_targets
             ):
                 continue
+            w0 = base_sd.get_tensor(key)
+            if not w0.is_floating_point():
+                del w0
+                continue
+            w_ft = ft_sd.get_tensor(key)
             if w0.shape != w_ft.shape:
                 raise ValueError(
                     f"Shape mismatch for {key!r}: {tuple(w0.shape)} vs {tuple(w_ft.shape)}"
                 )
             delta_w = w_ft.detach().to(dtype=torch.float32) - w0.detach().to(dtype=torch.float32)
+            base_bytes += int(w_ft.numel() * w_ft.element_size())
+            del w0, w_ft
             a_t, b_t, st = randomized_svd_lowrank(
                 delta_w,
                 rank=eff_global_rank,
@@ -409,6 +533,7 @@ def export_delta(
                 snap_ranks=snap_ranks,
                 out_dtype=out_dtype,
             )
+            del delta_w
             k_a, k_b, k_alpha = format_lora_keys(key, norm_fmt, arch_prefix=arch_prefix)
             out_tensors[k_a] = a_t
             out_tensors[k_b] = b_t
@@ -422,7 +547,6 @@ def export_delta(
             matched_leaves.append(leaf_name)
             key_map_meta[k_a] = key
             layer_stats[key] = st
-            base_bytes += int(w_ft.numel() * w_ft.element_size())
             rel_errors.append(float(st["rel_fro_error"]))
             energy_entries.append(
                 (
@@ -442,7 +566,7 @@ def export_delta(
             # Preserve unique non-colliding module suffixes when leaf names collide across branches.
             all_2d_leaves: dict[str, set[str]] = {}
             for k_all in common_keys:
-                if base_sd[k_all].ndim == 2:
+                if len(base_sd.get_shape(k_all)) == 2:
                     fqn_all = strip_weight_suffix(k_all)
                     all_2d_leaves.setdefault(fqn_all.rsplit(".", 1)[-1], set()).add(fqn_all)
             target_names: list[str] = []
@@ -516,24 +640,28 @@ def export_delta(
     if norm_fmt == "bitdelta":
         meta_keys: dict[str, dict[str, Any]] = {}
         for key in common_keys:
-            w0 = base_sd[key]
-            w_ft = ft_sd[key]
-            if not w0.is_floating_point():
-                continue
-            if w0.shape != w_ft.shape:
-                raise ValueError(f"Shape mismatch for {key!r}")
             if not _matches_targets(key, target_modules):
                 continue
+            w0 = base_sd.get_tensor(key)
+            if not w0.is_floating_point():
+                del w0
+                continue
+            w_ft = ft_sd.get_tensor(key)
+            if w0.shape != w_ft.shape:
+                raise ValueError(f"Shape mismatch for {key!r}")
             delta_w = w_ft.detach().to(dtype=torch.float32) - w0.detach().to(dtype=torch.float32)
+            base_bytes += int(w_ft.numel() * w_ft.element_size())
+            sh_ft = [int(d) for d in w_ft.shape]
+            del w0, w_ft
             enc = encode_bitdelta(delta_w, per_row=per_row_bitdelta)
+            del delta_w
             out_tensors[f"{key}.bitdelta_packed"] = enc["packed"]
             out_tensors[f"{key}.bitdelta_alpha"] = enc["alpha"]
             meta_keys[key] = {
-                "shape": [int(d) for d in w_ft.shape],
+                "shape": sh_ft,
                 "dtype": dtype,
                 "per_row": bool(per_row_bitdelta),
             }
-            base_bytes += int(w_ft.numel() * w_ft.element_size())
         if not meta_keys:
             raise ValueError("bitdelta matched 0 tensors.")
         saved = _save_tensor_bundle(
@@ -558,13 +686,19 @@ def export_delta(
     # lora-sparse
     meta_ls: dict[str, Any] = {}
     for key in common_keys:
-        w0 = base_sd[key]
-        w_ft = ft_sd[key]
-        if not w0.is_floating_point() or w0.ndim != 2 or not _matches_targets(key, target_modules):
+        if len(base_sd.get_shape(key)) != 2 or not _matches_targets(key, target_modules):
             continue
+        w0 = base_sd.get_tensor(key)
+        if not w0.is_floating_point():
+            del w0
+            continue
+        w_ft = ft_sd.get_tensor(key)
         if w0.shape != w_ft.shape:
             raise ValueError(f"Shape mismatch for {key!r}")
         delta_w = w_ft.detach().to(dtype=torch.float32) - w0.detach().to(dtype=torch.float32)
+        base_bytes += int(w_ft.numel() * w_ft.element_size())
+        sh_ft = [int(d) for d in w_ft.shape]
+        del w0, w_ft
         enc_ls, st_ls = encode_lora_sparse(
             delta_w,
             rank=eff_global_rank,
@@ -573,12 +707,12 @@ def export_delta(
             n_iter=n_iter,
             out_dtype=out_dtype,
         )
+        del delta_w
         out_tensors[f"{key}.lora_A"] = enc_ls["lora_A"]
         out_tensors[f"{key}.lora_B"] = enc_ls["lora_B"]
         out_tensors[f"{key}.sparse_idx"] = enc_ls["sparse_idx"]
         out_tensors[f"{key}.sparse_val"] = enc_ls["sparse_val"]
-        meta_ls[key] = {"shape": [int(d) for d in w_ft.shape], "dtype": dtype, "stats": st_ls}
-        base_bytes += int(w_ft.numel() * w_ft.element_size())
+        meta_ls[key] = {"shape": sh_ft, "dtype": dtype, "stats": st_ls}
         rel_errors.append(float(st_ls["rel_fro_error"]))
         energy_entries.append(
             (

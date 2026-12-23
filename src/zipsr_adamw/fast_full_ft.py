@@ -83,7 +83,9 @@ class FastFullFTBundle:
                     self.anchor.close()
             if self.ema is not None and hasattr(self.ema, "close"):
                 self.ema.close()
-            if hasattr(self.optimizer, "detach_layer_hooks"):
+            if hasattr(self.optimizer, "close"):
+                self.optimizer.close()
+            elif hasattr(self.optimizer, "detach_layer_hooks"):
                 self.optimizer.detach_layer_hooks()
             if self.controller is not None:
                 if hasattr(self.controller, "remove_hooks"):

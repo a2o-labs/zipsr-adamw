@@ -23,7 +23,81 @@ from typing import Any
 import torch
 
 from .._device import is_xpu_bf16_supported
-from ..quant import build_l1_tables
+from ..quant import (
+    NF4_LEVELS_TUPLE,
+    build_l1_tables,
+    make_codebook_tensor,
+    quantize_nf4_rtn_codes,
+    quantize_nf4_sr_codes,
+)
+
+# Cleanroom 16-entry signed dynamic-exponent midpoint LUT (Dettmers 2015 arXiv:1511.04561 /
+# Li et al. 2023 arXiv:2309.01507; Apache-2.0 cleanroom derivation).
+M_CODEBOOKS: tuple[str, ...] = ("nf4", "dyn_signed")
+DYN_SIGNED_LEVELS_TUPLE: tuple[float, ...] = (
+    -0.8875, -0.6625, -0.4375, -0.2125, -0.0775, -0.0325, -0.0055, 0.0,
+    0.0055, 0.0325, 0.0775, 0.2125, 0.4375, 0.6625, 0.8875, 1.0,
+)  # fmt: skip
+DYN_SIGNED_MIDS_TUPLE: tuple[float, ...] = tuple(
+    0.5 * (DYN_SIGNED_LEVELS_TUPLE[i] + DYN_SIGNED_LEVELS_TUPLE[i + 1]) for i in range(15)
+)
+
+
+def validate_m_codebook(m_codebook: str, *, m_nf4_sr: bool = False) -> str:
+    cb = str(m_codebook)
+    if cb not in M_CODEBOOKS:
+        raise ValueError(f"Unsupported m_codebook={m_codebook!r}; expected one of {M_CODEBOOKS}")
+    if cb == "dyn_signed" and m_nf4_sr:
+        raise ValueError("m_codebook='dyn_signed' rejects m_nf4_sr=True (asymmetric -0.8875).")
+    return cb
+
+
+def m_codebook_id(m_codebook: str) -> int:
+    return 1 if validate_m_codebook(m_codebook) == "dyn_signed" else 0
+
+
+def m_codebook_levels(m_codebook: str) -> tuple[float, ...]:
+    return (
+        DYN_SIGNED_LEVELS_TUPLE
+        if validate_m_codebook(m_codebook) == "dyn_signed"
+        else NF4_LEVELS_TUPLE
+    )
+
+
+def validate_m_codebook_meta(meta: dict[str, Any], expected: dict[str, Any]) -> None:
+    cm = str(meta.get("m_codebook", "nf4"))
+    em = str(expected.get("m_codebook", "nf4"))
+    if cm != em:
+        raise ValueError(
+            f"Checkpoint zipsr_meta mismatch on 'm_codebook': checkpoint={cm!r} vs optimizer={em!r}"
+        )
+
+
+def quantize_m_rtn_codes(
+    x: torch.Tensor, inv_s: torch.Tensor, m_codebook: str = "nf4"
+) -> torch.Tensor:
+    if validate_m_codebook(m_codebook) == "nf4":
+        return quantize_nf4_rtn_codes(x, inv_s)
+    y = torch.clamp(x.to(dtype=torch.float32) * inv_s, min=-1.0, max=1.0)
+    mids = make_codebook_tensor(DYN_SIGNED_MIDS_TUPLE, x.device)
+    return torch.bucketize(y, mids, right=True).to(dtype=torch.uint8)
+
+
+def quantize_m_sr_codes(
+    x: torch.Tensor, inv_s: torch.Tensor, u_rand: torch.Tensor, m_codebook: str = "nf4"
+) -> torch.Tensor:
+    if validate_m_codebook(m_codebook) == "nf4":
+        return quantize_nf4_sr_codes(x, inv_s, u_rand)
+    y = torch.clamp(x.to(dtype=torch.float32) * inv_s, min=-1.0, max=1.0)
+    tbl = make_codebook_tensor(DYN_SIGNED_LEVELS_TUPLE, x.device)
+    lo = torch.clamp(torch.bucketize(y, tbl[1:15], right=False), min=0, max=14)
+    # Match strict `y > tbl[k]` bracket rule (`right=False` gives count of `tbl[k] < y`).
+    lo_val = tbl[lo]
+    hi_val = tbl[lo + 1]
+    span = torch.clamp(hi_val - lo_val, min=1e-30)
+    prob_hi = torch.clamp((y - lo_val) / span, min=0.0, max=1.0)
+    return torch.where(u_rand < prob_hi, lo + 1, lo).to(dtype=torch.uint8) & 0x0F
+
 
 try:
     import triton
@@ -172,14 +246,22 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
     return prof
 
 
-def build_zipsr_v3_l1_tables(device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
+def build_zipsr_v3_l1_tables(
+    device: torch.device | str,
+    m_codebook: str = "nf4",
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Build or fetch cached 256 B L1 codebook tables `(packed_f32_tbl, sqrt_pair_u64_tbl)`."""
+    cb = validate_m_codebook(m_codebook)
     dev = torch.device(device)
-    key = (dev.type, dev.index)
+    key: tuple[Any, ...] = (dev.type, dev.index) if cb == "nf4" else (dev.type, dev.index, cb)
     cached = _L1_TABLE_CACHE.get(key)
     if cached is not None and cached[0].device == dev:
         return cached
     tables = build_l1_tables(dev)
+    if cb == "dyn_signed":
+        packed_ds = tables[0].clone()
+        packed_ds[0:16] = make_codebook_tensor(DYN_SIGNED_LEVELS_TUPLE, dev)
+        tables = (packed_ds, tables[1])
     _L1_TABLE_CACHE[key] = tables
     return tables
 

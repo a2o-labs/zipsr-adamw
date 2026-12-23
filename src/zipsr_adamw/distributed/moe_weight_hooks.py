@@ -279,6 +279,8 @@ def _fetch_active_weight_slice(
             d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
             ev = create_device_event(target_device)
             ev.record(st_stream)
+        h_slot.event = ev
+        d_slot.event = ev
         cur_stream.wait_event(ev)
         return d_v.clone()
 
@@ -320,6 +322,8 @@ def _fetch_active_weight_slice(
                 d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
                 ev = create_device_event(target_device)
                 ev.record(st_stream)
+            h_slot.event = ev
+            d_slot.event = ev
             cur_stream.wait_event(ev)
             gathered = d_v.clone()
         else:
@@ -463,6 +467,7 @@ def commit_pending_sparse_grad(
         weight_mode=eff_mode,
         use_cautious=use_cautious,
         m_stochastic=pager.base_optimizer.m_nf4_sr,
+        m_codebook=getattr(pager.base_optimizer, "m_codebook", "nf4"),
         use_l1_lut=pager.base_optimizer.use_l1_lut,
         lazy_expert_step=False,
         expert_id_map=eff_idx_dev,
@@ -781,6 +786,21 @@ class _WrappedModuleRecord:
     grad_hook_handles: list[Any] = field(default_factory=list)
 
 
+def _safe_restore_param(p: torch.Tensor, host_w: torch.Tensor) -> None:
+    target = p.device
+    if target.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_b, _total_b = torch.cuda.mem_get_info(target)
+            if int(host_w.numel() * host_w.element_size()) + 256 * 1024 * 1024 > int(free_b):
+                target = torch.device("cpu")
+        except Exception:
+            target = torch.device("cpu")
+    try:
+        p.data = host_w.detach().to(device=target, dtype=host_w.dtype).contiguous()
+    except RuntimeError:
+        p.data = host_w.detach().cpu().contiguous()
+
+
 @dataclass
 class DualPagedMoEHandle:
     """Reversible handle returned by `attach_dual_paged_moe_hooks(model, pager)`."""
@@ -794,31 +814,42 @@ class DualPagedMoEHandle:
         if self._detached:
             return
         self._detached = True
-        self.pager.flush_async()
-        self.pager._bwd_weight_pin.clear()
-        self.pager._ckpt_layers.clear()
-        self.pager._fwd_seen_layers.clear()
-        self.pager._lru_cache.clear()
-        self.pager._pending_sparse_grads.clear()
-        self.pager._pending_sparse_meta.clear()
-        self.pager._staged_sparse_grads.clear()
-        if self.model is not None:
-            clear_expert_pager(self.model, expected=self.pager)
-        for rec in self.records:
-            rec.module.forward = rec.orig_forward
-            rec.sd_hook_handle.remove()
-            rec.ld_hook_handle.remove()
-            rec.ld_post_hook_handle.remove()
-            for gh in rec.grad_hook_handles:
-                gh.remove()
-            for p in (rec.gu_param, rec.dn_param):
-                host_w = self.pager.host_weights.pop(p, None)
-                self.pager._host_weight_raws.pop(p, None)
-                self.pager._host_weight_pinned.pop(p, None)
-                if host_w is not None:
-                    p.data = host_w.to(device=p.device, dtype=p.dtype)
-                clear_logical_shape(p)
-                clear_host_weight(p)
+        try:
+            self.pager.flush_async()
+        finally:
+            self.pager._bwd_weight_pin.clear()
+            self.pager._ckpt_layers.clear()
+            self.pager._fwd_seen_layers.clear()
+            self.pager._lru_cache.clear()
+            self.pager._pending_sparse_grads.clear()
+            self.pager._pending_sparse_meta.clear()
+            self.pager._staged_sparse_grads.clear()
+            if hasattr(self.pager, "_grad_accum_bufs"):
+                self.pager._grad_accum_bufs.clear()
+            if hasattr(self.pager, "_layer_micro_step"):
+                self.pager._layer_micro_step.clear()
+            if self.model is not None:
+                clear_expert_pager(self.model, expected=self.pager)
+            try:
+                for rec in self.records:
+                    rec.module.forward = rec.orig_forward
+                    rec.sd_hook_handle.remove()
+                    rec.ld_hook_handle.remove()
+                    rec.ld_post_hook_handle.remove()
+                    for gh in rec.grad_hook_handles:
+                        gh.remove()
+                    for p in (rec.gu_param, rec.dn_param):
+                        host_w = self.pager.host_weights.get(p)
+                        if host_w is not None:
+                            _safe_restore_param(p, host_w)
+                        self.pager.host_weights.pop(p, None)
+                        self.pager._host_weight_raws.pop(p, None)
+                        self.pager._host_weight_pinned.pop(p, None)
+                        clear_logical_shape(p)
+                        clear_host_weight(p)
+            finally:
+                self.records.clear()
+                self.model = None
 
 
 def attach_dual_paged_moe_hooks(model: nn.Module, pager: Any) -> DualPagedMoEHandle:

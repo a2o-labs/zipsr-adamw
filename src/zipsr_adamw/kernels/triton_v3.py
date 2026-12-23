@@ -37,6 +37,7 @@ from ..core.kernels.shells import (
     zipsr_single_shell_kernel as zipsr_adamw_4bit_single_v3_kernel,
 )
 from ..core.kernels.step_device import (
+    EPILOGUE_DIRTY_XOR_DELTA,
     EPILOGUE_NONE,
 )
 from ..core.kernels.step_device import (
@@ -62,6 +63,7 @@ from .backend import (
     _is_compiling,
     _triton_jit,
     build_zipsr_v3_l1_tables,
+    m_codebook_id,
     resolve_backend_profile,
     tl,
     tl_random,
@@ -196,9 +198,14 @@ def launch_zipsr_single_step(
     waves_per_eu: int | None = None,
     lr_scale: torch.Tensor | None = None,
     epilogue: int = EPILOGUE_NONE,
+    m_codebook: str = "nf4",
 ) -> None:
     """Launch the single-tensor Triton shell with strict validation and backend guards."""
     check_epilogue_supported(epilogue)
+    if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
+        raise NotImplementedError(
+            "Use kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
+        )
     if not TRITON_ZIPSR_AVAILABLE:
         raise RuntimeError("Triton is not installed; use the PyTorch CPU/eager fallback.")
     p_plain = _unwrap_plain_tensor(p)
@@ -242,7 +249,8 @@ def launch_zipsr_single_step(
     profile = resolve_backend_profile(p_plain.device)
     eff_bpp = profile.blocks_per_program if blocks_per_program is None else int(blocks_per_program)
     eff_cache_mod = profile.lut_cache_mod or ".ca"
-    packed_tbl, sqrt_pair_u64 = build_zipsr_v3_l1_tables(p_plain.device)
+    m_cb_id = m_codebook_id(m_codebook)
+    packed_tbl, sqrt_pair_u64 = build_zipsr_v3_l1_tables(p_plain.device, m_codebook=m_codebook)
     lkwargs = triton_launch_kwargs(
         p_plain.device,
         num_warps=num_warps,
@@ -279,7 +287,7 @@ def launch_zipsr_single_step(
             eff_bpp, int(weight_mode), bool(use_cautious), bool(m_stochastic),
             bool(use_l1_lut), int(philox_rounds), has_lr_scale,
             int(lkwargs["num_warps"]), int(lkwargs["num_stages"]),
-            eff_maxnreg, eff_cache_mod, eff_wpe,
+            eff_maxnreg, eff_cache_mod, eff_wpe, m_cb_id,
         )  # fmt: skip
         return
 
@@ -297,7 +305,7 @@ def launch_zipsr_single_step(
         int(weight_mode), bool(use_cautious), bool(m_stochastic), bool(use_l1_lut),
         int(philox_rounds), has_lr_scale,
         int(lkwargs["num_warps"]), int(lkwargs["num_stages"]),
-        eff_maxnreg, eff_cache_mod, eff_wpe,
+        eff_maxnreg, eff_cache_mod, eff_wpe, m_cb_id,
     )  # fmt: skip
 
 
@@ -328,9 +336,14 @@ def launch_zipsr_multitensor_step(
     epilogue: int = EPILOGUE_NONE,
     monitor_row: torch.Tensor | None = None,
     monitor_cnt: torch.Tensor | None = None,
+    m_codebook: str = "nf4",
 ) -> None:
     """Launch batched multi-tensor shell in eager mode, or single-tensor `triton_op` if compiling."""
     check_epilogue_supported(epilogue)
+    if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
+        raise NotImplementedError(
+            "Use kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
+        )
     if _is_compiling():
         for entry in bucket["entries"]:
             launch_zipsr_single_step(
@@ -344,7 +357,7 @@ def launch_zipsr_multitensor_step(
                 use_cautious=use_cautious, m_stochastic=m_stochastic,
                 use_l1_lut=use_l1_lut, philox_rounds=philox_rounds,
                 num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg,
-                waves_per_eu=waves_per_eu, epilogue=epilogue,
+                waves_per_eu=waves_per_eu, epilogue=epilogue, m_codebook=m_codebook,
             )  # fmt: skip
         return
 
@@ -361,7 +374,8 @@ def launch_zipsr_multitensor_step(
         profile.blocks_per_program_mt if blocks_per_program is None else int(blocks_per_program)
     )
     eff_cache_mod = profile.lut_cache_mod or ".ca"
-    packed_tbl, sqrt_pair_u64 = build_zipsr_v3_l1_tables(device)
+    m_cb_id = m_codebook_id(m_codebook)
+    packed_tbl, sqrt_pair_u64 = build_zipsr_v3_l1_tables(device, m_codebook=m_codebook)
     lkwargs = triton_launch_kwargs(
         device,
         num_warps=num_warps,
@@ -387,6 +401,6 @@ def launch_zipsr_multitensor_step(
         IS_FIRST_STEP=bool(is_first_step), WEIGHT_MODE=int(weight_mode),
         USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_stochastic),
         USE_L1_LUT=bool(use_l1_lut), PHILOX_ROUNDS=int(philox_rounds),
-        LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue),
+        LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
         **lkwargs,
     )  # fmt: skip

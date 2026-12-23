@@ -26,13 +26,15 @@ from ..kernels.backend import (
     WEIGHT_MODE_BF16_RTN_ECO050,
     WEIGHT_MODE_BF16_SR_NOECO,
     WEIGHT_MODE_FP32_MASTER,
+    m_codebook_levels,
+    quantize_m_rtn_codes,
+    quantize_m_sr_codes,
 )
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DYN4_LEVELS_TUPLE,
     FP32_MAX,
     GUARDED_ABSMAX_EPS,
-    NF4_LEVELS_TUPLE,
     bf16_half_ulp_f32,
     dequantize_table_block128,
     dyn4_sr_prob_and_quant_nodiv,
@@ -41,8 +43,6 @@ from ..quant import (
     pack_kahan_i8_rtn,
     pack_uint4,
     philox4x32,
-    quantize_nf4_rtn_codes,
-    quantize_nf4_sr_codes,
 )
 from ..seed import to_signed_i64
 
@@ -349,8 +349,11 @@ def step_quant_cpu_or_eager(
     eco_ef_gain: float,
     eco_ef_cap: float,
     lr_scale: torch.Tensor | None = None,
+    m_codebook: str = "nf4",
 ) -> None:
     """Execute one quantized 4-bit ZipSR-AdamW step using PyTorch CPU/eager ops."""
+    if str(m_codebook) == "dyn_signed" and m_nf4_sr:
+        raise ValueError("m_codebook='dyn_signed' rejects m_nf4_sr=True (asymmetric -0.8875).")
     numel = p_local.numel()
     n_blk = numel // block_size
     dev = p_local.device
@@ -448,7 +451,7 @@ def step_quant_cpu_or_eager(
         m_prev = torch.zeros_like(w_flat)
         v_prev = torch.zeros_like(w_flat)
     else:
-        nf4_tbl = make_codebook_tensor(NF4_LEVELS_TUPLE, dev)
+        nf4_tbl = make_codebook_tensor(m_codebook_levels(m_codebook), dev)
         dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, dev)
         m_prev = dequantize_table_block128(m_q, m_scale, nf4_tbl, numel, block_size=block_size)
         v_prev = dequantize_table_block128(v_q, v_scale, dyn4_tbl, numel, block_size=block_size)
@@ -572,9 +575,9 @@ def step_quant_cpu_or_eager(
             .to(dtype=torch.float32)
             * 1.52587890625e-05
         )
-        q_m = quantize_nf4_sr_codes(m_2d, inv_m_sc, um)
+        q_m = quantize_m_sr_codes(m_2d, inv_m_sc, um, m_codebook)
     else:
-        q_m = quantize_nf4_rtn_codes(m_2d, inv_m_sc)
+        q_m = quantize_m_rtn_codes(m_2d, inv_m_sc, m_codebook)
 
     uv = (
         torch.stack(((r1 >> 8) & 0xFFFFFF, (r2 >> 8) & 0xFFFFFF), dim=1)
@@ -592,6 +595,8 @@ def step_quant_cpu_or_eager(
         eps,
         uv,
     )
+    if str(m_codebook) == "dyn_signed":
+        q_v = torch.where((q_m != 7) & (q_v == 0) & (v_2d > 0.0), torch.ones_like(q_v), q_v)
     m_q_new = pack_uint4(q_m)
     v_q_new = pack_uint4(q_v)
     if valid_lr_sc is not None:
@@ -814,6 +819,7 @@ def _moe3d_expert_step_math(
     weight_mode: int,
     use_cautious: bool,
     m_stochastic: bool,
+    m_codebook: str = "nf4",
     philox_rounds: int,
     nz_lr_t: torch.Tensor | None = None,
 ) -> tuple[
@@ -918,9 +924,9 @@ def _moe3d_expert_step_math(
             .to(dtype=torch.float32)
             * 1.52587890625e-05
         )
-        q_m = quantize_nf4_sr_codes(m_2d, inv_m_sc, um)
+        q_m = quantize_m_sr_codes(m_2d, inv_m_sc, um, m_codebook)
     else:
-        q_m = quantize_nf4_rtn_codes(m_2d, inv_m_sc)
+        q_m = quantize_m_rtn_codes(m_2d, inv_m_sc, m_codebook)
 
     uv = (
         torch.stack(((r1 >> 8) & 0xFFFFFF, (r2 >> 8) & 0xFFFFFF), dim=1)
@@ -968,6 +974,7 @@ def _step_moe3d_cpu_ref_capturable(
     weight_mode: int,
     use_cautious: bool,
     m_stochastic: bool,
+    m_codebook: str = "nf4",
     lazy_expert_step: bool,
     active_expert_mask: torch.Tensor | None,
     lr_scale: torch.Tensor | float | None,
@@ -1016,7 +1023,7 @@ def _step_moe3d_cpu_ref_capturable(
     active_and_sc = (eff_mask > 0) & sc_active
     expert_steps.add_(active_and_sc.to(dtype=expert_steps.dtype))
 
-    nf4_tbl = make_codebook_tensor(NF4_LEVELS_TUPLE, dev)
+    nf4_tbl = make_codebook_tensor(m_codebook_levels(m_codebook), dev)
     dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, dev)
     pair_offs = torch.arange(padded_numel // 2, device=dev, dtype=torch.int64)
     zeros_pad = torch.zeros(padded_numel, dtype=torch.float32, device=dev)
@@ -1063,6 +1070,7 @@ def _step_moe3d_cpu_ref_capturable(
             weight_mode=weight_mode,
             use_cautious=use_cautious,
             m_stochastic=m_stochastic,
+            m_codebook=m_codebook,
             philox_rounds=philox_rounds,
             nz_lr_t=nz_lr,
         )
@@ -1099,6 +1107,7 @@ def step_moe3d_cpu_ref(
     weight_mode: int = WEIGHT_MODE_BF16_SR_NOECO,
     use_cautious: bool = True,
     m_stochastic: bool = False,
+    m_codebook: str = "nf4",
     lazy_expert_step: bool = True,
     active_expert_mask: torch.Tensor | None = None,
     expert_id_map: torch.Tensor | None = None,
@@ -1128,7 +1137,7 @@ def step_moe3d_cpu_ref(
             p_2d, g_src, g_2d, state, num_experts=num_experts, expert_numel=expert_numel,
             lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=weight_decay,
             eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, base_seed=base_seed,
-            weight_mode=weight_mode, use_cautious=use_cautious, m_stochastic=m_stochastic,
+            weight_mode=weight_mode, use_cautious=use_cautious, m_stochastic=m_stochastic, m_codebook=m_codebook,
             lazy_expert_step=lazy_expert_step, active_expert_mask=active_expert_mask,
             lr_scale=lr_scale, philox_rounds=philox_rounds,
         )  # fmt: skip
@@ -1163,7 +1172,7 @@ def step_moe3d_cpu_ref(
         else active_expert_mask.to(device=dev, dtype=torch.uint8).reshape(n_slots)
     )
 
-    nf4_tbl = make_codebook_tensor(NF4_LEVELS_TUPLE, dev)
+    nf4_tbl = make_codebook_tensor(m_codebook_levels(m_codebook), dev)
     dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, dev)
     pair_offs = torch.arange(padded_numel // 2, device=dev, dtype=torch.int64)
     valid_1d = torch.ones(padded_numel, dtype=torch.float32, device=dev)
@@ -1217,6 +1226,7 @@ def step_moe3d_cpu_ref(
             weight_mode=weight_mode,
             use_cautious=use_cautious,
             m_stochastic=m_stochastic,
+            m_codebook=m_codebook,
             philox_rounds=philox_rounds,
         )
         if k_new is not None and kahan_buf is not None:

@@ -775,8 +775,8 @@ def test_p2_01_p2_02_p2_03_p2_04_p2_05_p2_06() -> None:
             maxnreg=64,
         )
     assert spy_op.call_count == 1
-    # Trailing args after eff_maxnreg: (eff_cache_mod, eff_wpe).
-    assert spy_op.call_args.args[-3] == 64
+    # Trailing args after eff_maxnreg: (eff_cache_mod, eff_wpe, m_codebook_id).
+    assert spy_op.call_args.args[-4] == 64
 
     # P2-06: full 64-bit seed (k1 != 0, 0 collisions in 112k draws) & Philox upper key/offset sensitivity
     seeds: set[int] = set()

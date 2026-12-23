@@ -646,6 +646,7 @@ def _dequantize_zipsr_state_entry(
     *,
     block_size: int = _CLI_DEFAULT_BLOCK_SIZE,
     fallback_shape: tuple[int, ...] | None = None,
+    m_codebook: str = "nf4",
 ) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor | None]:
     """Dequantize one ZipSR optimizer state dict entry to `(m_f32, v_f32, step, kahan_i8)`."""
     _ensure_torch()
@@ -708,7 +709,9 @@ def _dequantize_zipsr_state_entry(
             )
         shape = None
 
-    nf4_cb = make_codebook_tensor(NF4_LEVELS_TUPLE, "cpu")
+    from ..kernels.backend import m_codebook_levels
+
+    nf4_cb = make_codebook_tensor(m_codebook_levels(m_codebook), "cpu")
     dyn4_cb = make_codebook_tensor(DYN4_LEVELS_TUPLE, "cpu")
 
     if m_q.ndim == 3:
@@ -1261,6 +1264,7 @@ def _to_adamw_cmd(args: argparse.Namespace) -> int:
 
     zmeta = src_sd.get("zipsr_meta") or {}
     block_size = int(zmeta.get("block_size", args.block_size))
+    m_codebook = str(zmeta.get("m_codebook", "nf4"))
     out_dtype = torch.float32 if args.dtype == "fp32" else torch.bfloat16
 
     model_sd: dict[str, torch.Tensor] | None = None
@@ -1297,7 +1301,10 @@ def _to_adamw_cmd(args: argparse.Namespace) -> int:
     for pid in list(src_state.keys()):
         st_in = src_state.pop(pid) if args.streaming else src_state[pid]
         m_f32, v_f32, step, kahan_i8 = _dequantize_zipsr_state_entry(
-            st_in, block_size=block_size, fallback_shape=fallback_shapes.get(pid)
+            st_in,
+            block_size=block_size,
+            fallback_shape=fallback_shapes.get(pid),
+            m_codebook=m_codebook,
         )
         out_state[pid] = {
             "step": torch.tensor(float(step), dtype=torch.float32),

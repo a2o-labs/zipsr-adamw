@@ -35,7 +35,7 @@ import torch
 
 from .._device import get_device_module, is_accelerator_tensor
 from .._dtensor import unwrap_local as _unwrap_local
-from ..core.runtime_meta import get_logical_shape
+from ..core.runtime_meta import clear_host_weight, clear_logical_shape, get_logical_shape
 from ..kernels.triton_moe3d import (
     detect_active_expert_mask,
     init_moe3d_expert_state,
@@ -249,6 +249,7 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         self.weight_bytes_transferred: int = 0
         self.weight_bytes_skipped: int = 0
         self.moe_hook_handle: Any | None = None
+        self._closed: bool = False
 
         if not bool(self.base_optimizer.expert_chunked_3d):
             warnings.warn(
@@ -317,6 +318,46 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         if self.moe_hook_handle is not None:
             self.moe_hook_handle.detach()
             self.moe_hook_handle = None
+
+    def close(self) -> None:
+        """Idempotently flush DMA, detach MoE hooks, restore weights safely, and release slab pools."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.flush_async()
+        finally:
+            try:
+                self.detach_moe_hooks()
+                # Preserve any live weights when defer_hook_attach=True left host_weights populated.
+                from .moe_weight_hooks import _safe_restore_param
+
+                for p, hw in list(self.host_weights.items()):
+                    _safe_restore_param(p, hw)
+                    clear_logical_shape(p)
+                    clear_host_weight(p)
+            finally:
+                self._bwd_weight_pin.clear()
+                self._ckpt_layers.clear()
+                self._fwd_seen_layers.clear()
+                self._lru_cache.clear()
+                self._grad_accum_bufs.clear()
+                self._layer_micro_step.clear()
+                self._pending_sparse_grads.clear()
+                self._pending_sparse_meta.clear()
+                self._staged_sparse_grads.clear()
+                self.host_weights.clear()
+                self._host_weight_raws.clear()
+                self._host_weight_pinned.clear()
+                self._slab_pool.close()
+                self.base_optimizer._mt_cache.clear()
+
+    def __enter__(self) -> ExpertPagedZipSR:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
 
     def _is_moe_grouped_param(self, p: torch.Tensor, group: dict[str, Any]) -> bool:
         if not self.base_optimizer.expert_chunked_3d:
@@ -543,6 +584,7 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
                 weight_mode=eff_mode,
                 use_cautious=use_cautious,
                 m_stochastic=self.base_optimizer.m_nf4_sr,
+                m_codebook=getattr(self.base_optimizer, "m_codebook", "nf4"),
                 use_l1_lut=self.base_optimizer.use_l1_lut,
                 lazy_expert_step=True,
                 active_expert_mask=eff_mask,
@@ -616,6 +658,7 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
             weight_mode=eff_mode,
             use_cautious=use_cautious,
             m_stochastic=self.base_optimizer.m_nf4_sr,
+            m_codebook=getattr(self.base_optimizer, "m_codebook", "nf4"),
             use_l1_lut=self.base_optimizer.use_l1_lut,
             lazy_expert_step=False,
             expert_id_map=active_idx_t,
@@ -747,6 +790,8 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         lr_scale: torch.Tensor | float | None = 1.0,
     ) -> Any:
         """Run one optimizer step, paging only active experts for 3D/4D MoE parameters."""
+        if self._closed:
+            raise RuntimeError("ExpertPagedZipSR has been closed.")
         loss = None
         if closure is not None:
             with torch.enable_grad():

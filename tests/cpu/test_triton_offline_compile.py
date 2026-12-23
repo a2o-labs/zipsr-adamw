@@ -812,8 +812,7 @@ def test_wave3_reserved_dirty_xor_delta_and_u0_nf4_dyn4_parity() -> None:
     )
 
     assert EPILOGUE_DIRTY_XOR_DELTA == 4
-    with pytest.raises(NotImplementedError, match="DIRTY_XOR_DELTA"):
-        check_epilogue_supported(EPILOGUE_DIRTY_XOR_DELTA)
+    check_epilogue_supported(EPILOGUE_DIRTY_XOR_DELTA)
     with pytest.raises(NotImplementedError, match="DIRTY_XOR_DELTA"):
         launch_zipsr_single_step(
             torch.zeros(128, dtype=torch.bfloat16),

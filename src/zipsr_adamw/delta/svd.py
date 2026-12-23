@@ -105,10 +105,18 @@ def randomized_svd_lowrank(
     max_r = min(m, n)
     r_req = min(int(rank), max_r)
     target_dtype = delta_w.dtype if out_dtype is None else out_dtype
-    x_f64 = delta_w.detach().to(dtype=torch.float64)
-    if not bool(torch.isfinite(x_f64).all().item()):
+    x_det = delta_w.detach()
+    scale_raw = float(x_det.abs().max().item()) if x_det.numel() > 0 else 0.0
+    if not math.isfinite(scale_raw):
         raise ValueError("randomized_svd_lowrank received non-finite input tensor.")
-
+    use_f64 = (
+        x_det.dtype == torch.float64
+        or scale_raw == 0.0
+        or scale_raw < 1e-12
+        or scale_raw > 1e12
+        or (m * n <= 1_048_576)
+    )
+    x_f64 = x_det.to(dtype=torch.float64) if use_f64 else x_det.to(dtype=torch.float32)
     scale = float(x_f64.abs().max().item()) if x_f64.numel() > 0 else 0.0
     if scale == 0.0:
         r_zero = r_req
@@ -128,12 +136,13 @@ def randomized_svd_lowrank(
             },
         )
 
-    # Max-abs scaling in float64 prevents FP32 underflow at 1e-23 and overflow at 1e20 (RT1-08).
-    x_scaled_f64 = x_f64 / scale
-    fro_norm_scaled = float(torch.linalg.norm(x_scaled_f64, ord="fro").item())
+    # Max-abs scaling prevents FP32 underflow at 1e-23 / overflow at 1e20 while avoiding
+    # redundant full-matrix FP64 scratch for large normal-range matrices (RT1-08, RT3-P0-2).
+    x_scaled = x_f64 / scale
+    fro_norm_scaled = float(torch.linalg.norm(x_scaled, ord="fro").item())
     fro_norm = fro_norm_scaled * scale
     total_energy_scaled = fro_norm_scaled * fro_norm_scaled
-    x = x_scaled_f64.to(dtype=torch.float32)
+    x = x_scaled.to(dtype=torch.float32) if use_f64 else x_scaled
 
     q_dim = min(max_r, r_req + int(oversampling))
     if q_dim >= max_r or (energy_threshold is not None and max_r <= 256):
@@ -175,8 +184,9 @@ def randomized_svd_lowrank(
     b_out = b_f64.to(dtype=target_dtype).contiguous()
     a_out = a_f64.to(dtype=target_dtype).contiguous()
 
-    recon_scaled_f64 = (b_out.to(dtype=torch.float64) @ a_out.to(dtype=torch.float64)) / scale
-    fro_err_scaled = float(torch.linalg.norm(x_scaled_f64 - recon_scaled_f64, ord="fro").item())
+    acc_dt = torch.float64 if use_f64 else torch.float32
+    recon_scaled = (b_out.to(dtype=acc_dt) @ a_out.to(dtype=acc_dt)) / scale
+    fro_err_scaled = float(torch.linalg.norm(x_scaled - recon_scaled, ord="fro").item())
     fro_err = fro_err_scaled * scale
     rel_err = fro_err_scaled / fro_norm_scaled if fro_norm_scaled > 0.0 else 0.0
     kept_e_scaled = float((s_r * s_r).sum().item())

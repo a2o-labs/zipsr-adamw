@@ -496,25 +496,16 @@ def run_moe3d_step(
         weight_decay=wd,
         eco_ef_gain=optimizer.eco_ef_gain,
         eco_ef_cap=optimizer.eco_ef_cap,
-        base_seed=to_signed_i64(base_seed_moe),
-        weight_mode=eff_mode_moe,
+        base_seed=to_signed_i64(base_seed_moe), weight_mode=eff_mode_moe,
         use_cautious=optimizer._should_apply_cautious(p, group),
-        m_stochastic=optimizer.m_nf4_sr,
-        use_l1_lut=optimizer.use_l1_lut,
-        lazy_expert_step=optimizer.lazy_expert_step,
-        active_expert_mask=active_mask,
-        lr_scale=lr_scale,
-        philox_rounds=optimizer.philox_rounds,
-        blocks_per_program=optimizer.blocks_per_program,
-        num_warps=optimizer.triton_num_warps,
-        num_stages=optimizer.triton_num_stages,
-        maxnreg=optimizer.triton_maxnreg,
-        waves_per_eu=optimizer.triton_waves_per_eu,
-        use_triton=optimizer.use_triton,
-        capturable=use_cap,
-        monitor_row=mon_row,
-        monitor_cnt=mon_cnt,
-    )
+        m_stochastic=optimizer.m_nf4_sr, m_codebook=optimizer.m_codebook,
+        use_l1_lut=optimizer.use_l1_lut, lazy_expert_step=optimizer.lazy_expert_step,
+        active_expert_mask=active_mask, lr_scale=lr_scale, philox_rounds=optimizer.philox_rounds,
+        blocks_per_program=optimizer.blocks_per_program, num_warps=optimizer.triton_num_warps,
+        num_stages=optimizer.triton_num_stages, maxnreg=optimizer.triton_maxnreg,
+        waves_per_eu=optimizer.triton_waves_per_eu, use_triton=optimizer.use_triton,
+        capturable=use_cap, monitor_row=mon_row, monitor_cnt=mon_cnt,
+    )  # fmt: skip
     st["step"] = moe_step_st["step"]
     if "kahan_i8" in moe_step_st and "kahan_i8" not in st:
         k_new = moe_step_st["kahan_i8"]
@@ -776,18 +767,13 @@ def try_launch_triton_single(
             base_seed=base_seed,
             step_t=step_t,
             blocks_per_program=bpp_s,
-            is_first_step=False,
-            weight_mode=eff_mode,
-            use_cautious=use_cautious,
-            m_stochastic=optimizer.m_nf4_sr,
-            use_l1_lut=optimizer.use_l1_lut,
-            philox_rounds=optimizer.philox_rounds,
-            num_warps=optimizer.triton_num_warps,
-            num_stages=optimizer.triton_num_stages,
-            maxnreg=optimizer.triton_maxnreg,
-            waves_per_eu=optimizer.triton_waves_per_eu,
+            is_first_step=False, weight_mode=eff_mode, use_cautious=use_cautious,
+            m_stochastic=optimizer.m_nf4_sr, m_codebook=optimizer.m_codebook,
+            use_l1_lut=optimizer.use_l1_lut, philox_rounds=optimizer.philox_rounds,
+            num_warps=optimizer.triton_num_warps, num_stages=optimizer.triton_num_stages,
+            maxnreg=optimizer.triton_maxnreg, waves_per_eu=optimizer.triton_waves_per_eu,
             lr_scale=lr_sc_dev,
-        )
+        )  # fmt: skip
         return True
 
     lr_val_e = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
@@ -821,17 +807,12 @@ def try_launch_triton_single(
         base_seed=base_seed,
         step_counter=step_next,
         blocks_per_program=bpp_s,
-        is_first_step=(prev_step_int == 0),
-        weight_mode=eff_mode,
-        use_cautious=use_cautious,
-        m_stochastic=optimizer.m_nf4_sr,
-        use_l1_lut=optimizer.use_l1_lut,
-        philox_rounds=optimizer.philox_rounds,
-        num_warps=optimizer.triton_num_warps,
-        num_stages=optimizer.triton_num_stages,
-        maxnreg=optimizer.triton_maxnreg,
-        waves_per_eu=optimizer.triton_waves_per_eu,
-    )
+        is_first_step=(prev_step_int == 0), weight_mode=eff_mode, use_cautious=use_cautious,
+        m_stochastic=optimizer.m_nf4_sr, m_codebook=optimizer.m_codebook,
+        use_l1_lut=optimizer.use_l1_lut, philox_rounds=optimizer.philox_rounds,
+        num_warps=optimizer.triton_num_warps, num_stages=optimizer.triton_num_stages,
+        maxnreg=optimizer.triton_maxnreg, waves_per_eu=optimizer.triton_waves_per_eu,
+    )  # fmt: skip
     return True
 
 
@@ -879,17 +860,13 @@ def flush_mt_buckets(
                 base_seed=first["seed_i64"],
                 step_counter=first["step_next"],
                 blocks_per_program=bpp_s,
-                is_first_step=first["is_first"],
-                weight_mode=first["eff_mode"],
-                use_cautious=first["use_cautious"],
-                m_stochastic=optimizer.m_nf4_sr,
-                use_l1_lut=optimizer.use_l1_lut,
-                philox_rounds=optimizer.philox_rounds,
-                num_warps=optimizer.triton_num_warps,
-                num_stages=optimizer.triton_num_stages,
-                maxnreg=optimizer.triton_maxnreg,
+                is_first_step=first["is_first"], weight_mode=first["eff_mode"],
+                use_cautious=first["use_cautious"], m_stochastic=optimizer.m_nf4_sr,
+                m_codebook=optimizer.m_codebook, use_l1_lut=optimizer.use_l1_lut,
+                philox_rounds=optimizer.philox_rounds, num_warps=optimizer.triton_num_warps,
+                num_stages=optimizer.triton_num_stages, maxnreg=optimizer.triton_maxnreg,
                 waves_per_eu=optimizer.triton_waves_per_eu,
-            )
+            )  # fmt: skip
             record_optimizer_step_stats(
                 optimizer.monitor,
                 step=active_monitor_step(optimizer),
@@ -928,7 +905,7 @@ def flush_mt_buckets(
                 eco_ef_gain=optimizer.eco_ef_gain, eco_ef_cap=optimizer.eco_ef_cap,
                 step_counter=first["step_next"], blocks_per_program=bpp_mt,
                 is_first_step=first["is_first"], weight_mode=first["eff_mode"],
-                use_cautious=first["use_cautious"], m_stochastic=optimizer.m_nf4_sr,
+                use_cautious=first["use_cautious"], m_stochastic=optimizer.m_nf4_sr, m_codebook=optimizer.m_codebook,
                 use_l1_lut=optimizer.use_l1_lut, philox_rounds=optimizer.philox_rounds,
                 num_warps=optimizer.triton_num_warps, num_stages=optimizer.triton_num_stages,
                 maxnreg=optimizer.triton_maxnreg, waves_per_eu=optimizer.triton_waves_per_eu,
@@ -1064,6 +1041,8 @@ def maybe_dispatch_fp8_epilogue(
         return False
     if target.mode == "mxfp8_ue8m0_dual" and (target.col_data is None or target.col_scale is None):
         return False
+    if optimizer.m_codebook != "nf4":
+        raise NotImplementedError("FP8/MXFP8 epilogue currently supports m_codebook='nf4' only.")
     from ..kernels.triton_fp8_epilogue import launch_zipsr_fp8_epilogue_step
 
     status = launch_zipsr_fp8_epilogue_step(
@@ -1217,6 +1196,8 @@ def maybe_dispatch_target_ema_epilogue(
     target = reg.get(id(p))
     if target is None:
         return False
+    if optimizer.m_codebook != "nf4":
+        raise NotImplementedError("Target-EMA epilogue currently supports m_codebook='nf4' only.")
     from ..kernels.triton_target_ema_epilogue import launch_zipsr_target_ema_step
 
     t_loc = unwrap_local(target.target_param)

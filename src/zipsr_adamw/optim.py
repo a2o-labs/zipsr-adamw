@@ -90,6 +90,7 @@ from .core.step_dispatch import (
     try_launch_triton_single,
     validate_add_param_group_dtensor,
 )
+from .kernels.backend import validate_m_codebook
 from .kernels.triton_emb_rowv import normalize_emb_state_mode, resolve_preset
 from .kernels.triton_v3 import (
     TRITON_ZIPSR_AVAILABLE,
@@ -143,6 +144,7 @@ class ZipSRAdamW(Optimizer):
         cautious_2d_only: bool = True,
         exempt_cautious_param_ids: set[int] | None = None,
         m_nf4_sr: bool = False,
+        m_codebook: str = "nf4",
         emb_state_fp32: bool = False,
         emb_state_mode: str | None = None,
         preset: str | None = None,
@@ -212,6 +214,7 @@ class ZipSRAdamW(Optimizer):
             set(exempt_cautious_param_ids) if exempt_cautious_param_ids is not None else set()
         )
         self.m_nf4_sr = bool(m_nf4_sr)
+        self.m_codebook = validate_m_codebook(m_codebook, m_nf4_sr=self.m_nf4_sr)
         self.emb_state_fp32 = bool(emb_state_fp32)
         self.emb_state_mode = canon_emb_mode
         self.eco_ef_gain = eff_eco_gain
@@ -327,18 +330,13 @@ class ZipSRAdamW(Optimizer):
 
     def _build_meta(self) -> dict[str, Any]:
         return build_state_meta(
-            mode=self.mode,
-            block_size=self.block_size,
-            philox_rounds=self.philox_rounds,
-            use_l1_lut=self.use_l1_lut,
-            use_cautious=self.use_cautious,
-            cautious_2d_only=self.cautious_2d_only,
-            m_nf4_sr=self.m_nf4_sr,
-            emb_state_fp32=self.emb_state_fp32,
-            emb_state_mode=self.emb_state_mode,
-            triton_kernel_version=self.triton_kernel_version,
+            mode=self.mode, block_size=self.block_size, philox_rounds=self.philox_rounds,
+            use_l1_lut=self.use_l1_lut, use_cautious=self.use_cautious,
+            cautious_2d_only=self.cautious_2d_only, m_nf4_sr=self.m_nf4_sr,
+            m_codebook=self.m_codebook, emb_state_fp32=self.emb_state_fp32,
+            emb_state_mode=self.emb_state_mode, triton_kernel_version=self.triton_kernel_version,
             expert_chunked_3d=self.expert_chunked_3d,
-        )
+        )  # fmt: skip
 
     def _validate_meta(self, meta: dict[str, Any]) -> None:
         validate_state_meta(meta, self._build_meta(), expert_chunked_3d=self.expert_chunked_3d)
@@ -629,6 +627,7 @@ class ZipSRAdamW(Optimizer):
             block_size=self.block_size,
             philox_rounds=self.philox_rounds,
             m_nf4_sr=self.m_nf4_sr,
+            m_codebook=self.m_codebook,
             eco_ef_gain=self.eco_ef_gain,
             eco_ef_cap=self.eco_ef_cap,
             lr_scale=lr_scale,

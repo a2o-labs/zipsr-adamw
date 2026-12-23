@@ -30,6 +30,7 @@ from ..kernels.backend import (
     WEIGHT_MODE_BF16_RTN_ECO050,
     WEIGHT_MODE_BF16_SR_NOECO,
     WEIGHT_MODE_FP32_MASTER,
+    validate_m_codebook_meta,
 )
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from .runtime_meta import get_logical_shape
@@ -117,40 +118,22 @@ def resolve_logical_param_shape(p: torch.Tensor) -> tuple[int, ...]:
 
 
 def build_state_meta(
-    *,
-    mode: str,
-    block_size: int,
-    philox_rounds: int,
-    use_l1_lut: bool,
-    use_cautious: bool,
-    cautious_2d_only: bool,
-    m_nf4_sr: bool,
-    emb_state_fp32: bool,
-    triton_kernel_version: str = "v3",
-    expert_chunked_3d: bool = False,
-    ema_world_size: int | None = None,
-    emb_state_mode: str = "4bit",
-) -> dict[str, Any]:
+    *, mode: str, block_size: int, philox_rounds: int, use_l1_lut: bool, use_cautious: bool,
+    cautious_2d_only: bool, m_nf4_sr: bool, emb_state_fp32: bool,
+    triton_kernel_version: str = "v3", expert_chunked_3d: bool = False,
+    ema_world_size: int | None = None, emb_state_mode: str = "4bit", m_codebook: str = "nf4",
+) -> dict[str, Any]:  # fmt: skip
     """Construct canonical Schema v2 `zipsr_meta` header."""
-    if ema_world_size is None:
-        ws = int(dist.get_world_size()) if (dist.is_available() and dist.is_initialized()) else 1
-    else:
-        ws = int(ema_world_size)
+    ws = (int(dist.get_world_size()) if (dist.is_available() and dist.is_initialized()) else 1) if ema_world_size is None else int(ema_world_size)  # fmt: skip
     return {
-        "schema_version": ZIPSR_STATE_SCHEMA_VERSION,
-        "mode": mode,
-        "block_size": int(block_size),
-        "philox_rounds": int(philox_rounds),
-        "use_l1_lut": bool(use_l1_lut),
-        "use_cautious": bool(use_cautious),
-        "cautious_2d_only": bool(cautious_2d_only),
-        "m_nf4_sr": bool(m_nf4_sr),
-        "emb_state_fp32": bool(emb_state_fp32),
-        "emb_state_mode": str(emb_state_mode),
-        "triton_kernel_version": str(triton_kernel_version),
-        "expert_chunked_3d": bool(expert_chunked_3d),
-        "ema_world_size": ws,
-    }
+        "schema_version": ZIPSR_STATE_SCHEMA_VERSION, "mode": mode, "block_size": int(block_size),
+        "philox_rounds": int(philox_rounds), "use_l1_lut": bool(use_l1_lut),
+        "use_cautious": bool(use_cautious), "cautious_2d_only": bool(cautious_2d_only),
+        "m_nf4_sr": bool(m_nf4_sr), "emb_state_fp32": bool(emb_state_fp32),
+        "emb_state_mode": str(emb_state_mode), "triton_kernel_version": str(triton_kernel_version),
+        "expert_chunked_3d": bool(expert_chunked_3d), "ema_world_size": ws,
+        **({"m_codebook": str(m_codebook)} if str(m_codebook) != "nf4" else {}),
+    }  # fmt: skip
 
 
 def validate_state_meta(
@@ -185,6 +168,7 @@ def validate_state_meta(
                 f"Checkpoint zipsr_meta mismatch on 'emb_state_mode': "
                 f"checkpoint={meta['emb_state_mode']!r} vs optimizer={expected['emb_state_mode']!r}"
             )
+    validate_m_codebook_meta(meta, expected)
 
 
 def validate_state_tensor_dtypes(state_map: dict[Any, dict[str, Any]]) -> None:
@@ -276,16 +260,33 @@ def deserialize_load_state_dict(
                 stacklevel=3,
             )
         saved_st_scan = state_dict.get("state", {})
+        live_cb = str(getattr(optimizer, "m_codebook", "nf4"))
         if isinstance(saved_st_scan, dict):
+            has_untagged_mq = False
+            saw_cb_tag = False
             for _st_v in saved_st_scan.values():
-                if isinstance(_st_v, dict) and _st_v.get("ema_world_size") is not None:
+                if not isinstance(_st_v, dict):
+                    continue
+                if _st_v.get("ema_world_size") is not None and ema_ws is None:
                     ema_ws = _st_v.get("ema_world_size")
-                    break
+                mq_raw = unwrap_local(_st_v["m_q"]) if "m_q" in _st_v else None
+                if isinstance(mq_raw, ZipSRState4Bit):
+                    saw_cb_tag = True
+                    validate_m_codebook_meta({"m_codebook": mq_raw.kind}, {"m_codebook": live_cb})
+                elif _st_v.get("m_codebook") is not None:
+                    saw_cb_tag = True
+                    validate_m_codebook_meta(_st_v, {"m_codebook": live_cb})
+                elif "m_q" in _st_v:
+                    has_untagged_mq = True
+            if live_cb != "nf4" and has_untagged_mq and not saw_cb_tag:
+                raise ValueError(f"DCP-stripped checkpoint lacks m_codebook tag for {live_cb!r}.")
     else:
         if not isinstance(meta, dict):
             raise ValueError(f"zipsr_meta must be a dict, got {type(meta).__name__}")
         if strict_meta:
             optimizer._validate_meta(meta)
+        else:
+            validate_m_codebook_meta(meta, {"m_codebook": str(getattr(optimizer, "m_codebook", "nf4"))})  # fmt: skip
         ema_ws = meta.get("ema_world_size")
     if (
         ema_ws is not None

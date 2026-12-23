@@ -205,6 +205,8 @@ def attach_target_encoder_ema_epilogue(
     unregistered and execute on the fast multi-tensor `triton_v3` path untouched.
     All validation executes fail-closed before mutating `optimizer._target_ema_targets`.
     """
+    if str(getattr(optimizer, "m_codebook", "nf4")) != "nf4":
+        raise NotImplementedError("Target-EMA epilogue supports m_codebook='nf4' only.")
     validate_target_ema_mode(target_mode)
     if isinstance(tau, torch.Tensor):
         if tau.ndim != 0 or not tau.is_floating_point():

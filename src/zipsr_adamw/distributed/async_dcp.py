@@ -696,6 +696,7 @@ class AsyncZipSRCheckpointAdapter:
         opt_out: dict[str, dict[str, Any]] = {}
         meta_out: dict[str, dict[str, Any]] = {}
         philox_rounds = int(getattr(self.optimizer, "philox_rounds", 7))
+        m_codebook = str(getattr(getattr(self.optimizer, "base_optimizer", self.optimizer), "m_codebook", "nf4"))  # fmt: skip
         state_map = _resolve_opt_state_map(self.optimizer)
 
         for name, p in self._param_names:
@@ -726,6 +727,7 @@ class AsyncZipSRCheckpointAdapter:
                 "ema_shard_degree": int(_param_shard_degree(p)),
                 "step_is_tensor": False,
                 "philox_rounds": philox_rounds,
+                "m_codebook": m_codebook,
                 "subclasses": {},
             }
             st = state_map.get(p)
@@ -949,6 +951,7 @@ class AsyncZipSRCheckpointAdapter:
         opt_out: dict[str, dict[str, Any]] = {}
         meta_out: dict[str, dict[str, Any]] = {}
         philox_rounds = int(getattr(self.optimizer, "philox_rounds", 7))
+        m_codebook = str(getattr(getattr(self.optimizer, "base_optimizer", self.optimizer), "m_codebook", "nf4"))  # fmt: skip
         state_map = _resolve_opt_state_map(self.optimizer)
         present_names = self._load_present_opt_names
 
@@ -981,6 +984,7 @@ class AsyncZipSRCheckpointAdapter:
                 "ema_shard_degree": int(_param_shard_degree(p)),
                 "step_is_tensor": False,
                 "philox_rounds": philox_rounds,
+                "m_codebook": m_codebook,
                 "subclasses": {},
             }
             st = state_map.get(p) if (present_names is None or name in present_names) else None
@@ -1121,6 +1125,22 @@ class AsyncZipSRCheckpointAdapter:
         state_map = _resolve_opt_state_map(self.optimizer)
         idx_cache = getattr(base_opt, "_param_index_cache", {})
         hw_map = getattr(self.optimizer, "host_weights", None)
+        live_cb = str(getattr(base_opt, "m_codebook", "nf4"))
+        for _nm, _pm in meta_in.items():
+            if not isinstance(_pm, dict):
+                continue
+            _saved_cb = str(_pm.get("m_codebook", "nf4"))
+            if _saved_cb != live_cb:
+                raise ValueError(
+                    f"AsyncDCP m_codebook mismatch on {_nm!r}: checkpoint={_saved_cb!r} vs optimizer={live_cb!r}"
+                )
+            for _sk, _sm in (_pm.get("subclasses") or {}).items():
+                if _sk == "m_q" and isinstance(_sm, dict):
+                    _skind = str(_sm.get("kind", "nf4"))
+                    if _skind != live_cb:
+                        raise ValueError(
+                            f"AsyncDCP subclass kind mismatch on {_nm!r}[{_sk}]: checkpoint={_skind!r} vs optimizer={live_cb!r}"
+                        )
         lru_cleared = False
 
         with torch.no_grad():

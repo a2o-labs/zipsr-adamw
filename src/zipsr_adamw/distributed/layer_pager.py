@@ -1263,6 +1263,8 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         lr_scale: torch.Tensor | float | None = None,
     ) -> Any:
         """Apply deferred ZipSR updates on paged host slabs and resident parameters."""
+        if self._detached:
+            raise RuntimeError("LayerPagedZipSR has been closed/detached.")
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -1363,31 +1365,58 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self.base_optimizer._mt_cache.clear()
 
     def detach_layer_hooks(self) -> None:
-        """Restore live full-shape tensors on current param devices / host slab dtypes and unwrap hooks."""
+        """Restore live full-shape tensors safely (CPU fallback on VRAM pressure) and unwrap hooks."""
         if self._detached:
             return
-        self.flush_async()
         self._detached = True
-        for rec in reversed(self._layer_records):
-            rec.module.forward = rec.orig_forward
-            if rec.sd_hook_handle is not None:
-                rec.sd_hook_handle.remove()
-            if rec.ld_hook_handle is not None:
-                rec.ld_hook_handle.remove()
-            if rec.ld_post_hook_handle is not None:
-                rec.ld_post_hook_handle.remove()
-            for gh in rec.grad_hook_handles:
-                gh.remove()
-        for p, hw in list(self.host_weights.items()):
-            p.data = hw.detach().to(device=p.device, dtype=hw.dtype).contiguous()
-            clear_logical_shape(p)
-            clear_host_weight(p)
-        self.host_weights.clear()
-        self._host_weight_raws.clear()
-        self._host_weight_pinned.clear()
-        self._clear_transient_state(clear_pending=True)
-        self._slab_pool.clear()
-        clear_layer_pager(self.model, expected=self)
+        try:
+            self.flush_async()
+        finally:
+            try:
+                for rec in reversed(self._layer_records):
+                    rec.module.forward = rec.orig_forward
+                    for h in (rec.sd_hook_handle, rec.ld_hook_handle, rec.ld_post_hook_handle):
+                        if h is not None:
+                            h.remove()
+                    for gh in rec.grad_hook_handles:
+                        gh.remove()
+                for p, hw in list(self.host_weights.items()):
+                    tgt = p.device
+                    if tgt.type == "cuda" and torch.cuda.is_available():
+                        try:
+                            free_b, _tot_b = torch.cuda.mem_get_info(tgt)
+                            if int(hw.numel() * hw.element_size()) + 256 * 1024 * 1024 > int(
+                                free_b
+                            ):
+                                tgt = torch.device("cpu")
+                        except Exception:
+                            tgt = torch.device("cpu")
+                    try:
+                        p.data = hw.detach().to(device=tgt, dtype=hw.dtype).contiguous()
+                    except RuntimeError:
+                        p.data = hw.detach().cpu().contiguous()
+                    clear_logical_shape(p)
+                    clear_host_weight(p)
+            finally:
+                self._layer_records.clear()
+                self.host_weights.clear()
+                self._host_weight_raws.clear()
+                self._host_weight_pinned.clear()
+                self._clear_transient_state(clear_pending=True)
+                self._slab_pool.close()
+                self.base_optimizer._mt_cache.clear()
+                clear_layer_pager(self.model, expected=self)
+
+    def close(self) -> None:
+        """Idempotently detach hooks, restore weights, and release pinned/device slab pools."""
+        self.detach_layer_hooks()
+
+    def __enter__(self) -> LayerPagedZipSR:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
 
     def report_host_vs_device_bytes(self) -> dict[str, Any]:
         """Return honest host vs device memory accounting across all paged and resident parameters."""
