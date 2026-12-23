@@ -249,28 +249,30 @@ def _coalesce_name_patches(
         _validate_target_bf16_contig(bw, name)
         bw_i16 = bw.view(-1).view(torch.int16)
         dev = bw_i16.device
-        acc: dict[int, int] = {}
-        for p in group:
-            idx_l = p.indices_i32.detach().cpu().tolist()
-            val_l = p.values_u16.detach().cpu().view(torch.int16).tolist()
-            for ii, vv in zip(idx_l, val_l, strict=True):
-                if p.delta_mode == DELTA_MODE_OVERWRITE_U16:
-                    acc[int(ii)] = int(vv)
-                else:
-                    prev = acc.get(int(ii), int(bw_i16[int(ii)].item()))
-                    acc[int(ii)] = int(prev ^ int(vv))
-        if not acc:
+        idx_parts = [p.indices_i32.detach().to(device=dev, dtype=torch.int64) for p in group]
+        lengths = [int(t.numel()) for t in idx_parts]
+        total = sum(lengths)
+        if total == 0:
             return (
                 torch.empty(0, dtype=torch.int32, device=dev),
                 torch.empty(0, dtype=torch.bfloat16, device=dev),
             )
-        keys = sorted(acc)
-        idx_t = torch.tensor(keys, dtype=torch.int32, device=dev)
-        vals_t = torch.tensor([acc[k] for k in keys], dtype=torch.int16, device=dev).view(
-            torch.bfloat16
-        )
-        return idx_t, vals_t
-    # Pure OVERWRITE_U16 without base_weights: union + last-write-wins.
+        all_idx = torch.cat(idx_parts, dim=0)
+        uniq_idx, all_inv = torch.unique(all_idx, sorted=True, return_inverse=True)
+        cur = bw_i16.index_select(0, uniq_idx).clone()
+        pos = 0
+        for p, ln in zip(group, lengths, strict=True):
+            if ln == 0:
+                continue
+            p_inv = all_inv[pos : pos + ln]
+            pos += ln
+            vals_i16 = p.values_u16.detach().to(device=dev, dtype=torch.uint16).view(torch.int16)
+            if p.delta_mode == DELTA_MODE_OVERWRITE_U16:
+                cur.index_copy_(0, p_inv, vals_i16)
+            else:
+                cur.index_copy_(0, p_inv, cur.index_select(0, p_inv) ^ vals_i16)
+        return uniq_idx.to(torch.int32), cur.view(torch.bfloat16)
+    # Pure OVERWRITE_U16 without base_weights: union + last-write-wins (zero host sync).
     mode = next(iter(modes))
     if mode != DELTA_MODE_OVERWRITE_U16:
         raise ValueError(
@@ -280,22 +282,25 @@ def _coalesce_name_patches(
         p0 = group[0]
         return p0.indices_i32, p0.values_u16.view(torch.bfloat16)
     dev = group[-1].indices_i32.device
-    acc_ov: dict[int, int] = {}
-    for p in group:
-        idx_l = p.indices_i32.detach().cpu().tolist()
-        val_l = p.values_u16.detach().cpu().view(torch.int16).tolist()
-        for ii, vv in zip(idx_l, val_l, strict=True):
-            acc_ov[int(ii)] = int(vv)
-    if not acc_ov:
+    idx_parts = [p.indices_i32.detach().to(device=dev, dtype=torch.int64) for p in group]
+    lengths = [int(t.numel()) for t in idx_parts]
+    if sum(lengths) == 0:
         return (
             torch.empty(0, dtype=torch.int32, device=dev),
             torch.empty(0, dtype=torch.bfloat16, device=dev),
         )
-    keys = sorted(acc_ov)
-    return (
-        torch.tensor(keys, dtype=torch.int32, device=dev),
-        torch.tensor([acc_ov[k] for k in keys], dtype=torch.int16, device=dev).view(torch.bfloat16),
-    )
+    all_idx = torch.cat(idx_parts, dim=0)
+    uniq_idx, all_inv = torch.unique(all_idx, sorted=True, return_inverse=True)
+    cur = torch.empty(uniq_idx.numel(), dtype=torch.int16, device=dev)
+    pos = 0
+    for p, ln in zip(group, lengths, strict=True):
+        if ln == 0:
+            continue
+        p_inv = all_inv[pos : pos + ln]
+        pos += ln
+        vals_i16 = p.values_u16.detach().to(device=dev, dtype=torch.uint16).view(torch.int16)
+        cur.index_copy_(0, p_inv, vals_i16)
+    return uniq_idx.to(torch.int32), cur.view(torch.bfloat16)
 
 
 def build_vllm_sparse_patch_payload(
@@ -462,6 +467,7 @@ def compress_delta_zstd1(raw_bytes: bytes) -> bytes:
             input=raw_bytes,
             capture_output=True,
             check=True,
+            timeout=30.0,
         )
         return res.stdout
 

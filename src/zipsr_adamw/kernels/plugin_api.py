@@ -19,6 +19,7 @@ Callers opt in via `resolve_kernel_backend(...)`; `ZipSRAdamW` keeps `optim.py` 
 from __future__ import annotations
 
 import importlib.metadata
+import inspect
 import os
 import threading
 import warnings
@@ -39,12 +40,13 @@ from .backend import (
 
 ENTRY_POINT_GROUP: str = "zipsr_adamw.kernel_backends"
 ENV_KERNEL_BACKEND: str = "ZIPSR_KERNEL_BACKEND"
+STATE_LAYOUT_CONTRACT: dict[str, Any] = {"block_size": 128, "nibble_order": "lo_even_hi_odd", "v_scale_domain": "v"}  # fmt: skip
 _VALID_WM = (WEIGHT_MODE_FP32_MASTER, WEIGHT_MODE_BF16_SR_NOECO, WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_BF16_RTN_ECO050)  # fmt: skip
 
 
 @runtime_checkable
 class ZipSRKernelBackend(Protocol):
-    """Plugin ABI for block-128 step kernels (`0-D` device scalar tensors for `CUDAGraph`)."""
+    """Plugin ABI for block-128 step kernels (`0-D` device scalars; `step_t` is 0-based pre-step)."""
 
     name: str
     priority: int
@@ -52,6 +54,7 @@ class ZipSRKernelBackend(Protocol):
     def supports(
         self, *, device: torch.device | str, cc: tuple[int, int] | None, weight_mode: int,
         epilogue: int, param_dtype: torch.dtype, grad_dtype: torch.dtype, m_codebook: str = "nf4",
+        use_cautious: bool = True, m_nf4_sr: bool = False,
     ) -> bool: ...  # fmt: skip
 
     def step_single(
@@ -60,7 +63,18 @@ class ZipSRKernelBackend(Protocol):
         lr_t: torch.Tensor, inv_bc1_t: torch.Tensor, inv_bc2_t: torch.Tensor, wd: float,
         beta1: float, beta2: float, eps: float, seed_u64: int, step_t: torch.Tensor, param_id: int,
         weight_mode: int, epilogue: int, epilogue_buffers: Any | None, stream: Any | None,
+        use_cautious: bool = True, m_nf4_sr: bool = False,
     ) -> None: ...  # fmt: skip
+
+
+@runtime_checkable
+class ZipSRMultiTensorKernelBackend(ZipSRKernelBackend, Protocol):
+    """Optional multi-tensor extension; `step_single()`-only plugins remain 100% compatible."""
+
+    min_mt: int
+
+    def prepare_multi(self, params: list[torch.Tensor], states: list[dict[str, torch.Tensor]], *, device: torch.device | str) -> Any: ...  # fmt: skip
+    def step_multi(self, handle: Any, grads: list[torch.Tensor], *, lr_t: torch.Tensor, inv_bc1_t: torch.Tensor, inv_bc2_t: torch.Tensor, step_t: torch.Tensor, weight_mode: int, beta1: float, beta2: float, eps: float, wds: list[float], seeds_u64: list[int], use_cautious: bool = True, m_nf4_sr: bool = False, stream: Any | None = None) -> None: ...  # fmt: skip
 
 
 class TritonZipSRKernelBackend:
@@ -72,8 +86,9 @@ class TritonZipSRKernelBackend:
     def supports(
         self, *, device: torch.device | str, cc: tuple[int, int] | None, weight_mode: int,
         epilogue: int, param_dtype: torch.dtype, grad_dtype: torch.dtype, m_codebook: str = "nf4",
+        use_cautious: bool = True, m_nf4_sr: bool = False,
     ) -> bool:  # fmt: skip
-        del cc
+        del cc, use_cautious, m_nf4_sr
         if not TRITON_ZIPSR_AVAILABLE or torch.device(device).type not in ("cuda", "xpu"):
             return False
         if int(epilogue) not in (EPILOGUE_NONE, EPILOGUE_DIRTY_XOR_DELTA) or int(weight_mode) not in _VALID_WM:  # fmt: skip
@@ -88,12 +103,13 @@ class TritonZipSRKernelBackend:
         lr_t: torch.Tensor, inv_bc1_t: torch.Tensor, inv_bc2_t: torch.Tensor, wd: float,
         beta1: float, beta2: float, eps: float, seed_u64: int, step_t: torch.Tensor, param_id: int,
         weight_mode: int, epilogue: int, epilogue_buffers: Any | None, stream: Any | None,
+        use_cautious: bool = True, m_nf4_sr: bool = False,
     ) -> None:  # fmt: skip
         del stream
         eff_seed = (int(seed_u64) ^ (int(param_id) * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
         eco_gain = 0.5 if int(weight_mode) == WEIGHT_MODE_BF16_RTN_ECO050 else 0.0
         if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
-            from .triton_delta_epilogue import (
+            from .triton_delta_epilogue import (  # fmt: skip
                 DELTA_MODE_OVERWRITE_U16,
                 launch_zipsr_delta_epilogue_step,
             )
@@ -105,10 +121,12 @@ class TritonZipSRKernelBackend:
             bufs = getattr(epilogue_buffers, "buffers", epilogue_buffers)
             if bufs is None:
                 raise ValueError("EPILOGUE_DIRTY_XOR_DELTA requires epilogue_buffers.")
+            # Clone required: launch_zipsr_delta_epilogue_step increments st_step in-place.
             launch_zipsr_delta_epilogue_step(
                 param, grad, st, bufs, lr=lr_t, beta1=beta1, beta2=beta2, eps=eps, weight_decay=wd,
                 eco_ef_gain=eco_gain, eco_ef_cap=0.15, base_seed=eff_seed, step_t=step_t.clone(),
-                weight_mode=weight_mode, use_cautious=True, delta_mode=d_mode, capturable=True, use_triton=True,
+                weight_mode=weight_mode, use_cautious=bool(use_cautious), m_nf4_sr=bool(m_nf4_sr),
+                delta_mode=d_mode, capturable=True, use_triton=True,
             )  # fmt: skip
             return
         from .triton_v3 import launch_zipsr_single_step
@@ -117,8 +135,8 @@ class TritonZipSRKernelBackend:
             param, grad, m_q, m_scale, v_q, v_scale, kahan_i8, lr=lr_t, beta1=beta1, beta2=beta2,
             inv_bc1=inv_bc1_t, bc1=1.0 / torch.clamp(inv_bc1_t, min=1e-30), inv_sqrt_bc2=inv_bc2_t,
             eps=eps, weight_decay=wd, eco_ef_gain=eco_gain, eco_ef_cap=0.15, base_seed=eff_seed,
-            step_t=step_t + 1.0, weight_mode=weight_mode, use_cautious=True, m_stochastic=False,
-            use_l1_lut=True, philox_rounds=DEFAULT_PHILOX_ROUNDS, epilogue=epilogue,
+            step_t=step_t + 1.0, weight_mode=weight_mode, use_cautious=bool(use_cautious),
+            m_stochastic=bool(m_nf4_sr), use_l1_lut=True, philox_rounds=DEFAULT_PHILOX_ROUNDS, epilogue=epilogue,
         )  # fmt: skip
 
 
@@ -172,10 +190,20 @@ def discover_kernel_backends(*, force_rescan: bool = False) -> list[ZipSRKernelB
     return sorted(merged.values(), key=lambda b: (-int(b.priority), str(b.name)))
 
 
+def _call_supports(bk: ZipSRKernelBackend, kw: dict[str, Any]) -> bool:
+    ps = inspect.signature(bk.supports).parameters
+    has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
+    drop = {k for k in ("use_cautious", "m_nf4_sr") if not has_vk and k not in ps}
+    if ("use_cautious" in drop and not kw["use_cautious"]) or ("m_nf4_sr" in drop and kw["m_nf4_sr"]):  # fmt: skip
+        return False
+    return bool(bk.supports(**{k: v for k, v in kw.items() if k not in drop}))
+
+
 def resolve_kernel_backend(
     *, device: torch.device | str, weight_mode: int = WEIGHT_MODE_BF16_SR_NOECO,
     epilogue: int = EPILOGUE_NONE, param_dtype: torch.dtype = torch.bfloat16,
     grad_dtype: torch.dtype = torch.bfloat16, m_codebook: str = "nf4",
+    use_cautious: bool = True, m_nf4_sr: bool = False,
     requested: str | None = None, strict: bool = False,
 ) -> ZipSRKernelBackend | None:  # fmt: skip
     dev = torch.device(device)
@@ -184,7 +212,7 @@ def resolve_kernel_backend(
     sel = (os.environ.get(ENV_KERNEL_BACKEND, "auto") if requested is None else str(requested)).strip() or "auto"  # fmt: skip
     if sel.lower() == "none":
         return None
-    kw: dict[str, Any] = dict(device=dev, cc=cc, weight_mode=int(weight_mode), epilogue=int(epilogue), param_dtype=param_dtype, grad_dtype=grad_dtype, m_codebook=str(m_codebook))  # fmt: skip
+    kw: dict[str, Any] = dict(device=dev, cc=cc, weight_mode=int(weight_mode), epilogue=int(epilogue), param_dtype=param_dtype, grad_dtype=grad_dtype, m_codebook=str(m_codebook), use_cautious=bool(use_cautious), m_nf4_sr=bool(m_nf4_sr))  # fmt: skip
     if sel.lower() == "triton":
         if _BUILTIN_TRITON.supports(**kw):
             return _BUILTIN_TRITON
@@ -196,7 +224,7 @@ def resolve_kernel_backend(
         for bk in candidates:
             if bk.name == sel:
                 try:
-                    ok_sup = bk.supports(**kw)
+                    ok_sup = _call_supports(bk, kw)
                 except Exception as exc:
                     if strict:
                         raise LookupError(f"Backend {sel!r}.supports() raised {type(exc).__name__}: {exc}") from exc  # fmt: skip
@@ -212,7 +240,7 @@ def resolve_kernel_backend(
         return None
     for bk in candidates:
         try:
-            if bk.supports(**kw):
+            if _call_supports(bk, kw):
                 return bk
         except Exception as exc:
             warnings.warn(f"Backend {bk.name!r}.supports() raised {type(exc).__name__}: {exc}; skipping.", UserWarning, stacklevel=2)  # fmt: skip
@@ -233,7 +261,8 @@ def make_step_scalars_0d(
 
 
 __all__ = [
-    "ENTRY_POINT_GROUP", "ENV_KERNEL_BACKEND", "TritonZipSRKernelBackend", "ZipSRKernelBackend",
-    "discover_kernel_backends", "make_step_scalars_0d", "register_kernel_backend",
-    "reset_kernel_backend_discovery", "resolve_kernel_backend", "unregister_kernel_backend",
+    "ENTRY_POINT_GROUP", "ENV_KERNEL_BACKEND", "STATE_LAYOUT_CONTRACT", "TritonZipSRKernelBackend",
+    "ZipSRKernelBackend", "ZipSRMultiTensorKernelBackend", "discover_kernel_backends",
+    "make_step_scalars_0d", "register_kernel_backend", "reset_kernel_backend_discovery",
+    "resolve_kernel_backend", "unregister_kernel_backend",
 ]  # fmt: skip

@@ -35,7 +35,7 @@ from zipsr_adamw.grouping import split_zipsr_named_params
 def test_fnv64_signed_zero_canonicalization_and_integer_preservation() -> None:
     import zipsr_adamw
 
-    assert zipsr_adamw.__version__ == "0.2.7"
+    assert zipsr_adamw.__version__ == "0.2.8"
     # BF16 / FP16: 8 signed zeros (-0.0 = 0x8000) vs +0.0 (0x0000).
     for dt in (torch.bfloat16, torch.float16):
         t_pos = torch.zeros(128, dtype=dt)

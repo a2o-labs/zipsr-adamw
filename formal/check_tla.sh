@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
 # Hardened TLC model-checking gate for formal/*.tla specs.
-# Runs 2 positive proofs + 5 unshadowed paired negative-control mutants.
+# Runs 2 positive proofs + 7 unshadowed paired negative-control mutants (9/9 checks).
 set -euo pipefail
 
 TLA_VERSION="v1.8.0"
@@ -109,6 +109,8 @@ FAILS=0
 run_tlc "AsyncDCP.tla" "AsyncDCP_safe.cfg" "pass" "" || FAILS=$((FAILS + 1))
 run_tlc "AsyncDCP.tla" "AsyncDCP_bug_nofence.cfg" "cex" "^Error: Invariant NoTornSnapshot is violated\.$" || FAILS=$((FAILS + 1))
 run_tlc "AsyncDCP.tla" "AsyncDCP_bug_overwrite.cfg" "cex" "^Error: Invariant NoSlotOverwriteInFlight is violated\.$" || FAILS=$((FAILS + 1))
+run_tlc "AsyncDCP.tla" "AsyncDCP_bug_reuse_before_cqe.cfg" "cex" "^Error: Invariant NoSlotReuseBeforeCQE is violated\.$" || FAILS=$((FAILS + 1))
+run_tlc "AsyncDCP.tla" "AsyncDCP_bug_rename_before_fsync.cfg" "cex" "^Error: Invariant NoTornRecoveryOnCrash is violated\.$" || FAILS=$((FAILS + 1))
 run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_safe.cfg" "pass" "" || FAILS=$((FAILS + 1))
 run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_bug_gap.cfg" "cex" "^Error: Invariant ExactWeightParity is violated\.$" || FAILS=$((FAILS + 1))
 run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_bug_layout.cfg" "cex" "^Error: Invariant NoLayoutCorruption is violated\.$" || FAILS=$((FAILS + 1))
@@ -118,4 +120,4 @@ if [ "$FAILS" -ne 0 ]; then
   echo "[formal] FAILED (${FAILS} check(s))" >&2
   exit 1
 fi
-echo "[formal] ALL 7 TLC CHECKS PASSED (2 proofs + 5 unshadowed negative controls)"
+echo "[formal] ALL 9 TLC CHECKS PASSED (2 proofs + 7 unshadowed negative controls)"

@@ -26,6 +26,8 @@ _CFG_SPECS = {
     "AsyncDCP_safe.cfg": "SPECIFICATION SpecSafe",
     "AsyncDCP_bug_nofence.cfg": "SPECIFICATION SpecNoFence",
     "AsyncDCP_bug_overwrite.cfg": "SPECIFICATION SpecOverwriteBug",
+    "AsyncDCP_bug_reuse_before_cqe.cfg": "SPECIFICATION SpecReuseBeforeCQEBug",
+    "AsyncDCP_bug_rename_before_fsync.cfg": "SPECIFICATION SpecRenameBeforeFsyncBug",
     "AsyncDeltaSync_safe.cfg": "SPECIFICATION SpecSafe",
     "AsyncDeltaSync_bug_gap.cfg": "SPECIFICATION SpecBugGap",
     "AsyncDeltaSync_bug_layout.cfg": "SPECIFICATION SpecBugLayout",

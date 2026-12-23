@@ -74,6 +74,13 @@ opt.step()
 opt.zero_grad(set_to_none=True)
 ```
 
+## What's New in v0.2.6 – v0.2.8
+
+- **Capturable Multi-Tensor CUDA Graph Fusion (`v0.2.8`)**: Eligible `capturable=True` 4-bit params now coalesce into `_zipsr_mt_cap_prep_kernel` + `zipsr_multitensor_shell_kernel` with `O(1)` uniform indexing (`UNIFORM_CTAS_PER_TENSOR`), collapsing `64×1024×1024` graphs from `704 → 2` optimizer kernel launches (`5,908.9 → 1,986.8 µs`, **`2.974×`** cold L2 on RX 7800 XT ROCm `6.4`; `489.5/491.6 µs` single-tensor `8192×8192` on Modal B200, `751.6/753.7 µs` RTX 5070 Ti) and adding `benchmarks/bench_blackwell_mt_cudagraph.py`. Defaults stay `num_warps=1`, `DEFAULT_PHILOX_ROUNDS=7`, `m_codebook="nf4"`.
+- **Opt-In `dyn_signed`, `EPILOGUE_DIRTY_XOR_DELTA = 4`, & Plugin ABI (`v0.2.8`)**: Added opt-in signed dynamic first-moment codebook (`m_codebook="dyn_signed"`), single-pass `EPILOGUE=4` dirty/XOR emission (`0 B/p` snapshot, `0` spills, `zstd -1` XOR ratio `0.35–0.48` vs OVERWRITE `0.78`), zero-fork vLLM/SGLang bridges with vectorized `_coalesce_name_patches` and `30.0 s` `zstd` CLI timeout, plus `ZipSRKernelBackend` / `ZipSRMultiTensorKernelBackend` (`STATE_LAYOUT_CONTRACT`, `use_cautious`, `m_nf4_sr`, `cautious_semantics`, `state_layout_contract`).
+- **Path A `ZipSR-FDP` PyTorch DCP `io_uring` `O_DIRECT` + `9/9` TLC (`v0.2.8`)**: Pure-Python Linux `x86_64` `io_uring` `O_DIRECT` wrapper (`F_SET_RW_HINT` + Linux `>=6.16` `sqe->write_stream`) and zero-fork DCP `StorageWriter`/`StorageReader` with strict pure-JSON `.metadata` (`schema="zipsr.fdp.dcp.v1"`, zero `pickle`), anti-ZipSlip confinement, bounded streaming reads, and generation-stamped crash-safe commits. Live Linux `6.18.37` NVMe (`256M` params, `ext4`): **`216.982 ms` (`3.7887 GB/s`, `2.225×` vs ZipSR POSIX, `8.617×` vs FP32 POSIX)**. `formal/check_tla.sh` passes **`9/9` TLC checks** (`2` proofs + `7` negative controls). See [`RELEASE_NOTES_v0.2.8.md`](RELEASE_NOTES_v0.2.8.md).
+- **Peak-Alloc Fix, RL Fleet Sizer & Refactor (`v0.2.6 – v0.2.7`)**: Unified Triton math core (`-52.8%` kernel LOC), `14` curated `__all__` exports, OpenSSF `10/10` SHA-pinned workflows, `_mt_cache` stale-grad release (`-2.18 GiB` @ `1.5B` RX 7800 XT), zero-`torch` `zipsr-calc rl-fleet`, and 16-slot `ZipSRMonitor`.
+
 ## What's New in v0.2.3 – v0.2.5
 
 - **3-Domain Real-Model Benchmarks (`v0.2.5`)**:

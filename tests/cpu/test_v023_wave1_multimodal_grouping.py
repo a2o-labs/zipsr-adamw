@@ -73,7 +73,7 @@ class _DummyVLA(nn.Module):
 
 
 def test_version_and_wave1_exports_and_rowv_alias() -> None:
-    assert zipsr_adamw.__version__ == "0.2.7"
+    assert zipsr_adamw.__version__ == "0.2.8"
     assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     assert normalize_emb_state_mode("row_fp32_v_int8_m") == ("row_v_int8_m", False)
     assert normalize_emb_state_mode("row_v_fp32_m_int8") == ("row_v_int8_m", False)
