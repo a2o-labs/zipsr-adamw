@@ -547,6 +547,7 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "LUT_CACHE_MOD": ".ca",
                 "HAS_LR_SCALE": True,
                 "CAPTURED_STEP": True,
+                "COL_TRANSPOSED": True,
             },
         )
         comp_dual = triton.compile(
