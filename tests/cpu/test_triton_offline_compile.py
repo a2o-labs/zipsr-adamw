@@ -217,6 +217,11 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "tau_ptr": "*fp32",
                 "monitor_row_ptr": "*fp32",
                 "monitor_cnt_ptr": "*fp32",
+                "delta_idx_ptr": "*i32",
+                "delta_val_ptr": "*u16",
+                "delta_cursor_ptr": "*i32",
+                "delta_ovf_ptr": "*i32",
+                "delta_max_entries": "i32",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1,
@@ -236,6 +241,8 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "SCALE_IS_INV": False,
                 "HAS_AMAX_OUT": False,
                 "TARGET_MODE": 0,
+                "M_CODEBOOK": 0,
+                "DELTA_MODE": 0,
             },
         )
         comp_single = triton.compile(
@@ -287,6 +294,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "PHILOX_ROUNDS": 7,
                 "LUT_CACHE_MOD": cache_mod,
                 "EPILOGUE": EPILOGUE_NONE,
+                "M_CODEBOOK": 0,
             },
         )
         comp_mt = triton.compile(src_mt, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -337,6 +345,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "LUT_CACHE_MOD": cache_mod,
                 "CAPTURED_TENSORS": True,
                 "EPILOGUE": EPILOGUE_NONE,
+                "M_CODEBOOK": 0,
             },
         )
         comp_moe = triton.compile(src_moe, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -453,6 +462,11 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "tau_ptr": "*fp32",
                 "monitor_row_ptr": "*fp32",
                 "monitor_cnt_ptr": "*fp32",
+                "delta_idx_ptr": "*i32",
+                "delta_val_ptr": "*u16",
+                "delta_cursor_ptr": "*i32",
+                "delta_ovf_ptr": "*i32",
+                "delta_max_entries": "i32",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1,
@@ -472,6 +486,8 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "SCALE_IS_INV": False,
                 "HAS_AMAX_OUT": False,
                 "TARGET_MODE": 0,
+                "M_CODEBOOK": 0,
+                "DELTA_MODE": 0,
             },
         )
         comp_ep = triton.compile(src_ep, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -581,6 +597,11 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
                 "tau_ptr": "*fp32",
                 "monitor_row_ptr": "*fp32",
                 "monitor_cnt_ptr": "*fp32",
+                "delta_idx_ptr": "*i32",
+                "delta_val_ptr": "*u16",
+                "delta_cursor_ptr": "*i32",
+                "delta_ovf_ptr": "*i32",
+                "delta_max_entries": "i32",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1,
@@ -600,6 +621,8 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
                 "FP8_SUBMODE": 0,
                 "SCALE_IS_INV": False,
                 "HAS_AMAX_OUT": False,
+                "M_CODEBOOK": 0,
+                "DELTA_MODE": 0,
             },
         )
         comp = triton.compile(src_tgt, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -616,6 +639,7 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
         ("single", EPILOGUE_NONE),
         ("single", EPILOGUE_TARGET_EMA),
         ("single", EPILOGUE_MONITOR),
+        ("single", EPILOGUE_DIRTY_XOR_DELTA),
         ("multitensor", EPILOGUE_NONE),
         ("multitensor", EPILOGUE_MONITOR),
         ("moe3d", EPILOGUE_NONE),
@@ -672,6 +696,11 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "tau_ptr": "*fp32",
                     "monitor_row_ptr": "*fp32",
                     "monitor_cnt_ptr": "*fp32",
+                    "delta_idx_ptr": "*i32",
+                    "delta_val_ptr": "*u16",
+                    "delta_cursor_ptr": "*i32",
+                    "delta_ovf_ptr": "*i32",
+                    "delta_max_entries": "i32",
                 },
                 constexprs={
                     "BLOCKS_PER_PROGRAM": 1,
@@ -691,6 +720,8 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "SCALE_IS_INV": False,
                     "HAS_AMAX_OUT": False,
                     "TARGET_MODE": 1,
+                    "M_CODEBOOK": 0,
+                    "DELTA_MODE": 0,
                 },
             )
         elif shell_name == "multitensor":
@@ -737,6 +768,7 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "PHILOX_ROUNDS": 7,
                     "LUT_CACHE_MOD": cache_mod,
                     "EPILOGUE": epilogue,
+                    "M_CODEBOOK": 0,
                 },
             )
         else:
@@ -784,6 +816,7 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "LUT_CACHE_MOD": cache_mod,
                     "CAPTURED_TENSORS": True,
                     "EPILOGUE": epilogue,
+                    "M_CODEBOOK": 0,
                 },
             )
         comp = triton.compile(src, target=target, options={"num_warps": 4, "num_stages": 1})
