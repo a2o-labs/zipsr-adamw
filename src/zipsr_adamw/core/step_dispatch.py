@@ -533,92 +533,76 @@ def build_or_get_mt_bucket(
     )
     static_sig = tuple(
         (
-            it["p_local"].data_ptr(),
-            it["m_q"].data_ptr(),
-            it["m_scale"].data_ptr(),
-            it["v_q"].data_ptr(),
-            it["v_scale"].data_ptr(),
+            it["p_local"].data_ptr(), it["m_q"].data_ptr(), it["m_scale"].data_ptr(),
+            it["v_q"].data_ptr(), it["v_scale"].data_ptr(),
             it["kahan"].data_ptr() if it["kahan"] is not None else 0,
-            int(it["n_blk"]),
-            int(it["seed_i64"]),
-            float(it["wd"]),
+            it["step_t"].data_ptr() if it.get("step_t") is not None else 0,
+            int(it["n_blk"]), int(it["seed_i64"]), float(it["wd"]),
         )
         for it in items
-    )
+    )  # fmt: skip
     g_ptr_vals = tuple(int(it["g_local"].data_ptr()) for it in items)
+    is_cap = bool(items[0].get("capturable", False))
+    capturing = False
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            capturing = bool(torch.cuda.is_current_stream_capturing())
+        except Exception:
+            capturing = False
 
     cached = mt_cache.get(topo_key)
+    if cached is None and capturing:
+        for k, cand in mt_cache.items():
+            if k[0] == topo_key[0] and k[2:] == topo_key[2:] and cand["static_sig"] == static_sig:
+                cached = cand
+                topo_key = k
+                break
     if cached is not None and cached["static_sig"] == static_sig:
         mt_cache.move_to_end(topo_key)
         if cached["last_g_sig"] != g_ptr_vals:
-            g_host_new = torch.tensor(g_ptr_vals, dtype=torch.int64, device="cpu")
-            cached["g_ptrs"].copy_(g_host_new)
+            if capturing:
+                raise RuntimeError("MT grad pointer changed during CUDA Graph capture; reuse static grad buffers.")  # fmt: skip
+            cached["g_ptrs"].copy_(torch.tensor(g_ptr_vals, dtype=torch.int64, device="cpu"))
             cached["last_g_sig"] = g_ptr_vals
         for entry, it in zip(cached["entries"], items, strict=True):
             entry["g"] = it["g_local"]
         return cached, False
+    if capturing:
+        raise RuntimeError("MT bucket not warmed up before CUDA Graph capture; run one eager step first.")  # fmt: skip
 
     cta_starts: list[int] = []
     n_blks: list[int] = []
+    ctas_list: list[int] = []
     cur = 0
     for it in items:
         cta_starts.append(cur)
         nb = int(it["n_blk"])
         n_blks.append(nb)
-        cur += (nb + bpp - 1) // bpp
-
-    entries = [
-        {
-            "p": it["p_local"],
-            "g": it["g_local"],
-            "m_q": it["m_q"],
-            "m_scale": it["m_scale"],
-            "v_q": it["v_q"],
-            "v_scale": it["v_scale"],
-            "kahan": it["kahan"],
-            "wd": float(it["wd"]),
-            "seed": int(it["seed_i64"]),
-        }
-        for it in items
-    ]
-    g_dev = torch.tensor(g_ptr_vals, dtype=torch.int64, device=dev)
-
+        cn = (nb + bpp - 1) // bpp
+        ctas_list.append(cn)
+        cur += cn
+    uniform_ctas = ctas_list[0] if (ctas_list and all(c == ctas_list[0] for c in ctas_list)) else 0  # fmt: skip
+    entries = [{"p": it["p_local"], "g": it["g_local"], "m_q": it["m_q"], "m_scale": it["m_scale"], "v_q": it["v_q"], "v_scale": it["v_scale"], "kahan": it["kahan"], "wd": float(it["wd"]), "seed": int(it["seed_i64"])} for it in items]  # fmt: skip
     bucket: dict[str, Any] = {
-        "static_sig": static_sig,
-        "last_g_sig": g_ptr_vals,
-        "device": dev,
-        "blocks_per_program": bpp,
-        "n_tensors": len(items),
-        "total_ctas": cur,
+        "static_sig": static_sig, "last_g_sig": g_ptr_vals, "device": dev, "blocks_per_program": bpp,
+        "n_tensors": len(items), "total_ctas": cur, "uniform_ctas_per_tensor": uniform_ctas,
         "p_is_bf16": items[0]["p_local"].dtype == torch.bfloat16,
-        "g_is_bf16": items[0]["g_local"].dtype == torch.bfloat16,
-        "entries": entries,
-        "p_ptrs": torch.tensor(
-            [it["p_local"].data_ptr() for it in items], dtype=torch.int64, device=dev
-        ),
-        "g_ptrs": g_dev,
-        "mq_ptrs": torch.tensor(
-            [it["m_q"].data_ptr() for it in items], dtype=torch.int64, device=dev
-        ),
-        "ms_ptrs": torch.tensor(
-            [it["m_scale"].data_ptr() for it in items], dtype=torch.int64, device=dev
-        ),
-        "vq_ptrs": torch.tensor(
-            [it["v_q"].data_ptr() for it in items], dtype=torch.int64, device=dev
-        ),
-        "vs_ptrs": torch.tensor(
-            [it["v_scale"].data_ptr() for it in items], dtype=torch.int64, device=dev
-        ),
-        "kahan_ptrs": torch.tensor(
-            [it["kahan"].data_ptr() if it["kahan"] is not None else 0 for it in items],
-            dtype=torch.int64,
-            device=dev,
-        ),
+        "g_is_bf16": items[0]["g_local"].dtype == torch.bfloat16, "entries": entries,
+        "p_ptrs": torch.tensor([it["p_local"].data_ptr() for it in items], dtype=torch.int64, device=dev),
+        "g_ptrs": torch.tensor(g_ptr_vals, dtype=torch.int64, device=dev),
+        "mq_ptrs": torch.tensor([it["m_q"].data_ptr() for it in items], dtype=torch.int64, device=dev),
+        "ms_ptrs": torch.tensor([it["m_scale"].data_ptr() for it in items], dtype=torch.int64, device=dev),
+        "vq_ptrs": torch.tensor([it["v_q"].data_ptr() for it in items], dtype=torch.int64, device=dev),
+        "vs_ptrs": torch.tensor([it["v_scale"].data_ptr() for it in items], dtype=torch.int64, device=dev),
+        "kahan_ptrs": torch.tensor([it["kahan"].data_ptr() if it["kahan"] is not None else 0 for it in items], dtype=torch.int64, device=dev),
         "cta_starts": torch.tensor(cta_starts, dtype=torch.int32, device=dev),
         "n_blks": torch.tensor(n_blks, dtype=torch.int64, device=dev),
         "seeds": torch.tensor([int(it["seed_i64"]) for it in items], dtype=torch.int64, device=dev),
         "wds": torch.tensor([float(it["wd"]) for it in items], dtype=torch.float32, device=dev),
-    }
+    }  # fmt: skip
+    if is_cap:
+        bucket["step_ptrs"] = torch.tensor([it["step_t"].data_ptr() for it in items], dtype=torch.int64, device=dev)  # fmt: skip
+        bucket["cap_scalars"] = torch.zeros(5, dtype=torch.float32, device=dev)
     mt_cache[topo_key] = bucket
     mt_cache.move_to_end(topo_key)
     while len(mt_cache) > mt_cache_max_entries:
@@ -828,10 +812,14 @@ def flush_mt_buckets(
     """Flush grouped multi-tensor Triton buckets (or single-tensor fast path for size-1)."""
     for m_items in mt_buckets.values():
         first = m_items[0]
-        bc1 = 1.0 - (first["b1"] ** first["step_next"])
-        bc2 = 1.0 - (first["b2"] ** first["step_next"])
-        inv_bc1 = 1.0 / max(bc1, 1e-30)
-        inv_sqrt_bc2 = 1.0 / (max(bc2, 1e-30) ** 0.5)
+        is_cap = bool(first.get("capturable", False))
+        if is_cap:
+            bc1, inv_bc1, inv_sqrt_bc2 = 1.0, 1.0, 1.0
+        else:
+            bc1 = 1.0 - (first["b1"] ** first["step_next"])
+            bc2 = 1.0 - (first["b2"] ** first["step_next"])
+            inv_bc1 = 1.0 / max(bc1, 1e-30)
+            inv_sqrt_bc2 = 1.0 / (max(bc2, 1e-30) ** 0.5)
         dev = first["p_local"].device
         if len(m_items) == 1:
             bpp_s = (
@@ -839,33 +827,31 @@ def flush_mt_buckets(
                 if optimizer.blocks_per_program is not None
                 else resolve_backend_profile(dev).blocks_per_program
             )
+            if is_cap:
+                lr_arg, st_t = first["lr_t"], first["step_t"]
+                if isinstance(lr_arg, torch.Tensor):
+                    lr_b = lr_arg.to(device=dev, dtype=torch.float32).reshape(())
+                    st_t.add_((torch.isfinite(lr_b) & (lr_b >= 0.0) & (lr_b < FP32_MAX)).to(st_t.dtype))  # fmt: skip
+                elif math.isfinite(float(lr_arg)) and 0.0 <= float(lr_arg) < FP32_MAX:
+                    st_t.add_(1.0)
+                else:
+                    continue
+                cap_kw: dict[str, Any] = {"step_t": st_t, "is_first_step": False}
+            else:
+                lr_arg = first["lr_f"]
+                cap_kw = {"step_counter": first["step_next"], "is_first_step": first["is_first"]}
             launch_single_fn(
-                first["p_local"],
-                first["g_local"],
-                first["m_q"],
-                first["m_scale"],
-                first["v_q"],
-                first["v_scale"],
-                first["kahan"],
-                lr=first["lr_f"],
-                beta1=first["b1"],
-                beta2=first["b2"],
-                inv_bc1=inv_bc1,
-                bc1=bc1,
-                inv_sqrt_bc2=inv_sqrt_bc2,
-                eps=first["eps"],
-                weight_decay=first["wd"],
-                eco_ef_gain=optimizer.eco_ef_gain,
-                eco_ef_cap=optimizer.eco_ef_cap,
-                base_seed=first["seed_i64"],
-                step_counter=first["step_next"],
-                blocks_per_program=bpp_s,
-                is_first_step=first["is_first"], weight_mode=first["eff_mode"],
+                first["p_local"], first["g_local"], first["m_q"], first["m_scale"],
+                first["v_q"], first["v_scale"], first["kahan"], lr=lr_arg, beta1=first["b1"],
+                beta2=first["b2"], inv_bc1=inv_bc1, bc1=bc1, inv_sqrt_bc2=inv_sqrt_bc2,
+                eps=first["eps"], weight_decay=first["wd"], eco_ef_gain=optimizer.eco_ef_gain,
+                eco_ef_cap=optimizer.eco_ef_cap, base_seed=first["seed_i64"],
+                blocks_per_program=bpp_s, weight_mode=first["eff_mode"],
                 use_cautious=first["use_cautious"], m_stochastic=optimizer.m_nf4_sr,
                 m_codebook=optimizer.m_codebook, use_l1_lut=optimizer.use_l1_lut,
                 philox_rounds=optimizer.philox_rounds, num_warps=optimizer.triton_num_warps,
                 num_stages=optimizer.triton_num_stages, maxnreg=optimizer.triton_maxnreg,
-                waves_per_eu=optimizer.triton_waves_per_eu,
+                waves_per_eu=optimizer.triton_waves_per_eu, **cap_kw,
             )  # fmt: skip
             record_optimizer_step_stats(
                 optimizer.monitor,
@@ -888,27 +874,24 @@ def flush_mt_buckets(
             except Exception:
                 stream_key = 0
         topo_key = (
-            str(dev),
-            stream_key,
-            bpp_mt,
-            first["p_local"].dtype == torch.bfloat16,
-            first["g_local"].dtype == torch.bfloat16,
-            first["eff_mode"],
-            first["use_cautious"],
+            str(dev), stream_key, bpp_mt,
+            first["p_local"].dtype == torch.bfloat16, first["g_local"].dtype == torch.bfloat16,
+            first["eff_mode"], first["use_cautious"], optimizer.m_codebook, is_cap,
             tuple(id(it["p_local"]) for it in m_items),
-        )
+        )  # fmt: skip
         bucket = optimizer._build_or_get_mt_bucket(topo_key, m_items, blocks_per_program=bpp_mt)
         try:
             launch_mt_fn(
-                bucket, lr=first["lr_f"], beta1=first["b1"], beta2=first["b2"],
-                inv_bc1=inv_bc1, bc1=bc1, inv_sqrt_bc2=inv_sqrt_bc2, eps=first["eps"],
-                eco_ef_gain=optimizer.eco_ef_gain, eco_ef_cap=optimizer.eco_ef_cap,
+                bucket, lr=first["lr_t"] if is_cap else first["lr_f"], beta1=first["b1"],
+                beta2=first["b2"], inv_bc1=inv_bc1, bc1=bc1, inv_sqrt_bc2=inv_sqrt_bc2,
+                eps=first["eps"], eco_ef_gain=optimizer.eco_ef_gain, eco_ef_cap=optimizer.eco_ef_cap,
                 step_counter=first["step_next"], blocks_per_program=bpp_mt,
                 is_first_step=first["is_first"], weight_mode=first["eff_mode"],
-                use_cautious=first["use_cautious"], m_stochastic=optimizer.m_nf4_sr, m_codebook=optimizer.m_codebook,
-                use_l1_lut=optimizer.use_l1_lut, philox_rounds=optimizer.philox_rounds,
-                num_warps=optimizer.triton_num_warps, num_stages=optimizer.triton_num_stages,
-                maxnreg=optimizer.triton_maxnreg, waves_per_eu=optimizer.triton_waves_per_eu,
+                use_cautious=first["use_cautious"], m_stochastic=optimizer.m_nf4_sr,
+                m_codebook=optimizer.m_codebook, use_l1_lut=optimizer.use_l1_lut,
+                philox_rounds=optimizer.philox_rounds, num_warps=optimizer.triton_num_warps,
+                num_stages=optimizer.triton_num_stages, maxnreg=optimizer.triton_maxnreg,
+                waves_per_eu=optimizer.triton_waves_per_eu, capturable=is_cap,
             )  # fmt: skip
         finally:
             # Release transient grad refs so _mt_cache never pins dead grads across steps.
@@ -939,73 +922,50 @@ def enqueue_mt_if_eligible(
     triton_available: bool,
     is_triton_device_fn: Any,
     validate_dtypes_fn: Any,
+    capturable: bool = False,
 ) -> bool:
     """Append parameter to `mt_buckets` if eligible for multi-tensor Triton launch."""
-    raw_mt_cap = (
-        resolve_backend_profile(p_local.device).mt_max_numel
-        if optimizer.mt_max_numel is None
-        else optimizer.mt_max_numel
-    )
+    raw_mt_cap = resolve_backend_profile(p_local.device).mt_max_numel if optimizer.mt_max_numel is None else optimizer.mt_max_numel  # fmt: skip
     eff_mt_cap = None if raw_mt_cap < 0 else int(raw_mt_cap)
+    step_raw = st.get("step")
+    cap_ok = (not capturable) or (isinstance(step_raw, torch.Tensor) and step_raw.dtype == torch.float32 and step_raw.device == p_local.device and step_raw.numel() == 1 and (not isinstance(lr, torch.Tensor) or (lr.dtype == torch.float32 and lr.device == p_local.device and lr.numel() == 1)))  # fmt: skip
     can_mt = (
-        optimizer.use_triton
-        and triton_available
-        and is_triton_device_fn(p_local.device)
-        and not isinstance(lr, torch.Tensor)
-        and p_local.is_contiguous()
+        optimizer.use_triton and triton_available and is_triton_device_fn(p_local.device)
+        and group.get("lr_scale") is None and cap_ok and (capturable or not isinstance(lr, torch.Tensor))
+        and p_local.is_contiguous() and (p_local.numel() % optimizer.block_size) == 0
         and validate_dtypes_fn(p_local, g_local, strict=False)
         and (eff_mt_cap is None or p_local.numel() <= eff_mt_cap)
-    )
+    )  # fmt: skip
     if not can_mt:
         return False
     if not g_local.is_contiguous():
         g_local = g_local.contiguous()
-    lr_val_mt = float(lr)
-    if not (math.isfinite(lr_val_mt) and 0.0 <= lr_val_mt < FP32_MAX):
-        return True
+    if not capturable:
+        lr_val_mt = float(lr)
+        if not (math.isfinite(lr_val_mt) and 0.0 <= lr_val_mt < FP32_MAX):
+            return True
     eff_mode = optimizer._effective_weight_mode(p_local, group)
     use_cautious = optimizer._should_apply_cautious(p, group)
-    prev_s = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
-    step_next = prev_s + 1
-    st["step"] = step_next
+    if capturable:
+        step_next, prev_s, lr_key, lr_f, lr_t, step_t = 0, -1, ("t", id(lr)) if isinstance(lr, torch.Tensor) else ("f", float(lr)), 0.0, lr, step_raw  # fmt: skip
+    else:
+        prev_s = int(step_raw.item()) if isinstance(step_raw, torch.Tensor) else int(step_raw or 0)
+        step_next = prev_s + 1
+        st["step"] = step_next
+        lr_key, lr_f, lr_t, step_t = ("f", float(lr)), float(lr), None, None
     m_q, m_scale, v_q, v_scale = extract_q_state(st, optimizer.state_format)
     base_seed = optimizer._derive_seed(p, group, local_idx, global_idx, 0)
-    mkey = (
-        str(p_local.device),
-        p_local.dtype == torch.bfloat16,
-        g_local.dtype == torch.bfloat16,
-        prev_s == 0,
-        eff_mode,
-        use_cautious,
-        float(lr),
-        b1,
-        b2,
-        eps,
-        step_next,
-    )
+    mkey = (str(p_local.device), p_local.dtype == torch.bfloat16, g_local.dtype == torch.bfloat16, prev_s == 0, eff_mode, use_cautious, optimizer.m_codebook, capturable, lr_key, b1, b2, eps, step_next)  # fmt: skip
     mt_buckets.setdefault(mkey, []).append(
         {
-            "p_local": p_local,
-            "g_local": g_local,
-            "st": st,
-            "m_q": m_q,
-            "m_scale": m_scale,
-            "v_q": v_q,
-            "v_scale": v_scale,
-            "kahan": unwrap_local(st["kahan_i8"]) if st.get("kahan_i8") is not None else None,
-            "n_blk": p_local.numel() // optimizer.block_size,
-            "seed_i64": to_signed_i64(base_seed),
-            "wd": wd,
-            "lr_f": float(lr),
-            "b1": b1,
-            "b2": b2,
-            "eps": eps,
-            "is_first": prev_s == 0,
-            "eff_mode": eff_mode,
-            "use_cautious": use_cautious,
-            "step_next": step_next,
+            "p_local": p_local, "g_local": g_local, "st": st, "m_q": m_q, "m_scale": m_scale,
+            "v_q": v_q, "v_scale": v_scale, "kahan": unwrap_local(st["kahan_i8"]) if st.get("kahan_i8") is not None else None,
+            "n_blk": p_local.numel() // optimizer.block_size, "seed_i64": to_signed_i64(base_seed),
+            "wd": wd, "lr_f": lr_f, "lr_t": lr_t, "step_t": step_t, "capturable": capturable,
+            "b1": b1, "b2": b2, "eps": eps, "is_first": prev_s == 0,
+            "eff_mode": eff_mode, "use_cautious": use_cautious, "step_next": step_next,
         }
-    )
+    )  # fmt: skip
     return True
 
 

@@ -887,7 +887,6 @@ class ZipSRAdamW(Optimizer):
                     g = self._transient_grad_overrides.get(id(p), p.grad)
                     if (
                         not use_mt_or_foreach
-                        or capturable
                         or g is None
                         or g.is_sparse
                         or torch.is_complex(p)
@@ -906,13 +905,17 @@ class ZipSRAdamW(Optimizer):
 
                     use_fp32_state = self._should_use_fp32_state(p, group)
                     st, initialized = self._get_or_init_state(
-                        p, group, use_fp32_state=use_fp32_state, capturable=False
+                        p, group, use_fp32_state=use_fp32_state, capturable=capturable
                     )
-                    if initialized and _is_zero_lr(lr):
+                    if initialized and not capturable and _is_zero_lr(lr):
                         global_idx += 1
                         continue
 
                     if use_fp32_state:
+                        if capturable:
+                            self._step_one_param(p, group, local_idx, global_idx)
+                            global_idx += 1
+                            continue
                         use_cautious = self._should_apply_cautious(p, group)
                         eff_mode_fp32 = self._effective_weight_mode(p_local, group)
                         can_foreach_fp32 = (
@@ -929,58 +932,13 @@ class ZipSRAdamW(Optimizer):
                         )
                         base_seed_fp32 = self._derive_seed(p, group, local_idx, global_idx, 0)
                         if can_foreach_fp32:
-                            prev_s = (
-                                int(st["step"].item())
-                                if isinstance(st["step"], torch.Tensor)
-                                else int(st["step"])
-                            )
+                            prev_s = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])  # fmt: skip
                             step_next = prev_s + 1
                             st["step"] = step_next
-                            fkey = (
-                                str(p_local.device),
-                                p_local.dtype,
-                                eff_mode_fp32,
-                                float(lr),
-                                float(b1),
-                                float(b2),
-                                eps,
-                                wd,
-                                step_next,
-                            )
-                            fp32_foreach_buckets.setdefault(fkey, []).append(
-                                {
-                                    "p": p,
-                                    "p_local": p_local,
-                                    "g_local": g_local,
-                                    "st": st,
-                                    "b1": float(b1),
-                                    "b2": float(b2),
-                                    "eps": eps,
-                                    "wd": wd,
-                                    "lr_f": float(lr),
-                                    "step_next": step_next,
-                                    "eff_mode": eff_mode_fp32,
-                                    "base_seed": base_seed_fp32,
-                                    "group": group,
-                                }
-                            )
+                            fkey = (str(p_local.device), p_local.dtype, eff_mode_fp32, float(lr), float(b1), float(b2), eps, wd, step_next)  # fmt: skip
+                            fp32_foreach_buckets.setdefault(fkey, []).append({"p": p, "p_local": p_local, "g_local": g_local, "st": st, "b1": float(b1), "b2": float(b2), "eps": eps, "wd": wd, "lr_f": float(lr), "step_next": step_next, "eff_mode": eff_mode_fp32, "base_seed": base_seed_fp32, "group": group})  # fmt: skip
                         else:
-                            fp32_fallback_items.append(
-                                {
-                                    "p": p,
-                                    "p_local": p_local,
-                                    "g_local": g_local,
-                                    "st": st,
-                                    "lr": lr,
-                                    "b1": float(b1),
-                                    "b2": float(b2),
-                                    "eps": eps,
-                                    "wd": wd,
-                                    "use_cautious": use_cautious,
-                                    "base_seed": base_seed_fp32,
-                                    "group": group,
-                                }
-                            )
+                            fp32_fallback_items.append({"p": p, "p_local": p_local, "g_local": g_local, "st": st, "lr": lr, "b1": float(b1), "b2": float(b2), "eps": eps, "wd": wd, "use_cautious": use_cautious, "base_seed": base_seed_fp32, "group": group})  # fmt: skip
                         global_idx += 1
                         continue
 
@@ -1005,7 +963,8 @@ class ZipSRAdamW(Optimizer):
                             triton_available=TRITON_ZIPSR_AVAILABLE,
                             is_triton_device_fn=is_triton_device,
                             validate_dtypes_fn=validate_triton_kernel_dtypes,
-                        )
+                            capturable=capturable,
+                        )  # fmt: skip
                     ):
                         global_idx += 1
                         continue

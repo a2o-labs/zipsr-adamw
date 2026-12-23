@@ -280,6 +280,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "eco_ef_cap": "fp32",
                 "monitor_row_ptr": "*fp32",
                 "monitor_cnt_ptr": "*fp32",
+                "cap_scalars_ptr": "*fp32",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1,
@@ -295,6 +296,8 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "LUT_CACHE_MOD": cache_mod,
                 "EPILOGUE": EPILOGUE_NONE,
                 "M_CODEBOOK": 0,
+                "CAPTURED_SCALARS": False,
+                "UNIFORM_CTAS_PER_TENSOR": 0,
             },
         )
         comp_mt = triton.compile(src_mt, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -754,6 +757,7 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "eco_ef_cap": "fp32",
                     "monitor_row_ptr": "*fp32",
                     "monitor_cnt_ptr": "*fp32",
+                    "cap_scalars_ptr": "*fp32",
                 },
                 constexprs={
                     "BLOCKS_PER_PROGRAM": 1,
@@ -769,6 +773,8 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "LUT_CACHE_MOD": cache_mod,
                     "EPILOGUE": epilogue,
                     "M_CODEBOOK": 0,
+                    "CAPTURED_SCALARS": False,
+                    "UNIFORM_CTAS_PER_TENSOR": 0,
                 },
             )
         else:

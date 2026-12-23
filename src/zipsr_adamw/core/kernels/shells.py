@@ -206,46 +206,91 @@ def zipsr_single_shell_kernel(
 
 
 @_triton_jit
+def _zipsr_mt_cap_prep_kernel(
+    step_ptrs_ptr, n_tensors, lr_ptr, lr_val, beta1, beta2, cap_scalars_ptr,
+    LR_FROM_PTR: tl.constexpr = True, BLOCK: tl.constexpr = 128,
+):  # fmt: skip
+    """1-CTA prep kernel: validate lr, compute bias-correction once, advance `step_ptrs`."""
+    flt_max_f: tl.constexpr = 3.4028234663852886e38
+    lr_f = tl.load(lr_ptr).to(tl.float32) if LR_FROM_PTR else lr_val.to(tl.float32)
+    valid = (lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)
+    s0_i64 = tl.load(step_ptrs_ptr)
+    s0 = tl.load(s0_i64.to(tl.pointer_type(tl.float32))).to(tl.float32)
+    s_next = s0 + 1.0
+    b1_f, b2_f = beta1.to(tl.float32), beta2.to(tl.float32)
+    b1_pow = tl.where(b1_f > 0.0, tl.exp(s_next * tl.log(tl.maximum(b1_f, 1e-30))), 0.0)
+    b2_pow = tl.where(b2_f > 0.0, tl.exp(s_next * tl.log(tl.maximum(b2_f, 1e-30))), 0.0)
+    bc1_f = tl.maximum(1.0 - b1_pow, 1e-30)
+    tl.store(cap_scalars_ptr + 0, tl.where(valid, lr_f, -1.0))
+    tl.store(cap_scalars_ptr + 1, s_next)
+    tl.store(cap_scalars_ptr + 2, 1.0 / bc1_f)
+    tl.store(cap_scalars_ptr + 3, bc1_f)
+    tl.store(cap_scalars_ptr + 4, tl.rsqrt(tl.maximum(1.0 - b2_pow, 1e-30)))
+    if not valid:
+        return
+    offs0 = tl.arange(0, BLOCK)
+    for base in range(0, n_tensors, BLOCK):
+        idx = base + offs0
+        m = idx < n_tensors
+        ptrs = tl.load(step_ptrs_ptr + idx, mask=m, other=s0_i64).to(tl.pointer_type(tl.float32))
+        s_cur = tl.load(ptrs, mask=m, other=0.0).to(tl.float32)
+        tl.store(ptrs, s_cur + 1.0, mask=m)
+
+
+@_triton_jit
 def zipsr_multitensor_shell_kernel(
     p_ptrs_ptr, g_ptrs_ptr, mq_ptrs_ptr, ms_ptrs_ptr, vq_ptrs_ptr, vs_ptrs_ptr,
     kahan_ptrs_ptr, cta_starts_ptr, n_blks_ptr, seeds_ptr, wds_ptr, packed_tbl_ptr,
     sqrt_pair_u64_ptr, n_tensors, lr, step_counter, beta1, beta2, inv_bc1, bc1,
     inv_sqrt_bc2, eps, eco_ef_gain, eco_ef_cap, monitor_row_ptr=None, monitor_cnt_ptr=None,
-    BLOCKS_PER_PROGRAM: tl.constexpr = 8, LOG2_T: tl.constexpr = 4,
+    cap_scalars_ptr=None, BLOCKS_PER_PROGRAM: tl.constexpr = 8, LOG2_T: tl.constexpr = 4,
     P_IS_BF16: tl.constexpr = True, G_IS_BF16: tl.constexpr = True,
     IS_FIRST_STEP: tl.constexpr = False, WEIGHT_MODE: tl.constexpr = 1,
     USE_CAUTIOUS: tl.constexpr = True, M_STOCHASTIC: tl.constexpr = False,
     USE_L1_LUT: tl.constexpr = True, PHILOX_ROUNDS: tl.constexpr = 7,
     LUT_CACHE_MOD: tl.constexpr = None, EPILOGUE: tl.constexpr = 0, M_CODEBOOK: tl.constexpr = 0,
+    CAPTURED_SCALARS: tl.constexpr = False, UNIFORM_CTAS_PER_TENSOR: tl.constexpr = 0,
 ):  # fmt: skip
     """Pointer-table multi-tensor addressing shell over the single device core."""
     tl.static_assert(EPILOGUE != 4, "EPILOGUE=4 unsupported in multitensor shell")
     flt_max_f: tl.constexpr = 3.4028234663852886e38
-    lr_f = lr.to(tl.float32)
+    if CAPTURED_SCALARS:
+        lr_f = tl.load(cap_scalars_ptr + 0).to(tl.float32)
+        step_f = tl.load(cap_scalars_ptr + 1).to(tl.float32)
+        inv_bc1_f = tl.load(cap_scalars_ptr + 2).to(tl.float32)
+        bc1_f = tl.load(cap_scalars_ptr + 3).to(tl.float32)
+        inv_sbc2_f = tl.load(cap_scalars_ptr + 4).to(tl.float32)
+        is_first_rt = step_f <= 1.5
+        step_u64 = step_f.to(tl.uint64)
+    else:
+        lr_f = lr.to(tl.float32)
+        inv_bc1_f = inv_bc1.to(tl.float32)
+        bc1_f = bc1.to(tl.float32)
+        inv_sbc2_f = inv_sqrt_bc2.to(tl.float32)
+        is_first_rt = IS_FIRST_STEP
+        step_u64 = (tl.zeros((), dtype=tl.int64) + step_counter).to(tl.uint64)
     if not ((lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)):
         return
 
     pid = tl.program_id(axis=0)
-    t_lo = 0
-    t_hi = n_tensors
-    for _ in tl.static_range(LOG2_T):
-        t_mid = (t_lo + t_hi) >> 1
-        c_mid = tl.load(cta_starts_ptr + t_mid)
-        go_r = pid >= c_mid
-        t_lo = tl.where(go_r, t_mid, t_lo)
-        t_hi = tl.where(go_r, t_hi, t_mid)
-    t_idx = t_lo
-
-    cta_start = tl.load(cta_starts_ptr + t_idx)
+    if UNIFORM_CTAS_PER_TENSOR:
+        t_idx = pid // UNIFORM_CTAS_PER_TENSOR
+        cta_start = t_idx * UNIFORM_CTAS_PER_TENSOR
+    else:
+        t_lo = 0
+        t_hi = n_tensors
+        for _ in tl.static_range(LOG2_T):
+            t_mid = (t_lo + t_hi) >> 1
+            go_r = pid >= tl.load(cta_starts_ptr + t_mid)
+            t_lo = tl.where(go_r, t_mid, t_lo)
+            t_hi = tl.where(go_r, t_hi, t_mid)
+        t_idx = t_lo
+        cta_start = tl.load(cta_starts_ptr + t_idx)
     n_blk_64 = tl.load(n_blks_ptr + t_idx).to(tl.int64)
     blk0_64 = (pid - cta_start).to(tl.int64) * BLOCKS_PER_PROGRAM
 
-    p_ptr = tl.load(p_ptrs_ptr + t_idx).to(
-        tl.pointer_type(tl.bfloat16 if P_IS_BF16 else tl.float32)
-    )
-    g_ptr = tl.load(g_ptrs_ptr + t_idx).to(
-        tl.pointer_type(tl.bfloat16 if G_IS_BF16 else tl.float32)
-    )
+    p_ptr = tl.load(p_ptrs_ptr + t_idx).to(tl.pointer_type(tl.bfloat16 if P_IS_BF16 else tl.float32))  # fmt: skip
+    g_ptr = tl.load(g_ptrs_ptr + t_idx).to(tl.pointer_type(tl.bfloat16 if G_IS_BF16 else tl.float32))  # fmt: skip
     m_q_ptr = tl.load(mq_ptrs_ptr + t_idx).to(tl.pointer_type(tl.uint8))
     m_scale_ptr = tl.load(ms_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
     v_q_ptr = tl.load(vq_ptrs_ptr + t_idx).to(tl.pointer_type(tl.uint8))
@@ -254,33 +299,20 @@ def zipsr_multitensor_shell_kernel(
     seed_u64 = tl.load(seeds_ptr + t_idx).to(tl.int64).to(tl.uint64)
     weight_decay = tl.load(wds_ptr + t_idx)
 
-    b1_f = beta1.to(tl.float32)
-    b2_f = beta2.to(tl.float32)
-    one_m_b1 = 1.0 - b1_f
-    one_m_b2 = 1.0 - b2_f
-    inv_bc1_f = inv_bc1.to(tl.float32)
-    bc1_f = bc1.to(tl.float32)
-    inv_sbc2_f = inv_sqrt_bc2.to(tl.float32)
+    b1_f, b2_f = beta1.to(tl.float32), beta2.to(tl.float32)
+    one_m_b1, one_m_b2 = 1.0 - b1_f, 1.0 - b2_f
     nonzero_lr = lr_f != 0.0
     eps_f = eps.to(tl.float32)
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
-    eco_gain_f = eco_ef_gain.to(tl.float32)
-    eco_cap_f = eco_ef_cap.to(tl.float32)
+    eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
     inv_lr_f = 1.0 / tl.maximum(lr_f, 1e-8)
 
-    step_u64 = (tl.zeros((), dtype=tl.int64) + step_counter).to(tl.uint64)
     c2_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32)
     c3_scalar = ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
-    offs_128 = tl.arange(0, 128)
-    offs_64 = tl.arange(0, 64)
-    dummy_mask = offs_128 >= 0
-    dummy_vf = tl.full([128], 1.0, dtype=tl.float32)
-    dummy_zero = tl.full((), 0.0, dtype=tl.float32)
-    dummy_one = tl.full((), 1.0, dtype=tl.float32)
-    mon_sub_sum = 0.0
-    mon_caut_sum = 0.0
-    mon_flip_sum = 0.0
-    mon_valid_sum = 0.0
+    offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
+    dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
+    dummy_zero, dummy_one = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
+    mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum = 0.0, 0.0, 0.0, 0.0
 
     for b_iter in range(BLOCKS_PER_PROGRAM):
         blk_id_64 = blk0_64 + b_iter
@@ -292,14 +324,14 @@ def zipsr_multitensor_shell_kernel(
                 m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
                 packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base, blk_id_64,
                 lr_f, b1_f, one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f,
-                eps_f, decay_f, eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, IS_FIRST_STEP,
+                eps_f, decay_f, eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt,
                 seed_u64, c2_scalar, c3_scalar, offs_128, offs_64, dummy_mask, dummy_vf,
                 p_ptr, m_scale_ptr, m_scale_ptr, n_blk_64, dummy_one, dummy_zero, p_ptr,
                 kahan_ptr, dummy_zero, dummy_one, False,
                 WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
                 USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
                 HAS_MASK=False, EPILOGUE=EPILOGUE, IS_FIRST_STATIC=IS_FIRST_STEP,
-                CAPTURED_TENSORS=False, ALWAYS_RT_FIRST=False, M_CODEBOOK=M_CODEBOOK,
+                CAPTURED_TENSORS=CAPTURED_SCALARS, ALWAYS_RT_FIRST=False, M_CODEBOOK=M_CODEBOOK,
             )  # fmt: skip
             if EPILOGUE == 3:
                 mon_sub_sum += m_sub
@@ -753,6 +785,7 @@ __all__ = [
     "_step_moe3d_captured_impl",
     "_step_single_captured_impl",
     "_step_single_impl",
+    "_zipsr_mt_cap_prep_kernel",
     "check_epilogue_supported",
     "zipsr_moe3d_shell_kernel",
     "zipsr_multitensor_shell_kernel",

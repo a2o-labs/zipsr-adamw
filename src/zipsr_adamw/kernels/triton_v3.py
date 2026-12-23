@@ -28,6 +28,7 @@ from ..core.kernels.shells import (
     _TRITON_OP_MODE,
     _step_single_captured_impl,
     _step_single_impl,
+    _zipsr_mt_cap_prep_kernel,
     check_epilogue_supported,
 )
 from ..core.kernels.shells import (
@@ -337,6 +338,7 @@ def launch_zipsr_multitensor_step(
     monitor_row: torch.Tensor | None = None,
     monitor_cnt: torch.Tensor | None = None,
     m_codebook: str = "nf4",
+    capturable: bool = False,
 ) -> None:
     """Launch batched multi-tensor shell in eager mode, or single-tensor `triton_op` if compiling."""
     check_epilogue_supported(epilogue)
@@ -363,44 +365,43 @@ def launch_zipsr_multitensor_step(
 
     if not TRITON_ZIPSR_AVAILABLE:
         raise RuntimeError("Triton is not installed; use the PyTorch CPU/eager fallback.")
-    if any(isinstance(x, torch.Tensor) for x in (lr, inv_bc1, bc1, inv_sqrt_bc2)):
-        raise ValueError(
-            "launch_zipsr_multitensor_step requires scalar float hyperparameters; use capturable single-tensor path for Tensor lr/step."
-        )
-
+    is_cap = bool(capturable)
+    if not is_cap and any(isinstance(x, torch.Tensor) for x in (lr, inv_bc1, bc1, inv_sqrt_bc2)):
+        raise ValueError("launch_zipsr_multitensor_step requires scalar float hparams unless capturable=True.")  # fmt: skip
     device = bucket["device"]
     profile = resolve_backend_profile(device)
-    eff_bpp = (
-        profile.blocks_per_program_mt if blocks_per_program is None else int(blocks_per_program)
-    )
+    eff_bpp = profile.blocks_per_program_mt if blocks_per_program is None else int(blocks_per_program)  # fmt: skip
     eff_cache_mod = profile.lut_cache_mod or ".ca"
     m_cb_id = m_codebook_id(m_codebook)
     packed_tbl, sqrt_pair_u64 = build_zipsr_v3_l1_tables(device, m_codebook=m_codebook)
-    lkwargs = triton_launch_kwargs(
-        device,
-        num_warps=num_warps,
-        num_stages=num_stages,
-        maxnreg=maxnreg,
-        waves_per_eu=waves_per_eu,
-        kernel_fn=zipsr_adamw_4bit_multitensor_v3_kernel,
-    )
-    total_ctas = int(bucket["total_ctas"])
-    n_tensors = int(bucket["n_tensors"])
-    log2_t = max(1, (n_tensors).bit_length())
+    lkwargs = triton_launch_kwargs(device, num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg, waves_per_eu=waves_per_eu, kernel_fn=zipsr_adamw_4bit_multitensor_v3_kernel)  # fmt: skip
+    total_ctas, n_tensors = int(bucket["total_ctas"]), int(bucket["n_tensors"])
+    log2_t = max(1, n_tensors.bit_length())
+    cap_sc_ptr = bucket["cap_scalars"] if is_cap else packed_tbl
+    if is_cap:
+        if isinstance(lr, torch.Tensor):
+            lr_is_t, lr_dev, lr_val = True, lr.to(device=device, dtype=torch.float32).reshape(()), 0.0  # fmt: skip
+        else:
+            lr_is_t, lr_dev, lr_val = False, cap_sc_ptr, float(lr)
+        _zipsr_mt_cap_prep_kernel[(1,)](bucket["step_ptrs"], n_tensors, lr_dev, lr_val, float(beta1), float(beta2), cap_sc_ptr, LR_FROM_PTR=lr_is_t, BLOCK=128)  # fmt: skip
+        lr_s, step_s, ib1_s, bc1_s, ib2_s, eff_first = 0.0, 0, 1.0, 1.0, 1.0, False
+    else:
+        lr_s, step_s, ib1_s, bc1_s, ib2_s, eff_first = float(lr), int(step_counter), float(inv_bc1), float(bc1), float(inv_sqrt_bc2), bool(is_first_step)  # fmt: skip
     zipsr_adamw_4bit_multitensor_v3_kernel[(total_ctas,)](
         bucket["p_ptrs"], bucket["g_ptrs"], bucket["mq_ptrs"], bucket["ms_ptrs"],
         bucket["vq_ptrs"], bucket["vs_ptrs"], bucket["kahan_ptrs"],
         bucket["cta_starts"], bucket["n_blks"], bucket["seeds"], bucket["wds"],
-        packed_tbl, sqrt_pair_u64, n_tensors, float(lr), int(step_counter),
-        float(beta1), float(beta2), float(inv_bc1), float(bc1), float(inv_sqrt_bc2),
+        packed_tbl, sqrt_pair_u64, n_tensors, lr_s, step_s,
+        float(beta1), float(beta2), ib1_s, bc1_s, ib2_s,
         float(eps), float(eco_ef_gain), float(eco_ef_cap),
         monitor_row_ptr=monitor_row if monitor_row is not None else packed_tbl,
         monitor_cnt_ptr=monitor_cnt if monitor_cnt is not None else packed_tbl,
-        BLOCKS_PER_PROGRAM=eff_bpp, LOG2_T=log2_t,
+        cap_scalars_ptr=cap_sc_ptr, BLOCKS_PER_PROGRAM=eff_bpp, LOG2_T=log2_t,
         P_IS_BF16=bool(bucket["p_is_bf16"]), G_IS_BF16=bool(bucket["g_is_bf16"]),
-        IS_FIRST_STEP=bool(is_first_step), WEIGHT_MODE=int(weight_mode),
+        IS_FIRST_STEP=eff_first, WEIGHT_MODE=int(weight_mode),
         USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_stochastic),
         USE_L1_LUT=bool(use_l1_lut), PHILOX_ROUNDS=int(philox_rounds),
         LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
+        CAPTURED_SCALARS=is_cap, UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
         **lkwargs,
     )  # fmt: skip
