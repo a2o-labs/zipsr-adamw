@@ -1059,3 +1059,147 @@ def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
         )
         assert not any(i.startswith("n_spills=") for i in issues), f"mt_ep4_bpp4@{target}: {issues}"
         assert spills <= 8, f"mt_ep4_bpp4@{target}: SGPR spill regressed: {issues}"
+
+
+@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
+def test_offline_compile_gfx942_wave64_zero_spills() -> None:
+    import triton
+    import triton.backends as tb
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    if "amd" not in tb.backends:
+        pytest.skip("AMD Triton backend not available in this environment.")
+    target = GPUTarget("hip", "gfx942", 64)
+    single_sig = {
+        "p_ptr": "*bf16",
+        "g_ptr": "*bf16",
+        "m_q_ptr": "*u8",
+        "m_scale_ptr": "*fp32",
+        "v_q_ptr": "*u8",
+        "v_scale_ptr": "*fp32",
+        "kahan_ptr": "*i8",
+        "packed_tbl_ptr": "*u32",
+        "sqrt_pair_u64_ptr": "*u64",
+        "n_elements": "i64",
+        "lr": "fp32",
+        "lr_ptr": "*fp32",
+        "step_ptr": "*fp32",
+        "lr_scale_ptr": "*fp32",
+        "step_counter": "i64",
+        "beta1": "fp32",
+        "beta2": "fp32",
+        "inv_bc1": "fp32",
+        "bc1": "fp32",
+        "inv_sqrt_bc2": "fp32",
+        "eps": "fp32",
+        "weight_decay": "fp32",
+        "eco_ef_gain": "fp32",
+        "eco_ef_cap": "fp32",
+        "base_seed": "i64",
+        "fp8_row_data_ptr": "*u8",
+        "fp8_row_scale_ptr": "*u8",
+        "amax_out_ptr": "*fp32",
+        "n_cols": "i64",
+        "tgt_ptr": "*bf16",
+        "tgt_kahan_ptr": "*i8",
+        "tau": "fp32",
+        "tau_ptr": "*fp32",
+        "monitor_row_ptr": "*fp32",
+        "monitor_cnt_ptr": "*fp32",
+        "delta_idx_ptr": "*i32",
+        "delta_val_ptr": "*u16",
+        "delta_cursor_ptr": "*i32",
+        "delta_ovf_ptr": "*i32",
+        "delta_max_entries": "i32",
+    }
+    mt_sig = {
+        "p_ptrs_ptr": "*i64",
+        "g_ptrs_ptr": "*i64",
+        "mq_ptrs_ptr": "*i64",
+        "ms_ptrs_ptr": "*i64",
+        "vq_ptrs_ptr": "*i64",
+        "vs_ptrs_ptr": "*i64",
+        "kahan_ptrs_ptr": "*i64",
+        "cta_starts_ptr": "*i32",
+        "n_blks_ptr": "*i64",
+        "seeds_ptr": "*i64",
+        "wds_ptr": "*fp32",
+        "packed_tbl_ptr": "*u32",
+        "sqrt_pair_u64_ptr": "*u64",
+        "n_tensors": "i32",
+        "lr": "fp32",
+        "step_counter": "i64",
+        "beta1": "fp32",
+        "beta2": "fp32",
+        "inv_bc1": "fp32",
+        "bc1": "fp32",
+        "inv_sqrt_bc2": "fp32",
+        "eps": "fp32",
+        "eco_ef_gain": "fp32",
+        "eco_ef_cap": "fp32",
+        "monitor_row_ptr": "*fp32",
+        "monitor_cnt_ptr": "*fp32",
+        "cap_scalars_ptr": "*fp32",
+        "delta_idx_slab_ptr": "*i32",
+        "delta_val_slab_ptr": "*u16",
+        "delta_cursors_ptr": "*i32",
+        "delta_ovfs_ptr": "*i32",
+        "delta_slab_offs_ptr": "*i64",
+        "delta_caps_ptr": "*i64",
+    }
+    for wm in (1, 2):
+        src_s = ASTSource(
+            fn=zipsr_single_shell_kernel,
+            signature=single_sig,
+            constexprs={
+                "BLOCKS_PER_PROGRAM": 4,
+                "IS_FIRST_STEP": False,
+                "WEIGHT_MODE": wm,
+                "USE_CAUTIOUS": True,
+                "M_STOCHASTIC": False,
+                "USE_L1_LUT": True,
+                "PHILOX_ROUNDS": 7,
+                "CAPTURED_TENSORS": True,
+                "HAS_LR_PTR": True,
+                "HAS_LR_SCALE": True,
+                "CAPTURED_STEP": False,
+                "LUT_CACHE_MOD": "",
+                "EPILOGUE": EPILOGUE_NONE,
+                "FP8_SUBMODE": 0,
+                "SCALE_IS_INV": False,
+                "HAS_AMAX_OUT": False,
+                "TARGET_MODE": 1,
+                "M_CODEBOOK": 0,
+                "DELTA_MODE": 0,
+            },
+        )
+        comp_s = triton.compile(src_s, target=target, options={"num_warps": 2, "num_stages": 1})
+        assert ".wavefront_size: 64" in comp_s.asm["amdgcn"]
+        _assert_zero_spills(comp_s, f"single_wm{wm}_cap_bpp4_nw2@gfx942")
+
+        src_m = ASTSource(
+            fn=zipsr_multitensor_shell_kernel,
+            signature=mt_sig,
+            constexprs={
+                "BLOCKS_PER_PROGRAM": 4,
+                "LOG2_T": 4,
+                "P_IS_BF16": True,
+                "G_IS_BF16": True,
+                "IS_FIRST_STEP": False,
+                "WEIGHT_MODE": wm,
+                "USE_CAUTIOUS": True,
+                "M_STOCHASTIC": False,
+                "USE_L1_LUT": True,
+                "PHILOX_ROUNDS": 7,
+                "LUT_CACHE_MOD": "",
+                "EPILOGUE": EPILOGUE_NONE,
+                "M_CODEBOOK": 0,
+                "CAPTURED_SCALARS": True,
+                "UNIFORM_CTAS_PER_TENSOR": 0,
+                "DELTA_MODE": 0,
+            },
+        )
+        comp_m = triton.compile(src_m, target=target, options={"num_warps": 2, "num_stages": 1})
+        assert ".wavefront_size: 64" in comp_m.asm["amdgcn"]
+        _assert_zero_spills(comp_m, f"mt_wm{wm}_cap_bpp4_nw2@gfx942")

@@ -199,9 +199,10 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
     elif dev.type == "cuda" and hip_ver is not None:
         fam = _detect_hip_family(dev)
         bpp_hip = 8 if fam == "rdna34" else 4
+        nw_hip = 2 if fam in ("cdna3", "cdna2") else 1
         prof = BackendProfile(
             family=fam,
-            num_warps=1,
+            num_warps=nw_hip,
             num_stages=1,
             blocks_per_program=bpp_hip,
             blocks_per_program_mt=4,

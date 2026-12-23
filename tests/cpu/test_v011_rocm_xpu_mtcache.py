@@ -169,7 +169,7 @@ def test_backend_profiles_rdna34_cdna3_cuda_and_xpu(monkeypatch: pytest.MonkeyPa
     triton_v3._BACKEND_PROFILE_CACHE.clear()
     prof_cdna = triton_v3.resolve_backend_profile("cuda:0")
     assert prof_cdna.family == "cdna3"
-    assert prof_cdna.num_warps == 1
+    assert prof_cdna.num_warps == 2
     assert prof_cdna.num_stages == 1
     assert prof_cdna.blocks_per_program == 4
     assert prof_cdna.mt_max_numel == -1
