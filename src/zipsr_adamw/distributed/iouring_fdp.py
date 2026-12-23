@@ -1323,6 +1323,25 @@ def read_aligned_buffer(
         return sum(ring.submit_batch_rw(ops, stats=stats, require_aligned_resubmit=True))
 
     pos = 0
+    preadv = getattr(os, "preadv", None)
+    if preadv is not None:
+        with buf.memoryview() as mv:
+            while pos < nbytes:
+                sz = min(eff_chunk, nbytes - pos)
+                with mv[pos : pos + sz] as sub:
+                    nread = int(preadv(fd, [sub], file_offset + pos))
+                if nread <= 0:
+                    raise OSError(errno.EIO, f"unexpected EOF at off={file_offset + pos}")
+                pos += nread
+                if stats is not None:
+                    stats.bytes_submitted += nread
+                if use_odirect and pos < nbytes and (pos % io_align != 0):
+                    raise OSError(
+                        errno.EINVAL,
+                        f"unaligned O_DIRECT short preadv (nread={nread}, pos={pos}, off={file_offset})",
+                    )
+        return pos
+
     mm = buf.mm
     while pos < nbytes:
         sz = min(eff_chunk, nbytes - pos)

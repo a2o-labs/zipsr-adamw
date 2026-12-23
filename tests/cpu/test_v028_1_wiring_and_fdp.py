@@ -681,6 +681,25 @@ def test_aarch64_odirect_64k_page_liburing_errors_and_tier2_tier3(tmp_path: Path
                 )
             assert ei_sp.value.errno == errno.ENOSPC
 
+    # O_DIRECT read fallback must use aligned os.preadv(memoryview) (never unaligned os.pread)
+    # and propagate EIO cleanly without BufferError on AlignedBuffer.__exit__.
+    if hasattr(os, "preadv"):
+        seen_bufs: list[object] = []
+
+        def _fake_preadv(_fd: int, buffers: list[memoryview], _offset: int) -> int:
+            seen_bufs.extend(buffers)
+            raise OSError(errno.EIO, "io error")
+
+        with AlignedBuffer(8192) as ab_rd:
+            with (
+                patch("os.pread", side_effect=AssertionError("os.pread must not be called")),
+                patch("os.preadv", side_effect=_fake_preadv),
+            ):
+                with pytest.raises(OSError) as ei_rd:
+                    read_aligned_buffer(-1, ab_rd, 0, 4096, ring=None, use_odirect=True)
+                assert ei_rd.value.errno == errno.EIO
+        assert len(seen_bufs) == 1 and isinstance(seen_bufs[0], memoryview)
+
     # Big-endian rejected unconditionally + write_stream offset 44.
     with pytest.raises(OSError) as ei:
         open_io_uring_ring(entries=8, _machine="aarch64", _byteorder="big")
