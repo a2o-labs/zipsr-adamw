@@ -22,6 +22,7 @@ Zero hard dependencies on `vllm`, `sglang`, or `zstandard`. Enforces:
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 import threading
@@ -41,6 +42,9 @@ from ..kernels.triton_delta_epilogue import (
 
 CHECKPOINT_LAYOUT: str = "checkpoint_layout"
 REPACKED_MOE_LAYOUT: str = "repacked_moe"
+SGLANG_SPARSE_IDX_SUFFIX: str = "__zipsr_idx"
+SGLANG_SPARSE_VAL_XOR_SUFFIX: str = "__zipsr_val_xor"
+SGLANG_SPARSE_VAL_OW_SUFFIX: str = "__zipsr_val_ow"
 _ALLOWED_MOE_BACKENDS: frozenset[str] = frozenset({"TRITON", "CHECKPOINT_LAYOUT", "UNFUSED"})
 _BLOCKED_BACKEND_SUBSTRS: tuple[str, ...] = (
     "CUTEDSL",
@@ -50,6 +54,9 @@ _BLOCKED_BACKEND_SUBSTRS: tuple[str, ...] = (
     "DEEPGEMM",
     "FLASHINFER",
     "REPACK",
+    "AITER",
+    "EPLB",
+    "ONLINE_QUANT",
 )
 REPACKED_MOE_BACKENDS: frozenset[str] = frozenset(
     {
@@ -102,11 +109,23 @@ class DeltaRecord:
         object.__setattr__(self, "dirty_names", frozenset(p.name for p in self.patches))
 
 
+@dataclass(frozen=True)
+class ZipSRSparseWeightPatch:
+    """Duck-typed mirror of vLLM `SparseWeightPatch(name, indices, values, full_shape)`."""
+
+    name: str
+    indices: torch.Tensor
+    values: torch.Tensor
+    full_shape: tuple[int, ...]
+
+
 def check_sparse_plannable(
     moe_backend: str | None = None,
     *,
     is_moe: bool = False,
     layout: str = CHECKPOINT_LAYOUT,
+    use_load_plan: bool = True,
+    model: Any | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed vLLM/SGLang `SparsePlan` layout guard matching `formal/AsyncDeltaSync.tla`."""
     if layout != CHECKPOINT_LAYOUT:
@@ -115,8 +134,31 @@ def check_sparse_plannable(
     if norm:
         if norm in REPACKED_MOE_BACKENDS or any(tok in norm for tok in _BLOCKED_BACKEND_SUBSTRS):
             return False, f"repacked_moe_backend:{norm}"
+    if is_moe and not use_load_plan:
+        return False, "use_load_plan_required_for_moe"
     if is_moe and norm not in _ALLOWED_MOE_BACKENDS:
         return False, f"unverified_moe_backend:{norm or 'NONE'}"
+    if model is not None:
+        if bool(getattr(model, "enable_eplb", False)):
+            return False, "model_enable_eplb"
+        if bool(getattr(model, "quantizes_on_load", False)):
+            return False, "model_quantizes_on_load"
+        try:
+            from vllm.model_executor.model_loader.reload.plan import (
+                check_sparse_plannable as _vllm_check_sparse_plannable,
+            )
+        except ImportError:
+            _vllm_check_sparse_plannable = None
+        if callable(_vllm_check_sparse_plannable):
+            try:
+                res = _vllm_check_sparse_plannable(model)
+            except Exception as exc:
+                return False, f"vllm_check_sparse_plannable_error:{type(exc).__name__}"
+            if isinstance(res, tuple) and len(res) == 2:
+                if not bool(res[0]):
+                    return False, f"vllm_check_sparse_plannable:{res[1]}"
+            elif not bool(res):
+                return False, "vllm_check_sparse_plannable:false"
     return True, "ok"
 
 
@@ -207,6 +249,8 @@ class VersionedDeltaRing:
         layout: str = CHECKPOINT_LAYOUT,
         moe_backend: str | None = None,
         is_moe: bool = False,
+        use_load_plan: bool = True,
+        model: Any | None = None,
     ) -> tuple[str, tuple[DeltaRecord, ...]]:
         """Return `("noop" | "sparse_deltas" | "anchor_full_sync", records)`."""
         wv = int(worker_ver)
@@ -214,7 +258,13 @@ class VersionedDeltaRing:
             return "anchor_full_sync", ()
         if wv == self.train_ver:
             return "noop", ()
-        ok, _reason = check_sparse_plannable(moe_backend, is_moe=is_moe, layout=layout)
+        ok, _reason = check_sparse_plannable(
+            moe_backend,
+            is_moe=is_moe,
+            layout=layout,
+            use_load_plan=use_load_plan,
+            model=model,
+        )
         if not ok:
             return "anchor_full_sync", ()
         if not self._ring or self._ring[0].from_ver > wv:
@@ -310,9 +360,17 @@ def build_vllm_sparse_patch_payload(
     moe_backend: str | None = None,
     is_moe: bool = False,
     layout: str = CHECKPOINT_LAYOUT,
+    use_load_plan: bool = True,
+    model: Any | None = None,
 ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """Build vLLM `SparseNCCLWeightTransferEngine` payload: `{name: (idx_i32, values_bf16)}`."""
-    ok, reason = check_sparse_plannable(moe_backend, is_moe=is_moe, layout=layout)
+    ok, reason = check_sparse_plannable(
+        moe_backend,
+        is_moe=is_moe,
+        layout=layout,
+        use_load_plan=use_load_plan,
+        model=model,
+    )
     if not ok:
         raise AnchorFullSyncRequired(reason)
     grouped: dict[str, list[SparseTensorDelta]] = {}
@@ -332,6 +390,63 @@ def build_vllm_sparse_patch_payload(
     }
 
 
+def build_vllm_sparse_weight_patches(
+    patches: Iterable[SparseTensorDelta],
+    full_shapes: Mapping[str, tuple[int, ...] | torch.Size],
+    *,
+    base_weights: Mapping[str, torch.Tensor] | None = None,
+    moe_backend: str | None = None,
+    is_moe: bool = False,
+    layout: str = CHECKPOINT_LAYOUT,
+    use_load_plan: bool = True,
+    model: Any | None = None,
+) -> list[Any]:
+    """Build vLLM `SparseWeightPatch(name, indices, values, full_shape)` objects.
+
+    Uses native `vllm.distributed.weight_transfer.sparse_nccl_engine.SparseWeightPatch`
+    when importable, falling back to `ZipSRSparseWeightPatch`.
+    """
+    payload = build_vllm_sparse_patch_payload(
+        patches,
+        base_weights=base_weights,
+        moe_backend=moe_backend,
+        is_moe=is_moe,
+        layout=layout,
+        use_load_plan=use_load_plan,
+        model=model,
+    )
+    patch_cls: type[Any] = ZipSRSparseWeightPatch
+    try:
+        from vllm.distributed.weight_transfer.sparse_nccl_engine import (
+            SparseWeightPatch as _VLLMSparseWeightPatch,
+        )
+
+        patch_cls = _VLLMSparseWeightPatch
+    except ImportError:
+        pass
+    out: list[Any] = []
+    for name, (idx_i32, vals_bf16) in payload.items():
+        if name not in full_shapes:
+            raise KeyError(f"Missing full_shape for sparse weight patch {name!r}.")
+        shape_t = tuple(int(d) for d in full_shapes[name])
+        if any(d < 0 for d in shape_t):
+            raise ValueError(f"Negative dimension in full_shape {shape_t} for {name!r}.")
+        total = math.prod(shape_t)
+        if idx_i32.numel() > 0:
+            if total == 0:
+                raise ValueError(
+                    f"Non-empty indices ({idx_i32.numel()}) for zero-element full_shape {shape_t} on {name!r}."
+                )
+            lo = int(idx_i32.min().item())
+            hi = int(idx_i32.max().item())
+            if lo < 0 or hi >= total:
+                raise ValueError(
+                    f"Index out of bounds [{lo}, {hi}] for full_shape {shape_t} (numel={total}) on {name!r}."
+                )
+        out.append(patch_cls(name=name, indices=idx_i32, values=vals_bf16, full_shape=shape_t))
+    return out
+
+
 @torch.no_grad()
 def apply_vllm_sparse_patch(
     target_params: Mapping[str, torch.Tensor],
@@ -340,9 +455,22 @@ def apply_vllm_sparse_patch(
     moe_backend: str | None = None,
     is_moe: bool = False,
     layout: str = CHECKPOINT_LAYOUT,
+    use_load_plan: bool = True,
+    model: Any | None = None,
 ) -> int:
-    """Apply flat `(indices_i32, values_bf16)` OVERWRITE patches onto checkpoint-layout weights."""
-    ok, reason = check_sparse_plannable(moe_backend, is_moe=is_moe, layout=layout)
+    """Single-GPU / test helper applying `(indices_i32, values_bf16)` OVERWRITE patches.
+
+    For multi-GPU TP/EP production sync in vLLM `v0.35.0+`, emit patches via
+    `build_vllm_sparse_weight_patches(...)` and send through
+    `SparseNCCLTrainerWeightTransferEngine` with `use_load_plan=True`.
+    """
+    ok, reason = check_sparse_plannable(
+        moe_backend,
+        is_moe=is_moe,
+        layout=layout,
+        use_load_plan=use_load_plan,
+        model=model,
+    )
     if not ok:
         raise AnchorFullSyncRequired(reason)
     # Read-only pre-validation pass before mutating any parameter (RTB1-P1-9).
@@ -386,6 +514,35 @@ def apply_xor_delta_inplace(target: torch.Tensor, patch: SparseTensorDelta) -> i
     return int(idx64.numel())
 
 
+def encode_sglang_sparse_named_tensors(
+    patches: Iterable[SparseTensorDelta],
+) -> list[tuple[str, torch.Tensor]]:
+    """Encode sparse deltas as plain `(name, torch.Tensor)` pairs for SGLang `_unwrap_tensor`."""
+    out: list[tuple[str, torch.Tensor]] = []
+    for p in patches:
+        if p.delta_mode not in _VALID_DELTA_MODES:
+            raise ValueError(f"Unsupported delta_mode={p.delta_mode} for {p.name!r}")
+        _validate_sparse_pair(
+            p.indices_i32, p.values_u16, name=p.name, expected_val_dtype=torch.uint16
+        )
+        val_suffix = (
+            SGLANG_SPARSE_VAL_XOR_SUFFIX
+            if p.delta_mode == DELTA_MODE_XOR_U16
+            else SGLANG_SPARSE_VAL_OW_SUFFIX
+        )
+        out.append((f"{p.name}{SGLANG_SPARSE_IDX_SUFFIX}", p.indices_i32))
+        out.append((f"{p.name}{val_suffix}", p.values_u16))
+    return out
+
+
+def _coerce_sparse_vals_u16(vals: torch.Tensor, name: str) -> torch.Tensor:
+    if vals.dtype == torch.bfloat16:
+        return vals.view(torch.uint16)
+    if vals.dtype == torch.uint16:
+        return vals
+    raise TypeError(f"Patch {name!r} values must be uint16 or bfloat16, got {vals.dtype}.")
+
+
 @torch.no_grad()
 def sglang_zipsr_sparse_weight_loader(
     model: nn.Module,
@@ -394,17 +551,64 @@ def sglang_zipsr_sparse_weight_loader(
     moe_backend: str | None = None,
     is_moe: bool = False,
     layout: str = CHECKPOINT_LAYOUT,
+    use_load_plan: bool = True,
 ) -> int:
-    """Zero-fork SGLang `--custom-weight-loader` accepting dense tensors or sparse patch tuples."""
-    ok, reason = check_sparse_plannable(moe_backend, is_moe=is_moe, layout=layout)
+    """Zero-fork SGLang `--custom-weight-loader` accepting tensor pairs, dense tensors, or deltas."""
+    ok, reason = check_sparse_plannable(
+        moe_backend,
+        is_moe=is_moe,
+        layout=layout,
+        use_load_plan=use_load_plan,
+    )
     if not ok:
         raise AnchorFullSyncRequired(reason)
+    if bool(getattr(model, "enable_eplb", False)):
+        raise AnchorFullSyncRequired("model_enable_eplb")
+    if bool(getattr(model, "quantizes_on_load", False)):
+        raise AnchorFullSyncRequired("model_quantizes_on_load")
     params = dict(model.named_parameters())
     buffers = dict(model.named_buffers())
     items = list(named_tensors)
     # Read-only pre-validation pass before mutating any model weight (RTB1-P1-9).
     plan: list[tuple[torch.Tensor, SparseTensorDelta | torch.Tensor]] = []
+    pending_idx: dict[str, torch.Tensor] = {}
+    pending_val: dict[str, tuple[torch.Tensor, int]] = {}
+    pair_order: list[str] = []
+    seen_pair_base: set[str] = set()
     for name, item in items:
+        if name.endswith(SGLANG_SPARSE_IDX_SUFFIX):
+            base = name[: -len(SGLANG_SPARSE_IDX_SUFFIX)]
+            if not base:
+                raise ValueError(f"Empty base parameter name for suffix tensor {name!r}.")
+            if not isinstance(item, torch.Tensor):
+                raise TypeError(f"Sparse index entry {name!r} must be a torch.Tensor.")
+            if base in pending_idx:
+                raise ValueError(f"Duplicate sparse index tensor for {base!r}: {name!r}.")
+            pending_idx[base] = item
+            if base not in seen_pair_base:
+                seen_pair_base.add(base)
+                pair_order.append(base)
+            continue
+        if name.endswith(SGLANG_SPARSE_VAL_XOR_SUFFIX) or name.endswith(
+            SGLANG_SPARSE_VAL_OW_SUFFIX
+        ):
+            is_xor = name.endswith(SGLANG_SPARSE_VAL_XOR_SUFFIX)
+            suffix = SGLANG_SPARSE_VAL_XOR_SUFFIX if is_xor else SGLANG_SPARSE_VAL_OW_SUFFIX
+            mode = DELTA_MODE_XOR_U16 if is_xor else DELTA_MODE_OVERWRITE_U16
+            base = name[: -len(suffix)]
+            if not base:
+                raise ValueError(f"Empty base parameter name for suffix tensor {name!r}.")
+            if not isinstance(item, torch.Tensor):
+                raise TypeError(f"Sparse value entry {name!r} must be a torch.Tensor.")
+            if base in pending_val:
+                raise ValueError(
+                    f"Duplicate or conflicting xor/ow sparse value tensor for {base!r}: {name!r}."
+                )
+            pending_val[base] = (item, mode)
+            if base not in seen_pair_base:
+                seen_pair_base.add(base)
+                pair_order.append(base)
+            continue
         tgt = params.get(name, buffers.get(name))
         if tgt is None:
             raise KeyError(f"Parameter/buffer {name!r} not found in model.")
@@ -424,14 +628,7 @@ def sglang_zipsr_sparse_weight_loader(
             _validate_target_bf16_contig(tgt, name)
             if not isinstance(idx_i32, torch.Tensor) or not isinstance(vals, torch.Tensor):
                 raise TypeError(f"Sparse tuple for {name!r} must contain Tensor elements.")
-            if vals.dtype == torch.bfloat16:
-                vals_u16 = vals.view(torch.uint16)
-            elif vals.dtype == torch.uint16:
-                vals_u16 = vals
-            else:
-                raise TypeError(
-                    f"Patch {name!r} values must be uint16 or bfloat16, got {vals.dtype}."
-                )
+            vals_u16 = _coerce_sparse_vals_u16(vals, name)
             _validate_sparse_pair(idx_i32, vals_u16, name=name, expected_val_dtype=torch.uint16)
             plan.append((tgt, SparseTensorDelta(name, idx_i32, vals_u16, mode)))
         elif isinstance(item, torch.Tensor):
@@ -444,6 +641,26 @@ def sglang_zipsr_sparse_weight_loader(
             raise TypeError(
                 f"Unsupported SGLang weight payload for {name!r}: {type(item).__name__}"
             )
+    orphan_idx = sorted(set(pending_idx) - set(pending_val))
+    if orphan_idx:
+        raise ValueError(
+            f"Orphan {SGLANG_SPARSE_IDX_SUFFIX} tensor(s) without values: {orphan_idx}"
+        )
+    orphan_val = sorted(set(pending_val) - set(pending_idx))
+    if orphan_val:
+        raise ValueError(
+            f"Orphan sparse value tensor(s) without {SGLANG_SPARSE_IDX_SUFFIX}: {orphan_val}"
+        )
+    for base in pair_order:
+        tgt = params.get(base, buffers.get(base))
+        if tgt is None:
+            raise KeyError(f"Parameter/buffer {base!r} not found in model.")
+        _validate_target_bf16_contig(tgt, base)
+        idx_i32 = pending_idx[base]
+        vals, mode = pending_val[base]
+        vals_u16 = _coerce_sparse_vals_u16(vals, base)
+        _validate_sparse_pair(idx_i32, vals_u16, name=base, expected_val_dtype=torch.uint16)
+        plan.append((tgt, SparseTensorDelta(base, idx_i32, vals_u16, mode)))
     for tgt, payload in plan:
         if isinstance(payload, SparseTensorDelta):
             apply_xor_delta_inplace(tgt, payload)
@@ -558,13 +775,19 @@ __all__ = [
     "DeltaRecord",
     "REPACKED_MOE_BACKENDS",
     "REPACKED_MOE_LAYOUT",
+    "SGLANG_SPARSE_IDX_SUFFIX",
+    "SGLANG_SPARSE_VAL_OW_SUFFIX",
+    "SGLANG_SPARSE_VAL_XOR_SUFFIX",
     "SparseTensorDelta",
     "VersionedDeltaRing",
+    "ZipSRSparseWeightPatch",
     "apply_vllm_sparse_patch",
     "apply_xor_delta_inplace",
     "build_vllm_sparse_patch_payload",
+    "build_vllm_sparse_weight_patches",
     "check_sparse_plannable",
     "compress_delta_zstd1",
     "decompress_delta_zstd1",
+    "encode_sglang_sparse_named_tensors",
     "sglang_zipsr_sparse_weight_loader",
 ]

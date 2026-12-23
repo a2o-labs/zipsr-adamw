@@ -621,7 +621,7 @@ def test_rt09_causal_shift_guard_k0_grad_and_trl_class_cache(
 
 def test_rt11_rt13_packaging_mixin_and_fsdp2_hardening() -> None:
     """RT-11 & RT-13/RT-10: version 0.1.3, org URLs, mixin safe default, Direction #3 graduated."""
-    assert zipsr_adamw.__version__ == "0.2.8"
+    assert zipsr_adamw.__version__ == "0.2.8.post1"
     assert "FSDP2StepInBackwardController" in zipsr_adamw._COMPAT_EXPORTS
     assert hasattr(zipsr_adamw, "FSDP2StepInBackwardController")
     assert "ZeroSyncInBackwardClipper" in zipsr_adamw._COMPAT_EXPORTS

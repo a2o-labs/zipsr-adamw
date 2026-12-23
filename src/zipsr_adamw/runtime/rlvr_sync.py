@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import re
+import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator
@@ -361,6 +362,7 @@ class ZipSRWeightSync:
         self._sync_step: int = 0
         self._group: Any | None = None
         self._group_name: str = "zipsr_sync"
+        self._weight_transfer_engine: Any | None = None
 
         if transport == "auto":
             self.transport: Literal["colocate_ipc", "nccl_bucketed"] = self._infer_transport()
@@ -379,6 +381,50 @@ class ZipSRWeightSync:
     def _unwrap_engine(self) -> Any:
         return getattr(self.engine, "llm_engine", self.engine)
 
+    def _sglang_num_ranks(self) -> int:
+        eng = self._unwrap_engine()
+        sa = getattr(self.engine, "server_args", None) or getattr(eng, "server_args", None)
+        if sa is None:
+            return 1
+        tp = int(getattr(sa, "tp_size", 1) or 1)
+        pp = int(getattr(sa, "pp_size", 1) or 1)
+        return max(1, tp * pp)
+
+    def _vllm_wt_attr(self, attr: str) -> Any | None:
+        eng = self._unwrap_engine()
+        for obj in (self._weight_transfer_engine, self.engine, eng):
+            fn = getattr(obj, attr, None) if obj is not None else None
+            if callable(fn):
+                return fn
+        return None
+
+    @staticmethod
+    def _wrap_pynccl_if_needed(pg: Any | None, backend: str) -> Any | None:
+        if pg is None or callable(getattr(pg, "broadcast", None)):
+            return pg
+        cls: Any | None = None
+        try:
+            if backend == "vllm_v1":
+                from vllm.distributed.device_communicators.pynccl import (
+                    PyNcclCommunicator as _VPynccl,
+                )
+
+                cls = _VPynccl
+            else:
+                from sglang.srt.distributed.device_communicators.pynccl import (
+                    PyNcclCommunicator as _SPynccl,
+                )
+
+                cls = _SPynccl
+        except ImportError:
+            return pg
+        dev: Any = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+        try:
+            comm = cls(group=pg, device=dev)
+        except Exception:
+            return pg
+        return comm if callable(getattr(comm, "broadcast", None)) else pg
+
     def init_group(
         self,
         *,
@@ -392,25 +438,58 @@ class ZipSRWeightSync:
         self._group_name = str(group_name)
         eng = self._unwrap_engine()
         if self.backend == "vllm_v1":
-            rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(
-                eng, "collective_rpc", None
+            init_wt = getattr(self.engine, "init_weight_transfer_engine", None) or getattr(
+                eng, "init_weight_transfer_engine", None
             )
-            if callable(rpc_fn):
-                rpc_fn(
-                    "init_weight_update_group",
-                    args=(master_addr, int(master_port), int(rank_offset), int(world_size)),
+            if callable(init_wt):
+                cfg = {
+                    "backend": "nccl",
+                    "master_address": master_addr,
+                    "master_port": int(master_port),
+                    "rank_offset": int(rank_offset),
+                    "world_size": int(world_size),
+                    "group_name": self._group_name,
+                }
+                try:
+                    sig = inspect.signature(init_wt)
+                    pos_params = [
+                        p
+                        for p in sig.parameters.values()
+                        if p.kind
+                        in (
+                            inspect.Parameter.POSITIONAL_ONLY,
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        )
+                    ]
+                    if len(pos_params) == 1 and "master_address" not in sig.parameters:
+                        wt_res = init_wt(cfg)
+                    else:
+                        wt_res = init_wt(**{k: v for k, v in cfg.items() if k in sig.parameters})
+                except (TypeError, ValueError):
+                    wt_res = init_wt(cfg)
+                if wt_res is not None:
+                    self._weight_transfer_engine = wt_res
+            else:
+                rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(
+                    eng, "collective_rpc", None
                 )
+                if callable(rpc_fn):
+                    rpc_fn(
+                        "init_weight_update_group",
+                        args=(master_addr, int(master_port), int(rank_offset), int(world_size)),
+                    )
             try:
                 from vllm.distributed.utils import (
                     StatelessProcessGroup,
                 )
 
-                self._group = StatelessProcessGroup.create(
+                pg = StatelessProcessGroup.create(
                     host=master_addr,
                     port=int(master_port),
                     rank=0,
                     world_size=int(world_size),
                 )
+                self._group = self._wrap_pynccl_if_needed(pg, "vllm_v1")
             except ImportError:
                 self._group = None
         else:
@@ -426,30 +505,32 @@ class ZipSRWeightSync:
                     group_name=self._group_name,
                     backend="nccl",
                 )
-            # Best-effort trainer-side StatelessProcessGroup init so rank-0 broadcast doesn't deadlock.
+            # StatelessProcessGroup is metadata-only; wrap with PyNcclCommunicator when available.
             try:
                 from sglang.srt.distributed.utils import (
                     StatelessProcessGroup as _SGPG,
                 )
 
-                self._group = _SGPG.create(
+                pg = _SGPG.create(
                     host=master_addr,
                     port=int(master_port),
                     rank=0,
                     world_size=int(world_size),
                 )
+                self._group = self._wrap_pynccl_if_needed(pg, "sglang")
             except Exception:
                 try:
                     from vllm.distributed.utils import (
                         StatelessProcessGroup as _VPG,
                     )
 
-                    self._group = _VPG.create(
+                    pg = _VPG.create(
                         host=master_addr,
                         port=int(master_port),
                         rank=0,
                         world_size=int(world_size),
                     )
+                    self._group = self._wrap_pynccl_if_needed(pg, "sglang")
                 except Exception:
                     self._group = None
 
@@ -550,24 +631,60 @@ class ZipSRWeightSync:
                 if not self.use_flattened_bucket:
                     upd_fn(named_tensors)
                     return False, False
+                accepts_named_buckets = False
                 accepts_serialized = False
+                has_load_format = False
                 try:
                     sig = inspect.signature(upd_fn)
                     has_varkw = any(
                         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                     )
-                    # Require explicit `serialized_named_tensors` (never trigger on generic **kwargs!).
+                    has_load_format = "load_format" in sig.parameters
+                    # Require explicit load_format for named_tensors so generic **kwargs stays zero-copy.
+                    accepts_named_buckets = "named_tensors" in sig.parameters and has_load_format
                     accepts_serialized = "serialized_named_tensors" in sig.parameters and (
-                        "load_format" in sig.parameters or has_varkw
+                        has_load_format or has_varkw
                     )
                 except (TypeError, ValueError):
+                    accepts_named_buckets = False
                     accepts_serialized = False
-                if accepts_serialized:
+                if accepts_named_buckets:
+                    num_ranks = self._sglang_num_ranks()
                     payloads, keep_alive, used_sg = pack_flattened_bucket_payloads(
-                        named_tensors, prefer_sglang=True, serialize=True
+                        named_tensors,
+                        prefer_sglang=True,
+                        serialize=True,
+                        num_ranks=num_ranks,
+                        per_rank_list=True,
                     )
-                    for payload in payloads:
-                        upd_fn(serialized_named_tensors=[payload], load_format="flattened_bucket")
+                    for rank_payloads in payloads:
+                        upd_fn(named_tensors=rank_payloads, load_format="flattened_bucket")
+                    _ = keep_alive
+                    return True, used_sg
+                if accepts_serialized:
+                    num_ranks = self._sglang_num_ranks()
+                    if num_ranks > 1:
+                        payloads, keep_alive, used_sg = pack_flattened_bucket_payloads(
+                            named_tensors,
+                            prefer_sglang=True,
+                            serialize=True,
+                            num_ranks=num_ranks,
+                            per_rank_list=True,
+                        )
+                        for rank_payloads in payloads:
+                            upd_fn(
+                                serialized_named_tensors=rank_payloads,
+                                load_format="flattened_bucket",
+                            )
+                    else:
+                        payloads, keep_alive, used_sg = pack_flattened_bucket_payloads(
+                            named_tensors, prefer_sglang=True, serialize=True
+                        )
+                        for payload in payloads:
+                            upd_fn(
+                                serialized_named_tensors=[payload],
+                                load_format="flattened_bucket",
+                            )
                     _ = keep_alive
                     return True, used_sg
                 # Positional zero-copy fallback (avoid torch.cat + reconstruct_tensors copy!).
@@ -599,34 +716,61 @@ class ZipSRWeightSync:
         payload = bucket_buf[:used_elems]
         eng = self._unwrap_engine()
         if self.backend == "vllm_v1":
-            if self._group is not None and hasattr(self._group, "broadcast"):
-                self._group.broadcast(payload, src=0)
+            wt_upd = self._vllm_wt_attr("update_weights")
+            if callable(wt_upd):
+                wt_upd(meta, payload)
+                return
+            bcast_fn = getattr(self._group, "broadcast", None) if self._group is not None else None
+            if callable(bcast_fn):
+                bcast_fn(payload, src=0)
             rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(
                 eng, "collective_rpc", None
             )
             if callable(rpc_fn):
                 rpc_fn("update_weights_bucket", args=(meta, payload))
+            elif self.strict_engine and self._group is not None and not callable(bcast_fn):
+                raise RuntimeError(
+                    "ZipSRWeightSync(backend='vllm_v1', transport='nccl_bucketed') has a "
+                    "metadata-only StatelessProcessGroup without .broadcast() and no WeightTransferEngine."
+                )
         else:
             dist_fn = getattr(self.engine, "update_weights_from_distributed", None) or getattr(
                 eng, "update_weights_from_distributed", None
             )
             if callable(dist_fn):
-                if self._group is None or not hasattr(self._group, "broadcast"):
+                bcast_fn = (
+                    getattr(self._group, "broadcast", None) if self._group is not None else None
+                )
+                if not callable(bcast_fn):
                     raise RuntimeError(
                         "ZipSRWeightSync(backend='sglang', transport='nccl_bucketed') has no "
-                        "initialized trainer-side process group (self._group is None); refusing to "
-                        "call update_weights_from_distributed without rank-0 broadcast (would deadlock)."
+                        "broadcast-capable communicator (StatelessProcessGroup is metadata-only; "
+                        "wrap with PyNcclCommunicator); refusing to call update_weights_from_distributed (would deadlock)."
                     )
-                self._group.broadcast(payload, src=0)
                 names = [m["name"] for m in meta]
                 dtypes = [m["dtype"] for m in meta]
                 shapes = [m["shape"] for m in meta]
-                dist_fn(
-                    names=names,
-                    dtypes=dtypes,
-                    shapes=shapes,
-                    group_name=self._group_name,
-                )
+                bcast_err: list[BaseException] = []
+
+                def _do_broadcast() -> None:
+                    try:
+                        bcast_fn(payload, src=0)
+                    except BaseException as exc:  # pragma: no cover - re-raised below
+                        bcast_err.append(exc)
+
+                t = threading.Thread(target=_do_broadcast, daemon=True)
+                t.start()
+                try:
+                    dist_fn(
+                        names=names,
+                        dtypes=dtypes,
+                        shapes=shapes,
+                        group_name=self._group_name,
+                    )
+                finally:
+                    t.join()
+                if bcast_err:
+                    raise bcast_err[0]
 
     def push_weights(self, *, wake_tags: list[str] | None = None) -> dict[str, Any]:
         """Push live weights to rollout engine and return transfer telemetry."""
@@ -683,126 +827,148 @@ class ZipSRWeightSync:
             colocate_bytes = 0
             colocate_zc_bytes = 0
 
-        with torch.no_grad():
-            for in_fsdp_layer, scope_items in _iter_fsdp_scopes(
-                self.model, fsdp2_layerwise_unshard=self.fsdp2_layerwise_unshard
-            ):
-                for raw_name, param in scope_items:
-                    if raw_name in seen_param_names:
-                        continue
-                    seen_param_names.add(raw_name)
-                    pid = id(param)
-                    if pid in seen_param_ids:
-                        continue
-                    seen_param_ids.add(pid)
-                    is_dual_paged = param in pager_host_weights
-                    src_param = pager_host_weights[param] if is_dual_paged else param
-                    if not in_fsdp_layer and not is_dual_paged:
-                        ptr = _storage_ptr(param)
-                        if ptr != 0 and ptr in seen_ptrs:
+        eng = self._unwrap_engine()
+        begin_fn: Any | None = None
+        end_fn: Any | None = None
+        if self.backend == "sglang":
+            b_cand = getattr(self.engine, "begin_weight_update", None) or getattr(
+                eng, "begin_weight_update", None
+            )
+            e_cand = getattr(self.engine, "end_weight_update", None) or getattr(
+                eng, "end_weight_update", None
+            )
+            begin_fn = b_cand if callable(b_cand) else None
+            end_fn = e_cand if callable(e_cand) else None
+        elif self.backend == "vllm_v1" and self.transport == "nccl_bucketed":
+            begin_fn = self._vllm_wt_attr("start_weight_update")
+            end_fn = self._vllm_wt_attr("finish_weight_update")
+
+        if begin_fn is not None:
+            begin_fn()
+        try:
+            with torch.no_grad():
+                for in_fsdp_layer, scope_items in _iter_fsdp_scopes(
+                    self.model, fsdp2_layerwise_unshard=self.fsdp2_layerwise_unshard
+                ):
+                    for raw_name, param in scope_items:
+                        if raw_name in seen_param_names:
                             continue
-                        if ptr != 0:
-                            seen_ptrs.add(ptr)
-
-                    mapped = (
-                        list(self.moe_name_mapper(raw_name, src_param))
-                        if self.moe_name_mapper is not None
-                        else [(raw_name, src_param)]
-                    )
-                    for name, tensor in mapped:
-                        t_local = tensor.to_local() if hasattr(tensor, "to_local") else tensor
-                        log_sh = get_logical_shape(param)
-                        if t_local.numel() == 0 and log_sh:
-                            raise RuntimeError(
-                                f"ZipSRWeightSync refused to push 0-element sentinel tensor for {name!r} "
-                                f"(logical_shape={tuple(int(d) for d in log_sh)}); ensure pager is attached "
-                                "and exposes host_weights."
-                            )
-                        out_t, was_zero_copy = self._prepare_tensor(name, tensor, step_num)
-                        if self.verify_finite and not bool(torch.isfinite(out_t).all().item()):
-                            nonfinite_count += 1
-                        nbytes = int(out_t.numel() * out_t.element_size())
-                        bytes_pushed += nbytes
-
-                        if self.transport == "colocate_ipc":
-                            if colocate_batch and colocate_bytes + nbytes > self.bucket_bytes:
-                                _flush_colocate()
-                            colocate_batch.append((name, out_t))
-                            colocate_bytes += nbytes
-                            if was_zero_copy:
-                                colocate_zc_bytes += nbytes
-                            else:
-                                cast_bytes += nbytes
-                        else:
-                            if was_zero_copy:
-                                zero_copy_bytes += nbytes
-                            else:
-                                cast_bytes += nbytes
-                            flat = out_t.contiguous().reshape(-1)
-                            n_el = flat.numel()
-                            if bucket_buf is None or bucket_dev != flat.device:
-                                if bucket_buf is not None and bucket_used > 0:
-                                    self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
-                                    n_buckets += 1
-                                    bucket_meta = []
-                                    bucket_used = 0
-                                alloc_elems = max(bucket_cap_elems, n_el)
-                                bucket_buf = torch.empty(
-                                    alloc_elems, dtype=self.target_dtype, device=flat.device
-                                )
-                                bucket_dev = flat.device
-                            if n_el > bucket_buf.numel():
-                                if bucket_used > 0:
-                                    self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
-                                    n_buckets += 1
-                                    bucket_meta = []
-                                    bucket_used = 0
-                                # Single tensor larger than bucket_mb -> push standalone slice.
-                                self._flush_bucket(
-                                    flat,
-                                    n_el,
-                                    [
-                                        {
-                                            "name": name,
-                                            "offset": 0,
-                                            "shape": tuple(out_t.shape),
-                                            "dtype": str(self.target_dtype),
-                                        }
-                                    ],
-                                )
-                                n_buckets += 1
+                        seen_param_names.add(raw_name)
+                        pid = id(param)
+                        if pid in seen_param_ids:
+                            continue
+                        seen_param_ids.add(pid)
+                        is_dual_paged = param in pager_host_weights
+                        src_param = pager_host_weights[param] if is_dual_paged else param
+                        if not in_fsdp_layer and not is_dual_paged:
+                            ptr = _storage_ptr(param)
+                            if ptr != 0 and ptr in seen_ptrs:
                                 continue
-                            if bucket_used + n_el > bucket_cap_elems and bucket_used > 0:
-                                self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
-                                n_buckets += 1
-                                bucket_meta = []
-                                bucket_used = 0
-                            bucket_buf[bucket_used : bucket_used + n_el].copy_(flat)
-                            bucket_meta.append(
-                                {
-                                    "name": name,
-                                    "offset": bucket_used,
-                                    "shape": tuple(out_t.shape),
-                                    "dtype": str(self.target_dtype),
-                                }
-                            )
-                            bucket_used += n_el
+                            if ptr != 0:
+                                seen_ptrs.add(ptr)
 
-                # Strictly flush BEFORE each sequential FSDP2 child layer calls reshard()!
-                if in_fsdp_layer:
-                    if self.transport == "colocate_ipc":
-                        _flush_colocate()
-                    elif bucket_buf is not None and bucket_used > 0:
-                        self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
-                        n_buckets += 1
-                        bucket_meta = []
-                        bucket_used = 0
+                        mapped = (
+                            list(self.moe_name_mapper(raw_name, src_param))
+                            if self.moe_name_mapper is not None
+                            else [(raw_name, src_param)]
+                        )
+                        for name, tensor in mapped:
+                            t_local = tensor.to_local() if hasattr(tensor, "to_local") else tensor
+                            log_sh = get_logical_shape(param)
+                            if t_local.numel() == 0 and log_sh:
+                                raise RuntimeError(
+                                    f"ZipSRWeightSync refused to push 0-element sentinel tensor for {name!r} "
+                                    f"(logical_shape={tuple(int(d) for d in log_sh)}); ensure pager is attached "
+                                    "and exposes host_weights."
+                                )
+                            out_t, was_zero_copy = self._prepare_tensor(name, tensor, step_num)
+                            if self.verify_finite and not bool(torch.isfinite(out_t).all().item()):
+                                nonfinite_count += 1
+                            nbytes = int(out_t.numel() * out_t.element_size())
+                            bytes_pushed += nbytes
 
-            if self.transport == "colocate_ipc":
-                _flush_colocate()
-            elif bucket_buf is not None and bucket_used > 0:
-                self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
-                n_buckets += 1
+                            if self.transport == "colocate_ipc":
+                                if colocate_batch and colocate_bytes + nbytes > self.bucket_bytes:
+                                    _flush_colocate()
+                                colocate_batch.append((name, out_t))
+                                colocate_bytes += nbytes
+                                if was_zero_copy:
+                                    colocate_zc_bytes += nbytes
+                                else:
+                                    cast_bytes += nbytes
+                            else:
+                                if was_zero_copy:
+                                    zero_copy_bytes += nbytes
+                                else:
+                                    cast_bytes += nbytes
+                                flat = out_t.contiguous().reshape(-1)
+                                n_el = flat.numel()
+                                if bucket_buf is None or bucket_dev != flat.device:
+                                    if bucket_buf is not None and bucket_used > 0:
+                                        self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
+                                        n_buckets += 1
+                                        bucket_meta = []
+                                        bucket_used = 0
+                                    alloc_elems = max(bucket_cap_elems, n_el)
+                                    bucket_buf = torch.empty(
+                                        alloc_elems, dtype=self.target_dtype, device=flat.device
+                                    )
+                                    bucket_dev = flat.device
+                                if n_el > bucket_buf.numel():
+                                    if bucket_used > 0:
+                                        self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
+                                        n_buckets += 1
+                                        bucket_meta = []
+                                        bucket_used = 0
+                                    # Single tensor larger than bucket_mb -> push standalone slice.
+                                    self._flush_bucket(
+                                        flat,
+                                        n_el,
+                                        [
+                                            {
+                                                "name": name,
+                                                "offset": 0,
+                                                "shape": tuple(out_t.shape),
+                                                "dtype": str(self.target_dtype),
+                                            }
+                                        ],
+                                    )
+                                    n_buckets += 1
+                                    continue
+                                if bucket_used + n_el > bucket_cap_elems and bucket_used > 0:
+                                    self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
+                                    n_buckets += 1
+                                    bucket_meta = []
+                                    bucket_used = 0
+                                bucket_buf[bucket_used : bucket_used + n_el].copy_(flat)
+                                bucket_meta.append(
+                                    {
+                                        "name": name,
+                                        "offset": bucket_used,
+                                        "shape": tuple(out_t.shape),
+                                        "dtype": str(self.target_dtype),
+                                    }
+                                )
+                                bucket_used += n_el
+
+                    # Strictly flush BEFORE each sequential FSDP2 child layer calls reshard()!
+                    if in_fsdp_layer:
+                        if self.transport == "colocate_ipc":
+                            _flush_colocate()
+                        elif bucket_buf is not None and bucket_used > 0:
+                            self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
+                            n_buckets += 1
+                            bucket_meta = []
+                            bucket_used = 0
+
+                if self.transport == "colocate_ipc":
+                    _flush_colocate()
+                elif bucket_buf is not None and bucket_used > 0:
+                    self._flush_bucket(bucket_buf, bucket_used, bucket_meta)
+                    n_buckets += 1
+        finally:
+            if end_fn is not None:
+                end_fn()
 
         sync_ms = (time.perf_counter() - t0) * 1000.0
         denom = float(max(1, bytes_pushed))

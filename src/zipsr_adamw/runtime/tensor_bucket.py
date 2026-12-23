@@ -59,7 +59,10 @@ class ZipSRFlattenedTensorBucket:
         | None = None,
         flattened_tensor: torch.Tensor | None = None,
         metadata: list[FlattenedTensorMetadata] | None = None,
+        *,
+        sglang_byte_numel: bool = False,
     ) -> None:
+        self._sglang_byte_numel: bool = bool(sglang_byte_numel)
         if named_tensors is not None:
             items = list(named_tensors)
             if not items:
@@ -81,8 +84,8 @@ class ZipSRFlattenedTensorBucket:
                 if pad > 0:
                     chunks.append(torch.zeros(pad, dtype=torch.uint8, device=dev))
                     offset += pad
-                numel = int(t_c.numel())
-                nbytes = numel * elem_sz if numel > 0 else 0
+                elem_count = int(t_c.numel())
+                nbytes = elem_count * elem_sz if elem_count > 0 else 0
                 start_idx = offset
                 end_idx = offset + nbytes
                 if nbytes > 0:
@@ -94,7 +97,7 @@ class ZipSRFlattenedTensorBucket:
                         dtype=t_c.dtype,
                         start_idx=start_idx,
                         end_idx=end_idx,
-                        numel=numel,
+                        numel=nbytes if self._sglang_byte_numel else elem_count,
                     )
                 )
                 offset = end_idx
@@ -120,14 +123,20 @@ class ZipSRFlattenedTensorBucket:
                 raise ValueError(
                     f"Invalid slice bounds [{m.start_idx}, {m.end_idx}) for buffer len {buf.numel()} ({m.name!r})"
                 )
+            span = m.end_idx - m.start_idx
             if m.numel > 0:
                 if m.start_idx % elem_sz != 0:
                     raise ValueError(
                         f"Unaligned start_idx={m.start_idx} for dtype={m.dtype} (align={elem_sz}) on {m.name!r}"
                     )
-                if (m.end_idx - m.start_idx) != m.numel * elem_sz:
+                if self._sglang_byte_numel:
+                    if span != m.numel or span % elem_sz != 0:
+                        raise ValueError(
+                            f"Byte span {span} != sglang byte numel ({m.numel}) or unaligned to {elem_sz} on {m.name!r}"
+                        )
+                elif span != m.numel * elem_sz:
                     raise ValueError(
-                        f"Byte span {m.end_idx - m.start_idx} != numel*elem_sz ({m.numel * elem_sz}) on {m.name!r}"
+                        f"Byte span {span} != numel*elem_sz ({m.numel * elem_sz}) on {m.name!r}"
                     )
         self._flattened_tensor = buf
         self._metadata = list(metadata)
@@ -138,11 +147,25 @@ class ZipSRFlattenedTensorBucket:
     def get_metadata(self) -> list[FlattenedTensorMetadata]:
         return list(self._metadata)
 
+    def to_sglang_metadata(self) -> list[FlattenedTensorMetadata]:
+        """Return metadata with `numel` in bytes (`end_idx - start_idx`), matching SGLang."""
+        return [
+            FlattenedTensorMetadata(
+                name=m.name,
+                shape=m.shape,
+                dtype=m.dtype,
+                start_idx=m.start_idx,
+                end_idx=m.end_idx,
+                numel=int(m.end_idx - m.start_idx),
+            )
+            for m in self._metadata
+        ]
+
     def reconstruct_tensors(self) -> list[tuple[str, torch.Tensor]]:
         out: list[tuple[str, torch.Tensor]] = []
         dev = self._flattened_tensor.device
         for m in self._metadata:
-            if m.numel == 0:
+            if (m.end_idx - m.start_idx) == 0:
                 out.append((m.name, torch.empty(m.shape, dtype=m.dtype, device=dev)))
             else:
                 sl = self._flattened_tensor[m.start_idx : m.end_idx].view(m.dtype).reshape(m.shape)
@@ -156,6 +179,8 @@ class ZipSRFlattenedTensorBucket:
         dtypes: Sequence[torch.dtype],
         shapes: Sequence[tuple[int, ...] | torch.Size],
         device: torch.device | str,
+        *,
+        sglang_byte_numel: bool = False,
     ) -> ZipSRFlattenedTensorBucket:
         if not (len(names) == len(dtypes) == len(shapes)):
             raise ValueError("names, dtypes, and shapes must have identical lengths")
@@ -167,13 +192,13 @@ class ZipSRFlattenedTensorBucket:
             shape_t = torch.Size(tuple(int(d) for d in sh))
             if any(d < 0 for d in shape_t):
                 raise ValueError(f"Negative dimension in shape {tuple(shape_t)} for {name!r}")
-            numel = 1
+            elem_count = 1
             for d in shape_t:
-                numel *= d
+                elem_count *= d
             elem_sz = _dtype_elem_size(dt)
             pad = (elem_sz - (offset % elem_sz)) % elem_sz
             offset += pad
-            nbytes = numel * elem_sz if numel > 0 else 0
+            nbytes = elem_count * elem_sz if elem_count > 0 else 0
             meta_out.append(
                 FlattenedTensorMetadata(
                     name=str(name),
@@ -181,12 +206,12 @@ class ZipSRFlattenedTensorBucket:
                     dtype=dt,
                     start_idx=offset,
                     end_idx=offset + nbytes,
-                    numel=numel,
+                    numel=nbytes if sglang_byte_numel else elem_count,
                 )
             )
             offset += nbytes
         buf = torch.empty(offset, dtype=torch.uint8, device=device)
-        return cls(flattened_tensor=buf, metadata=meta_out)
+        return cls(flattened_tensor=buf, metadata=meta_out, sglang_byte_numel=sglang_byte_numel)
 
 
 @contextlib.contextmanager
@@ -257,11 +282,20 @@ def pack_flattened_bucket_payloads(
     *,
     prefer_sglang: bool = True,
     serialize: bool = True,
+    num_ranks: int = 1,
+    per_rank_list: bool = False,
 ) -> tuple[list[Any], list[dict[str, Any]], bool]:
     """Pack `(name, tensor)` pairs into flattened bucket payloads.
 
     Returns `(payloads, keep_alive, used_sglang_native)`.
+    When `per_rank_list=True` or `num_ranks > 1`, each bucket entry is a list of
+    `num_ranks` independently serialized payloads (matching SGLang `#48657`).
     """
+    ranks = int(num_ranks)
+    if ranks < 1:
+        raise ValueError(f"num_ranks must be >= 1, got {num_ranks}")
+    emit_per_rank = bool(per_rank_list) or ranks > 1
+
     items = list(named_tensors)
     if not items:
         raise ValueError("Cannot create empty tensor bucket")
@@ -295,8 +329,15 @@ def pack_flattened_bucket_payloads(
             }
             keep_alive.append(data)
             if prefer_sglang and serialize and sg_serializer_cls is not None:
-                # Serialize the FlattenedTensorBucket instance expected by SGLang TpModelWorker.
-                payloads.append(sg_serializer_cls.serialize(bucket, output_str=True))
+                # SGLang weight_updater.py:519-520 subscripts data["flattened_tensor"] / data["metadata"].
+                if emit_per_rank:
+                    payloads.append(
+                        [sg_serializer_cls.serialize(data, output_str=True) for _ in range(ranks)]
+                    )
+                else:
+                    payloads.append(sg_serializer_cls.serialize(data, output_str=True))
+            elif emit_per_rank:
+                payloads.append([data for _ in range(ranks)])
             else:
                 payloads.append(data)
 

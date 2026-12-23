@@ -65,7 +65,7 @@ def _find_group_for(opt: ZipSRAdamW, target: torch.Tensor) -> dict[str, Any]:
 
 
 def test_version_and_exports_v012_dev0() -> None:
-    assert zipsr_adamw.__version__ == "0.2.8"
+    assert zipsr_adamw.__version__ == "0.2.8.post1"
     assert ZipSRFSDP2LMHead is LossesZipSRFSDP2LMHead
     assert "ZipSRFSDP2LMHead" in zipsr_adamw._COMPAT_EXPORTS
     assert hasattr(zipsr_adamw, "ZipSRFSDP2LMHead")

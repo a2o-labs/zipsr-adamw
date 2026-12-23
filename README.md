@@ -74,7 +74,9 @@ opt.step()
 opt.zero_grad(set_to_none=True)
 ```
 
-## What's New in v0.2.6 – v0.2.8
+## What's New in v0.2.6 – v0.2.8.post1
+
+- **vLLM `v0.35.0` & SGLang `v1.0.1` Compatibility (`v0.2.8.post1`)**: Fixed `pack_flattened_bucket_payloads` to serialize `{"flattened_tensor", "metadata"}` dicts with per-rank lists (`num_ranks`, `per_rank_list`, `#48657`), added `ZipSRFlattenedTensorBucket(..., sglang_byte_numel=...)` + `to_sglang_metadata()`, added pure-tensor SGLang delta pairs (`__zipsr_idx` / `__zipsr_val_xor` / `__zipsr_val_ow` via `encode_sglang_sparse_named_tensors`), updated `ZipSRWeightSync` for SGLang `named_tensors` + `begin/end_weight_update`, `PyNcclCommunicator` wrapping, and vLLM `WeightTransferEngine` duck protocol, and added `ZipSRSparseWeightPatch` / `build_vllm_sparse_weight_patches` plus `use_load_plan`, `AITER`/`EPLB`/`ONLINE_QUANT` guards in `check_sparse_plannable`. Added Python `3.14` classifier. See [`RELEASE_NOTES_v0.2.8.post1.md`](RELEASE_NOTES_v0.2.8.post1.md).
 
 - **Capturable Multi-Tensor CUDA Graph Fusion (`v0.2.8`)**: Eligible `capturable=True` 4-bit params now coalesce into `_zipsr_mt_cap_prep_kernel` + `zipsr_multitensor_shell_kernel` with `O(1)` uniform indexing (`UNIFORM_CTAS_PER_TENSOR`), collapsing `64×1024×1024` graphs from `704 → 2` optimizer kernel launches (`5,908.9 → 1,986.8 µs`, **`2.974×`** cold L2 on RX 7800 XT ROCm `6.4`; `489.5/491.6 µs` single-tensor `8192×8192` on Modal B200, `751.6/753.7 µs` RTX 5070 Ti) and adding `benchmarks/bench_blackwell_mt_cudagraph.py`. Defaults stay `num_warps=1`, `DEFAULT_PHILOX_ROUNDS=7`, `m_codebook="nf4"`.
 - **Opt-In `dyn_signed`, `EPILOGUE_DIRTY_XOR_DELTA = 4`, & Plugin ABI (`v0.2.8`)**: Added opt-in signed dynamic first-moment codebook (`m_codebook="dyn_signed"`), single-pass `EPILOGUE=4` dirty/XOR emission (`0 B/p` snapshot, `0` spills, `zstd -1` XOR ratio `0.35–0.48` vs OVERWRITE `0.78`), zero-fork vLLM/SGLang bridges with vectorized `_coalesce_name_patches` and `30.0 s` `zstd` CLI timeout, plus `ZipSRKernelBackend` / `ZipSRMultiTensorKernelBackend` (`STATE_LAYOUT_CONTRACT`, `use_cautious`, `m_nf4_sr`, `cautious_semantics`, `state_layout_contract`).

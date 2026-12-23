@@ -164,7 +164,7 @@ def test_rt20_12_vllm_llm_engine_unwrap_sglang_kwargs_and_4d_mapper(
     assert st_sg["zero_copy_bf16_pct"] == 100.0
     assert sg_got[0][1].data_ptr() == m["w"].weight.data_ptr()  # true zero-copy!
 
-    # 3) Serialized FlattenedTensorBucket passes bucket instance and reports 0.0% zero-copy copy cost.
+    # 3) Serialized FlattenedTensorBucket passes {"flattened_tensor", "metadata"} dict (SGLang v1.0.x).
     ser_seen: list[Any] = []
 
     class _FakeBucket:
@@ -208,7 +208,11 @@ def test_rt20_12_vllm_llm_engine_unwrap_sglang_kwargs_and_4d_mapper(
             assert serialized_named_tensors == ["PAYLOAD"]
 
     st_ser = ZipSRWeightSync(m, _SGSer(), backend="sglang", transport="colocate_ipc").push_weights()
-    assert len(ser_seen) == 1 and isinstance(ser_seen[0], _FakeBucket)
+    assert (
+        len(ser_seen) == 1
+        and isinstance(ser_seen[0], dict)
+        and set(ser_seen[0].keys()) == {"flattened_tensor", "metadata"}
+    )
     assert st_ser["n_flattened_buckets"] == 1
     assert st_ser["zero_copy_bf16_pct"] == 0.0
 
