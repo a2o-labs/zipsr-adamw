@@ -421,9 +421,9 @@ def zipsr_mxfp8_dual_shell_kernel(
     IS_FIRST_STEP: tl.constexpr, WEIGHT_MODE: tl.constexpr, USE_CAUTIOUS: tl.constexpr,
     M_STOCHASTIC: tl.constexpr, USE_L1_LUT: tl.constexpr, PHILOX_ROUNDS: tl.constexpr,
     LUT_CACHE_MOD: tl.constexpr, lr_scale_ptr=None, HAS_LR_SCALE: tl.constexpr = False,
-    step_ptr=None, CAPTURED_STEP: tl.constexpr = False,
+    step_ptr=None, CAPTURED_STEP: tl.constexpr = False, COL_TRANSPOSED: tl.constexpr = True,
 ):  # fmt: skip
-    """2D `[32, 128]` dual rowwise & transposed colwise MXFP8 shell over the single device core."""
+    """2D `[32, 128]` dual rowwise & colwise (transposed or non-transposed) MXFP8 shell over the single device core."""
     do_step, lr_f = _validate_lr_and_scale(lr, lr_scale_ptr, lr_scale_ptr, False, HAS_LR_SCALE)
     if not do_step:
         return
@@ -476,8 +476,12 @@ def zipsr_mxfp8_dual_shell_kernel(
     w_t = tl.trans(tl.load(p_ptr + tile_r[:, None] * n_cols_64 + tile_c[None, :]).to(tl.float32))
     e8m0_c, rcp_c = _f32_to_e8m0_rceil_triton(tl.max(tl.abs(w_t), axis=1))
     q_c = tl.minimum(tl.maximum(w_t * rcp_c[:, None], -448.0), 448.0).to(tl.float8e4nv)
-    tl.store(col_data_ptr + tile_c[:, None] * n_rows_64 + tile_r[None, :], q_c)
-    tl.store(col_scale_ptr + tile_c * (n_rows_64 // 32) + pid_r, e8m0_c)
+    if COL_TRANSPOSED:
+        tl.store(col_data_ptr + tile_c[:, None] * n_rows_64 + tile_r[None, :], q_c)
+        tl.store(col_scale_ptr + tile_c * (n_rows_64 // 32) + pid_r, e8m0_c)
+    else:
+        tl.store(col_data_ptr + tile_r[:, None] * n_cols_64 + tile_c[None, :], tl.trans(q_c))
+        tl.store(col_scale_ptr + pid_r * n_cols_64 + tile_c, e8m0_c)
 
 
 _HAS_TRITON_OP = hasattr(torch.library, "triton_op") and hasattr(torch.library, "wrap_triton")

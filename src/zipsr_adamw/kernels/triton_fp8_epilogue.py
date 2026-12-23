@@ -155,13 +155,30 @@ def quantize_mxfp8_ue8m0_rowwise_ref(w_bf16: torch.Tensor) -> tuple[torch.Tensor
     return q_f32.reshape(orig_shape).to(dtype=fp8_dt).contiguous(), e8m0_u8.contiguous()
 
 
+def _validate_fp8_buffer_dtype(name: str, buf: torch.Tensor | None, fp8_dt: torch.dtype) -> None:
+    if buf is not None and buf.dtype != fp8_dt:
+        raise TypeError(
+            f"{name} must have dtype {fp8_dt}, got {buf.dtype} "
+            f"(reinterpret raw uint8 buffers with .view({fp8_dt}) before dispatch)."
+        )
+
+
 def quantize_mxfp8_ue8m0_dual_ref(
     w_bf16: torch.Tensor,
+    *,
+    col_transposed: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize 2D `[R, C]` (`R % 32 == 0`, `C % 128 == 0`) to rowwise & transposed colwise MXFP8."""
+    """Quantize 2D `[R, C]` (`R % 32 == 0`, `C % 128 == 0`) to rowwise & colwise MXFP8."""
     validate_fp8_epilogue_shape("mxfp8_ue8m0_dual", tuple(int(d) for d in w_bf16.shape))
     row_data, row_scale = quantize_mxfp8_ue8m0_rowwise_ref(w_bf16)
     col_data, col_scale = quantize_mxfp8_ue8m0_rowwise_ref(w_bf16.transpose(0, 1).contiguous())
+    if not col_transposed:
+        return (
+            row_data,
+            row_scale,
+            col_data.transpose(0, 1).contiguous(),
+            col_scale.transpose(0, 1).contiguous(),
+        )
     return row_data, row_scale, col_data, col_scale
 
 
@@ -201,7 +218,13 @@ def _emit_fp8_epilogue_from_bf16(
     col_data: torch.Tensor | None = None,
     col_scale: torch.Tensor | None = None,
     amax_buf: torch.Tensor | None = None,
+    col_transposed: bool = True,
 ) -> None:
+    if row_data is not None or (mode == "mxfp8_ue8m0_dual" and col_data is not None):
+        fp8_dt = _require_fp8_e4m3fn()
+        _validate_fp8_buffer_dtype("row_data", row_data, fp8_dt)
+        if mode == "mxfp8_ue8m0_dual":
+            _validate_fp8_buffer_dtype("col_data", col_data, fp8_dt)
     if mode == "mxfp8_ue8m0_rowwise":
         q_r, s_r = quantize_mxfp8_ue8m0_rowwise_ref(p_local)
         if row_data is not None:
@@ -209,7 +232,7 @@ def _emit_fp8_epilogue_from_bf16(
         if row_scale is not None:
             row_scale.copy_(s_r)
     elif mode == "mxfp8_ue8m0_dual":
-        q_r, s_r, q_c, s_c = quantize_mxfp8_ue8m0_dual_ref(p_local)
+        q_r, s_r, q_c, s_c = quantize_mxfp8_ue8m0_dual_ref(p_local, col_transposed=col_transposed)
         if row_data is not None:
             row_data.copy_(q_r)
         if row_scale is not None:
@@ -266,8 +289,16 @@ def step_fp8_epilogue_cpu_ref(
     eco_ef_gain: float = 0.5,
     eco_ef_cap: float = 0.25,
     lr_scale: torch.Tensor | None = None,
+    col_transposed: bool = True,
 ) -> None:
-    """Reference CPU/eager ZipSR step + post-SR FP8/MXFP8 epilogue buffer update."""
+    """Reference CPU/eager ZipSR step + post-SR FP8/MXFP8 epilogue buffer update.
+
+    Note: FP8 dtype validation runs upfront in `launch_zipsr_fp8_epilogue_step` and
+    before `.copy_()` in `_emit_fp8_epilogue_from_bf16` (not duplicated here so
+    `lr_scale=0` early-return callers like `test_redteam_v025_regressions` remain
+    compatible; direct callers passing raw `uint8` with valid `lr > 0` should
+    pre-validate or wrap with `.view(torch.float8_e4m3fn)`).
+    """
     validate_fp8_epilogue_shape(mode, tuple(int(d) for d in p_local.shape))
     prev_step_raw = st.get("step", 0)
     prev_step_val = (
@@ -295,6 +326,7 @@ def step_fp8_epilogue_cpu_ref(
         p_local, mode=mode, scale_is_inv=bool(scale_is_inv),
         row_data=row_data, row_scale=row_scale,
         col_data=col_data, col_scale=col_scale, amax_buf=amax_buf,
+        col_transposed=bool(col_transposed),
     )  # fmt: skip
 
 
@@ -343,10 +375,16 @@ def launch_zipsr_fp8_epilogue_step(
     num_stages: int | None = None,
     use_triton: bool = True,
     lr_scale: torch.Tensor | None = None,
+    col_transposed: bool = True,
 ) -> str:
     """Launch fused single-pass FP8/MXFP8 epilogue shell (or CPU/eager fallback)."""
     check_epilogue_supported(EPILOGUE_FP8_MXFP8)
     validate_fp8_epilogue_shape(mode, tuple(int(d) for d in p_local.shape))
+    if row_data is not None or (mode == "mxfp8_ue8m0_dual" and col_data is not None):
+        fp8_dt = _require_fp8_e4m3fn()
+        _validate_fp8_buffer_dtype("row_data", row_data, fp8_dt)
+        if mode == "mxfp8_ue8m0_dual":
+            _validate_fp8_buffer_dtype("col_data", col_data, fp8_dt)
     dev = p_local.device
     lr_scale_ok = lr_scale is None or (
         isinstance(lr_scale, torch.Tensor) and lr_scale.ndim == 0 and lr_scale.device == dev
@@ -385,6 +423,7 @@ def launch_zipsr_fp8_epilogue_step(
             use_cautious=use_cautious, weight_mode=weight_mode, state_format=state_format,
             block_size=block_size, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr,
             eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, lr_scale=lr_scale,
+            col_transposed=bool(col_transposed),
         )  # fmt: skip
         return "cpu_ref_fp8_epilogue"
 
@@ -427,6 +466,7 @@ def launch_zipsr_fp8_epilogue_step(
             USE_L1_LUT=eff_l1, PHILOX_ROUNDS=int(philox_rounds),
             LUT_CACHE_MOD=prof.lut_cache_mod, lr_scale_ptr=lr_scale_ptr,
             HAS_LR_SCALE=has_lr_scale, step_ptr=step_ptr, CAPTURED_STEP=captured_step,
+            COL_TRANSPOSED=bool(col_transposed),
             **lk,
         )  # fmt: skip
         return "triton_fp8_epilogue"

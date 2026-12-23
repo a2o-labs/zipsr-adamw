@@ -557,6 +557,68 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
 
 
 @pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
+def test_offline_compile_mxfp8_dual_col_not_transposed() -> None:
+    import triton
+    from triton.compiler import ASTSource
+
+    targets = _available_fp8_targets()
+    if not targets:
+        pytest.skip("No offline NVIDIA SM89+ Triton FP8 backend available in this environment.")
+    for target in targets:
+        src_dual = ASTSource(
+            fn=zipsr_mxfp8_dual_shell_kernel,
+            signature={
+                "p_ptr": "*bf16",
+                "g_ptr": "*bf16",
+                "m_q_ptr": "*u8",
+                "m_scale_ptr": "*fp32",
+                "v_q_ptr": "*u8",
+                "v_scale_ptr": "*fp32",
+                "kahan_ptr": "*i8",
+                "row_data_ptr": "*fp8e4nv",
+                "row_scale_ptr": "*u8",
+                "col_data_ptr": "*fp8e4nv",
+                "col_scale_ptr": "*u8",
+                "packed_tbl_ptr": "*u32",
+                "sqrt_pair_u64_ptr": "*u64",
+                "n_rows": "i64",
+                "n_cols": "i64",
+                "lr": "fp32",
+                "step_counter": "i64",
+                "beta1": "fp32",
+                "beta2": "fp32",
+                "inv_bc1": "fp32",
+                "bc1": "fp32",
+                "inv_sqrt_bc2": "fp32",
+                "eps": "fp32",
+                "weight_decay": "fp32",
+                "eco_ef_gain": "fp32",
+                "eco_ef_cap": "fp32",
+                "base_seed": "i64",
+                "lr_scale_ptr": "*fp32",
+                "step_ptr": "*fp32",
+            },
+            constexprs={
+                "IS_FIRST_STEP": False,
+                "WEIGHT_MODE": 2,
+                "USE_CAUTIOUS": True,
+                "M_STOCHASTIC": False,
+                "USE_L1_LUT": True,
+                "PHILOX_ROUNDS": 7,
+                "LUT_CACHE_MOD": ".ca",
+                "HAS_LR_SCALE": True,
+                "CAPTURED_STEP": True,
+                "COL_TRANSPOSED": False,
+            },
+        )
+        comp_dual = triton.compile(
+            src_dual, target=target, options={"num_warps": 4, "num_stages": 1}
+        )
+        assert comp_dual is not None
+        _assert_zero_spills(comp_dual, f"mxfp8_dual_col_not_transposed@{target}")
+
+
+@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 @pytest.mark.parametrize("m_stochastic", [False, True])
 @pytest.mark.parametrize("target_mode", [0, 1])
 def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_mode: int) -> None:

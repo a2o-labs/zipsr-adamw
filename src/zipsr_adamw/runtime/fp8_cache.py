@@ -31,7 +31,9 @@ Notes (`v0.2.1`):
 from __future__ import annotations
 
 import inspect
+import re
 import warnings
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -57,6 +59,31 @@ from ..kernels.triton_fp8_epilogue import (
 
 _PRECOMPUTED_FP8_CLS_CACHE: dict[type[Any], type[Any]] = {}
 _TE_SUPPORTED_MODES: tuple[str, ...] = ("mxfp8_ue8m0_rowwise", "mxfp8_ue8m0_dual")
+_WARNED_TE_REASONS: set[str] = set()
+_TE_WEIGHT_INDEX_RE = re.compile(r"^weight(\d+)$")
+
+
+def _warn_te_once(reason: str, msg: str) -> None:
+    if reason not in _WARNED_TE_REASONS:
+        _WARNED_TE_REASONS.add(reason)
+        warnings.warn(msg, UserWarning, stacklevel=3)
+
+
+def _weak_or_ref(obj: Any) -> Any:
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return obj
+
+
+def _as_fp8_view(t: Any, fp8_dt: torch.dtype) -> torch.Tensor | None:
+    if not isinstance(t, torch.Tensor) or not t.is_contiguous():
+        return None
+    if t.dtype == fp8_dt:
+        return t
+    if t.dtype == torch.uint8:
+        return t.view(fp8_dt)
+    return None
 
 
 def _require_fp8_dtype() -> torch.dtype:
@@ -81,9 +108,13 @@ class FP8EpilogueTarget:
     amax_buf: torch.Tensor | None = None
     delayed_scale_update: bool = False
     default_scale: float = 1.0
+    te_workspace_key: str = "weight"
+    te_param_attr: str = "weight"
+    col_transposed: bool = True
     _on_fresh: list[Callable[[FP8EpilogueTarget, int], None]] = field(
         default_factory=list, repr=False
     )
+    _te_unswizzle_ws: Any = field(default=None, repr=False)
     _ao_base_cls: type[Any] | None = field(default=None, repr=False)
     _ao_sub_cls: type[Any] | None = field(default=None, repr=False)
     _ao_orig_cls: type[Any] | None = field(default=None, repr=False)
@@ -96,6 +127,7 @@ class FP8EpilogueTarget:
         orig = self._ao_orig_cls
         self._ao_bound_loc = None
         self._ao_orig_cls = None
+        self._te_unswizzle_ws = None
         self._on_fresh.clear()
         if wl is not None:
             if hasattr(wl, "invalidate_zipsr_cache"):
@@ -301,9 +333,10 @@ def _rebind_target_if_assigned(
     reg: dict[int, FP8EpilogueTarget],
     *,
     invalidate_on_change: bool = True,
+    param_attr: str | None = None,
 ) -> bool:
-    """Re-bind `reg[id(module.weight)]` & dynamic-FP8 subclass after `load_state_dict(..., assign=True)` (`RT021-01`)."""
-    w_now = getattr(module, "weight", None)
+    """Re-bind `reg[id(param)]` & dynamic-FP8 subclass after `load_state_dict(..., assign=True)` (`RT021-01`)."""
+    w_now = getattr(module, param_attr or target.te_param_attr, None)
     if isinstance(w_now, torch.Tensor) and w_now is not target.param:
         old_id = id(target.param)
         if reg.get(old_id) is target:
@@ -566,13 +599,52 @@ def _default_torchao_predicate(module: nn.Module) -> bool:
     return type(w_loc).__name__ == "WeightWithDynamicFloat8CastTensor"
 
 
+def _iter_te_weight_specs(mod: nn.Module) -> list[tuple[str, str]]:
+    """Return `(param_attr, ws_key)` specs for supported TE modules; empty when `is_fsdp2=True`."""
+    if getattr(mod, "is_fsdp2", False):
+        return []
+    cls_name = mod.__class__.__name__
+    raw_names = dict.fromkeys((*getattr(mod, "_parameters", {}).keys(), *vars(mod).keys()))
+    indexed: list[tuple[int, str]] = []
+    for name in raw_names:
+        m = _TE_WEIGHT_INDEX_RE.match(name)
+        if m is not None and isinstance(getattr(mod, name, None), torch.Tensor):
+            indexed.append((int(m.group(1)), name))
+    indexed.sort()
+    if cls_name == "LayerNormMLP":
+        return [
+            (k, k)
+            for k in ("fc1_weight", "fc2_weight")
+            if isinstance(getattr(mod, k, None), torch.Tensor)
+        ]
+    if cls_name == "GroupedLinear":
+        if indexed:
+            return [(name, name) for _idx, name in indexed]
+        if isinstance(getattr(mod, "weight", None), torch.Tensor):
+            return [("weight", "weight")]
+        return []
+    ws_map = getattr(mod, "_fp8_workspaces", None)
+    ws_dict = ws_map if isinstance(ws_map, dict) else None
+    has_ws = bool(ws_dict)
+    if isinstance(getattr(mod, "weight", None), torch.Tensor) and (
+        not has_ws or (ws_dict is not None and "weight" in ws_dict)
+    ):
+        return [("weight", "weight")]
+    cands = [
+        k for k in ("fc1_weight", "fc2_weight") if isinstance(getattr(mod, k, None), torch.Tensor)
+    ] + [name for _idx, name in indexed]
+    return [(k, k) for k in cands if (not has_ws or (ws_dict is not None and k in ws_dict))]
+
+
 def _default_te_predicate(module: nn.Module) -> bool:
+    if getattr(module, "is_fsdp2", False):
+        return False
+    if not _iter_te_weight_specs(module):
+        return False
     if hasattr(module, "_fp8_workspaces"):
         return True
     cls_name = module.__class__.__name__
-    return cls_name in ("Linear", "GroupedLinear", "LayerNormLinear", "LayerNormMLP") and hasattr(
-        module, "weight"
-    )
+    return cls_name in ("Linear", "GroupedLinear", "LayerNormLinear", "LayerNormMLP")
 
 
 def _bind_optimizer_fp8_registry(optimizer: Any) -> dict[int, FP8EpilogueTarget]:
@@ -711,39 +783,149 @@ def attach_torchao_fp8_epilogue(
     return FP8EpilogueHandle(optimizer, targets, hook_handles, on_detach=on_detach)
 
 
-def _bind_te_workspace(mod: nn.Module, target: FP8EpilogueTarget) -> bool:
+def _unbind_target(target: FP8EpilogueTarget) -> None:
+    target.row_data = None
+    target.row_scale = None
+    target.col_data = None
+    target.col_scale = None
+    target._te_unswizzle_ws = None
+    target.invalidate()
+
+
+def _unswizzle_te_workspace(t: FP8EpilogueTarget, _step: int) -> None:
+    ws_ref = t._te_unswizzle_ws
+    if ws_ref is None:
+        return
+    ws = ws_ref() if isinstance(ws_ref, weakref.ReferenceType) else ws_ref
+    if ws is not None and bool(getattr(ws, "_with_gemm_swizzled_scales", False)):
+        ws._with_gemm_swizzled_scales = False
+
+
+def _bind_te_workspace(
+    mod: nn.Module,
+    target: FP8EpilogueTarget,
+    *,
+    unswizzle_te_scales: bool = False,
+) -> bool:
+    if getattr(mod, "is_fsdp2", False):
+        _unbind_target(target)
+        _warn_te_once(
+            "is_fsdp2",
+            "TransformerEngine module has is_fsdp2=True; refusing to bind FP8 workspace (fail-closed).",
+        )
+        return False
     ws_map = getattr(mod, "_fp8_workspaces", None)
     if not isinstance(ws_map, dict):
+        _unbind_target(target)
         return False
-    ws = ws_map.get("weight")
+    ws = ws_map.get(target.te_workspace_key)
     if ws is None:
+        _unbind_target(target)
         return False
-    if target.mode == "mxfp8_ue8m0_dual":
-        r_d = getattr(ws, "_rowwise_data", None)
-        r_s = getattr(ws, "_rowwise_scale_inv", None)
-        c_d = getattr(ws, "_columnwise_data", None)
-        c_s = getattr(ws, "_columnwise_scale_inv", None)
-        if r_d is None or r_s is None or c_d is None or c_s is None:
-            return False
-        target.row_data = r_d
-        target.row_scale = r_s
-        target.col_data = c_d
-        target.col_scale = c_s
-        return True
-    if target.mode == "mxfp8_ue8m0_rowwise":
-        r_d = getattr(ws, "_rowwise_data", None)
-        r_s = getattr(ws, "_rowwise_scale_inv", None)
-        if r_d is None or r_s is None:
-            return False
-        target.row_data = r_d
-        target.row_scale = r_s
-        return True
-    d = getattr(ws, "_data", None)
-    s = getattr(ws, "_scale_inv", None)
-    if d is None or s is None:
+    if getattr(getattr(ws, "_quantizer", None), "with_2d_quantization", False):
+        _unbind_target(target)
+        _warn_te_once(
+            "with_2d_quantization",
+            "TransformerEngine workspace uses with_2d_quantization=True; refusing to bind FP8 workspace.",
+        )
         return False
-    target.row_data = d
-    target.row_scale = s
+    is_swizzled = bool(getattr(ws, "_with_gemm_swizzled_scales", False))
+    if is_swizzled and not unswizzle_te_scales:
+        _unbind_target(target)
+        _warn_te_once(
+            "gemm_swizzled_scales",
+            "TransformerEngine workspace has _with_gemm_swizzled_scales=True; refusing to bind linear "
+            "MXFP8 scales (pass unswizzle_te_scales=True to opt in to clearing the preswizzle flag).",
+        )
+        return False
+    fp8_dt = _require_fp8_dtype()
+    shape = tuple(int(d) for d in unwrap_local(target.param).shape)
+    try:
+        validate_fp8_epilogue_shape(target.mode, shape)
+    except ValueError:
+        _unbind_target(target)
+        return False
+    rows, cols = shape
+    had_bound = target.row_data is not None
+    old_ptrs = (
+        target.row_data.data_ptr() if target.row_data is not None else 0,
+        target.row_scale.data_ptr() if target.row_scale is not None else 0,
+        target.col_data.data_ptr() if target.col_data is not None else 0,
+        target.col_scale.data_ptr() if target.col_scale is not None else 0,
+    )
+    if target.mode in ("mxfp8_ue8m0_rowwise", "mxfp8_ue8m0_dual"):
+        r_d = _as_fp8_view(getattr(ws, "_rowwise_data", None), fp8_dt)
+        r_s = getattr(ws, "_rowwise_scale_inv", None)
+        if (
+            r_d is None
+            or r_d.ndim != 2
+            or tuple(int(d) for d in r_d.shape) != (rows, cols)
+            or not isinstance(r_s, torch.Tensor)
+            or r_s.dtype != torch.uint8
+            or r_s.ndim != 2
+            or not r_s.is_contiguous()
+            or int(r_s.shape[0]) < rows
+            or int(r_s.shape[1]) != cols // MXFP8_BLOCK_SIZE
+        ):
+            _unbind_target(target)
+            return False
+        r_s_view = r_s[:rows, :]
+        if target.mode == "mxfp8_ue8m0_rowwise":
+            target.row_data = r_d
+            target.row_scale = r_s_view
+            target.col_data = None
+            target.col_scale = None
+        else:
+            c_d = _as_fp8_view(getattr(ws, "_columnwise_data", None), fp8_dt)
+            c_s = getattr(ws, "_columnwise_scale_inv", None)
+            if (
+                c_d is None
+                or c_d.ndim != 2
+                or not isinstance(c_s, torch.Tensor)
+                or c_s.dtype != torch.uint8
+                or c_s.ndim != 2
+                or not c_s.is_contiguous()
+            ):
+                _unbind_target(target)
+                return False
+            c_d_shape = tuple(int(d) for d in c_d.shape)
+            c_s_rows, c_s_cols = int(c_s.shape[0]), int(c_s.shape[1])
+            col_blocks = rows // MXFP8_BLOCK_SIZE
+            if c_d_shape == (rows, cols) and c_s_rows >= col_blocks and c_s_cols == cols:
+                target.col_transposed = False
+                target.col_data = c_d
+                target.col_scale = c_s[:col_blocks, :]
+            elif c_d_shape == (cols, rows) and (c_s_rows, c_s_cols) == (cols, col_blocks):
+                target.col_transposed = True
+                target.col_data = c_d
+                target.col_scale = c_s
+            else:
+                _unbind_target(target)
+                return False
+            target.row_data = r_d
+            target.row_scale = r_s_view
+    else:
+        d = _as_fp8_view(getattr(ws, "_data", None), fp8_dt)
+        s = getattr(ws, "_scale_inv", None)
+        if d is None or not isinstance(s, torch.Tensor):
+            _unbind_target(target)
+            return False
+        target.row_data = d
+        target.row_scale = s
+    new_ptrs = (
+        target.row_data.data_ptr() if target.row_data is not None else 0,
+        target.row_scale.data_ptr() if target.row_scale is not None else 0,
+        target.col_data.data_ptr() if target.col_data is not None else 0,
+        target.col_scale.data_ptr() if target.col_scale is not None else 0,
+    )
+    if had_bound and new_ptrs != old_ptrs:
+        target.invalidate()
+    if unswizzle_te_scales:
+        target._te_unswizzle_ws = _weak_or_ref(ws)
+        if _unswizzle_te_workspace not in target._on_fresh:
+            target._on_fresh.append(_unswizzle_te_workspace)
+    else:
+        target._te_unswizzle_ws = None
     return True
 
 
@@ -759,6 +941,7 @@ def attach_te_fp8_epilogue(
     mode: str = "mxfp8_ue8m0_dual",
     scale_is_inv: bool = True,
     module_predicate: Callable[[nn.Module], bool] | None = None,
+    unswizzle_te_scales: bool = False,
 ) -> FP8EpilogueHandle:
     """Attach warmup-aware zero-fork `TransformerEngine` MXFP8 workspace cache hooks.
 
@@ -774,45 +957,74 @@ def attach_te_fp8_epilogue(
             f"(got mode={mode!r}; delayed-scale FP8 is rejected to avoid freezing TE amax_history/_scale_inv)."
         )
     pred = module_predicate if module_predicate is not None else _default_te_predicate
-    reg = _bind_optimizer_fp8_registry(optimizer)
 
-    targets: list[FP8EpilogueTarget] = []
-    hook_handles: list[Any] = []
-
+    # Validate all matched module weight specs BEFORE mutating optimizer._fp8_epilogue_targets.
+    matched: list[tuple[nn.Module, list[tuple[str, str, torch.Tensor]]]] = []
     for mod in model.modules():
         if not pred(mod):
             continue
-        w = getattr(mod, "weight", None)
-        if not isinstance(w, torch.Tensor):
+        specs = _iter_te_weight_specs(mod)
+        if not specs:
             continue
-        validate_fp8_epilogue_shape(mode, tuple(int(d) for d in unwrap_local(w).shape))
-        tgt = FP8EpilogueTarget(
-            param=w,
-            mode=mode,
-            scale_is_inv=bool(scale_is_inv),
-            fresh_step=-1,
-            delayed_scale_update=False,
-        )
-        _bind_te_workspace(mod, tgt)
-        reg[id(w)] = tgt
-        targets.append(tgt)
+        mod_entries: list[tuple[str, str, torch.Tensor]] = []
+        for param_attr, ws_key in specs:
+            w = getattr(mod, param_attr, None)
+            if not isinstance(w, torch.Tensor):
+                continue
+            validate_fp8_epilogue_shape(mode, tuple(int(d) for d in unwrap_local(w).shape))
+            mod_entries.append((param_attr, ws_key, w))
+        if mod_entries:
+            matched.append((mod, mod_entries))
+
+    reg = _bind_optimizer_fp8_registry(optimizer)
+    targets: list[FP8EpilogueTarget] = []
+    hook_handles: list[Any] = []
+
+    for mod, mod_entries in matched:
+        mod_targets: list[FP8EpilogueTarget] = []
+        for param_attr, ws_key, w in mod_entries:
+            tgt = FP8EpilogueTarget(
+                param=w,
+                mode=mode,
+                scale_is_inv=bool(scale_is_inv),
+                fresh_step=-1,
+                delayed_scale_update=False,
+                te_workspace_key=ws_key,
+                te_param_attr=param_attr,
+            )
+            _bind_te_workspace(mod, tgt, unswizzle_te_scales=unswizzle_te_scales)
+            reg[id(w)] = tgt
+            targets.append(tgt)
+            mod_targets.append(tgt)
+
+        mod_targets_t = tuple(mod_targets)
 
         def _te_pre_hook(
             m: nn.Module,
             args: tuple[Any, ...],
             kwargs: dict[str, Any],
-            t: FP8EpilogueTarget = tgt,
+            mod_ts: tuple[FP8EpilogueTarget, ...] = mod_targets_t,
             opt: Any = optimizer,
             registry: dict[int, FP8EpilogueTarget] = reg,
+            unswizzle: bool = unswizzle_te_scales,
         ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-            _rebind_target_if_assigned(m, t, registry, invalidate_on_change=True)
-            if t.row_data is None:
-                _bind_te_workspace(m, t)
+            all_bound = True
+            all_fresh = True
+            for t in mod_ts:
+                _rebind_target_if_assigned(
+                    m, t, registry, invalidate_on_change=True, param_attr=t.te_param_attr
+                )
+                ok = _bind_te_workspace(m, t, unswizzle_te_scales=unswizzle)
+                if not ok:
+                    all_bound = False
+                    all_fresh = False
+                    continue
+                cur_step = _current_param_step(opt, t.param)
+                if not (cur_step >= 1 and t.is_fresh(cur_step)):
+                    all_fresh = False
+            if getattr(m, "fuse_wgrad_accumulation", False):
                 return args, kwargs
-            if not _bind_te_workspace(m, t):
-                return args, kwargs
-            cur_step = _current_param_step(opt, t.param)
-            if cur_step >= 1 and t.is_fresh(cur_step):
+            if all_bound and all_fresh:
                 new_kw = dict(kwargs)
                 new_kw["is_first_microbatch"] = False
                 return args, new_kw
@@ -822,21 +1034,28 @@ def attach_te_fp8_epilogue(
             m: nn.Module,
             _args: tuple[Any, ...],
             _output: Any,
-            t: FP8EpilogueTarget = tgt,
+            mod_ts: tuple[FP8EpilogueTarget, ...] = mod_targets_t,
             registry: dict[int, FP8EpilogueTarget] = reg,
+            unswizzle: bool = unswizzle_te_scales,
         ) -> None:
-            _rebind_target_if_assigned(m, t, registry, invalidate_on_change=False)
-            if t.row_data is None:
-                _bind_te_workspace(m, t)
+            for t in mod_ts:
+                _rebind_target_if_assigned(
+                    m, t, registry, invalidate_on_change=False, param_attr=t.te_param_attr
+                )
+                if t.row_data is None:
+                    _bind_te_workspace(m, t, unswizzle_te_scales=unswizzle)
 
         def _te_load_post(
             m: nn.Module,
             _incompatible: Any,
-            t: FP8EpilogueTarget = tgt,
+            mod_ts: tuple[FP8EpilogueTarget, ...] = mod_targets_t,
             registry: dict[int, FP8EpilogueTarget] = reg,
         ) -> None:
-            _rebind_target_if_assigned(m, t, registry, invalidate_on_change=True)
-            t.invalidate()
+            for t in mod_ts:
+                _rebind_target_if_assigned(
+                    m, t, registry, invalidate_on_change=True, param_attr=t.te_param_attr
+                )
+                t.invalidate()
 
         hook_handles.append(mod.register_forward_pre_hook(_te_pre_hook, with_kwargs=True))
         hook_handles.append(mod.register_forward_hook(_te_post_hook))
