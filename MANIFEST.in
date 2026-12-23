@@ -3,6 +3,7 @@ include DCO
 include CITATION.cff
 include llms.txt
 include README.md
+include CHANGELOG.md
 include SECURITY.md
 include CONTRIBUTING.md
 include CODEOWNERS

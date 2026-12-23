@@ -1,0 +1,101 @@
+name: CI (PyTorch Matrix & Nightly)
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: "ci-pytorch-matrix-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  pytorch-matrix:
+    name: matrix (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    continue-on-error: ${{ matrix.allow_fail }}
+    permissions:
+      contents: read
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      HIP_VISIBLE_DEVICES: ""
+      PYTHONHASHSEED: "0"
+      GLOO_SOCKET_IFNAME: "lo"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      TORCH_SHOW_CPP_STACKTRACES: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: py310-torch24
+            python: "3.10"
+            index_url: "https://download.pytorch.org/whl/cpu"
+            torch_spec: "torch==2.4.1+cpu"
+            extra_pip: ""
+            pytest_cmd: "tests/cpu/test_p0_contracts.py tests/cpu/test_golden_checkpoints.py tests/cpu/test_ast_layer_boundaries.py tests/cpu/test_v028_1_2d_devicemesh_cpu.py tests/cpu/test_v028_1_wiring_and_fdp.py"
+            allow_fail: false
+          - name: py311-torch26
+            python: "3.11"
+            index_url: "https://download.pytorch.org/whl/cpu"
+            torch_spec: "torch==2.6.0+cpu"
+            extra_pip: ""
+            pytest_cmd: "tests/cpu/"
+            allow_fail: false
+          - name: py312-latest
+            python: "3.12"
+            index_url: "https://download.pytorch.org/whl/cpu"
+            torch_spec: "torch"
+            extra_pip: ""
+            pytest_cmd: "tests/cpu/"
+            allow_fail: false
+          - name: py314-latest-vllm-compat
+            python: "3.14"
+            index_url: "https://download.pytorch.org/whl/cpu"
+            torch_spec: "torch"
+            extra_pip: "--prerelease=if-necessary-or-explicit"
+            pytest_cmd: "tests/cpu/"
+            allow_fail: true
+          - name: py312-nightly
+            python: "3.12"
+            index_url: "https://download.pytorch.org/whl/nightly/cpu"
+            torch_spec: "torch"
+            extra_pip: "--prerelease=allow"
+            pytest_cmd: "tests/cpu/"
+            allow_fail: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python ${{ matrix.python }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+          cache-suffix: "matrix-${{ matrix.name }}"
+
+      - name: Install PyTorch and dev dependencies
+        env:
+          INDEX_URL: ${{ matrix.index_url }}
+          TORCH_SPEC: ${{ matrix.torch_spec }}
+          EXTRA_PIP: ${{ matrix.extra_pip }}
+        run: |
+          uv venv .venv-mat
+          extra_args=()
+          if [ -n "${EXTRA_PIP}" ]; then
+            read -r -a extra_args <<< "${EXTRA_PIP}"
+          fi
+          uv pip install --python .venv-mat/bin/python "${extra_args[@]}" --index-url "${INDEX_URL}" "${TORCH_SPEC}"
+          uv pip install --python .venv-mat/bin/python "numpy>=1.26" "pytest-rerunfailures>=14.0" "pytest>=8.0" "ruff>=0.6" "mypy>=1.11" "safetensors>=0.4"
+          uv pip install --python .venv-mat/bin/python --no-deps -e .
+
+      - name: Run CPU matrix test suite
+        env:
+          PYTEST_CMD: ${{ matrix.pytest_cmd }}
+        run: .venv-mat/bin/pytest ${PYTEST_CMD} -v --durations=20 --reruns 2 --reruns-delay 1 --only-rerun SIGABRT

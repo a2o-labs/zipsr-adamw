@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to `zipsr-adamw` are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [0.2.8.1] - 2026-12-24
+
+### Added
+- **Wired opt-in `kernel_backend` / `ZIPSR_KERNEL_BACKEND` plugin dispatch** inside `ZipSRAdamW.__init__` and `core/step_dispatch.py` (unset env never scans `entry_points`; P1 instance > P2 strict string `LookupError` > P3 explicit env var), zero-overhead fast path when built-in Triton is selected, cached 0-D device scalar slots (`0`-based pre-step `step_t`, `-1.0` invalid-LR sentinel gated by `supports_negative_lr_skip`), `min_mt` unlocking, cached `_filter_opt_kwargs`, and `adapt_kw_multitensor_backend()` bridge compatible with `ologan-sleek>=0.2.1` (do **not** install unrelated PyPI package `sleek==0.0.1`).
+- **Multi-Tensor `EPILOGUE_DIRTY_XOR_DELTA = 4`** via contiguous static `MultiTensorDeltaBuffers` slab in `kernels/triton_delta_epilogue.py` and unified `(2, N)` counters with prep-kernel reset (`MoE3D` stays fail-closed).
+- **Linux `aarch64` `ZipSR-FDP` safety hardening** (`distributed/iouring_fdp.py`): arch-branched `O_DIRECT` fallback (`x86_64: 0x4000`, `aarch64: 0x10000`, unknown: `None`), little-endian guard, `max(4096, SC_PAGESIZE)` buffer alignment (while preserving `4096 B` `O_DIRECT` file offset/length alignment), and 3-tier weak-memory-order safety (`liburing-ffi.so.2` `LIBURING_2.4+` → `libatomic.so.1` acquire/release → fail-closed `pwrite_odirect`).
+- **One-click `AsyncZipSRCheckpointAdapter(storage_backend="posix"|"iouring_fdp", fdp_kwargs=...)`** with strict 4-key Reader filtering and leak-free `close()` guarantees.
+- **Weekly PyTorch matrix CI** (`.github/workflows/ci-pytorch-matrix.yml`: `py310-torch24`, `py311-torch26`, `py312-latest`, `py314-latest-vllm-compat`, `py312-nightly`), `4`-rank CPU `gloo` `2D DeviceMesh` test, and `test_v028_1_wiring_and_fdp.py`.
+- **`README.md` 30-second conversion overhaul**, `docs/architecture.md`, `docs/related_work.md`, and refreshed single-GPU `verl` GRPO recipe blueprint (`docs/upstream_prs/verl_v1_pr.md`).
+
+### Changed
+- **Core subtraction refactor**: folded duplicate nibble/LUT/reg dequantization in-place inside `_zipsr_adamw_block_step_device` (single `@triton.jit` core invariant preserved), extracted shared launch helpers into `kernels/backend.py`, converged `optim.py` wrappers via `_policy_kw`, moved FP32 foreach bucketing to `core/step_dispatch.py`, and deduplicated `shells.py` prologues/epilogues/op registration.
+
+### Fixed
+- PyTorch `2.4` `DTensor` import fallback in `_dtensor.py::_import_dtensor()` (`torch.distributed.tensor` → `torch.distributed._tensor`).
+- PyTorch `2.6+` `_StridedShard` recognition across `optim.py` and `core/step_dispatch.py` via `_dtensor.is_shard_placement` / `has_non_dim0_shard`.
+- Cleared stale `"reserved; raises NotImplementedError"` comments in `core/kernels/shells.py` and `core/kernels/step_device.py`.
+
+## [0.2.8.post1] - 2026-12-23
+- Fixed vLLM `v0.35.0` & SGLang `v1.0.1` compatibility (`3 BREAKING` + `3 DRIFT`): dict serialization & per-rank payloads, pure-tensor `__zipsr_idx`/`__zipsr_val_*` sparse delta pairs, `ZipSRWeightSync` (`named_tensors`, `begin/end_weight_update`, `PyNcclCommunicator`, `WeightTransferEngine`), `ZipSRSparseWeightPatch`, `AITER`/`EPLB`/`ONLINE_QUANT`/`use_load_plan` guards, `sglang_byte_numel`, and Python `3.14` classifier. See [`RELEASE_NOTES_v0.2.8.post1.md`](RELEASE_NOTES_v0.2.8.post1.md).
+
+## [0.2.8] - 2026-12-22
+- Capturable multi-tensor CUDA Graph fusion (`704 → 2` launches, `2.974×` cold-L2 on RX 7800 XT), opt-in `m_codebook="dyn_signed"`, `EPILOGUE_DIRTY_XOR_DELTA = 4` single-tensor shell, `ZipSRKernelBackend` plugin ABI, and pure-Python Linux `x86_64` `io_uring O_DIRECT` + FDP DCP (`216.982 ms`, `8.617×` vs FP32 POSIX, `9/9` TLC checks). See [`RELEASE_NOTES_v0.2.8.md`](RELEASE_NOTES_v0.2.8.md).
+
+## [0.2.7] - 2026-12-21
+- Released stale gradient refs in `_mt_cache` (`-2.18 GiB` peak alloc @ `1.5B` RX 7800 XT), added zero-`torch` `zipsr-calc rl-fleet`, and extended `ZipSRMonitor` to 16 slots.
+
+## [0.2.6] - 2026-12-20
+- Unified Triton math core (`-52.8%` kernel LOC), curated `14` top-level `__all__` exports, OpenSSF `10/10` SHA-pinned workflows, and LeRobot `safetensors` strict-key resume fix.
+
+## [0.2.5] - 2026-12-19
+- 3-domain real-model benchmarks (`Qwen3.5-4B`, `FLUX.1-schnell` `11.89B`, `LeRobot DiffusionPolicy` `76.07M`), `@ValsAI` hardening, `canonicalize_signed_zero=True` FNV-1a-64, strict `< FP32_MAX` & overflow guards, `preset="moe_agent_posttrain"`, and `16/16` Red-Team P1s closed. See [`RELEASE_NOTES_v0.2.5.md`](RELEASE_NOTES_v0.2.5.md).
+
+## [0.2.4] - 2026-12-18
+- `zipsr-export-delta` CLI (`peft-lora`, `diffusers-lora`, `comfyui-lora`, `bitdelta`, lossless `.zdelta`), zero-VRAM `HostAnchorW0` + `wise_ft_blend`, and `enable_fast_full_ft()`.
+
+## [0.2.3] - 2026-12-17
+- Multimodal/DiT/World Model/VLA support (`ParamOverrideRule`, `unfreeze_module_for_zipsr`, `53` verified modality tokens, `HostEDM2MultiEMA`, fused Triton Target-Encoder EMA, `6` domain presets).
+
+## [0.2.2] - 2026-12-16
+- Productized `emb_state_mode="row_v_int8_m"` (`1.032 B/p`) and `preset="rlvr"` (`85%` GSM8K `dev_100` on `Gemma-4-E2B-it`, `5.52×` smaller opt state). See [`RELEASE_NOTES_v0.2.2.md`](RELEASE_NOTES_v0.2.2.md).
+
+## [0.2.1] - 2026-12-15
+- `Stage 0` decomposition plus single-node/2-rank-certified `M3.1`–`M3.4` preview APIs (MXFP8 epilogue, Async DCP, 4D MoE + HSDP patrol, `ZipSRMonitor` + `triton_moe3d`). See [`RELEASE_NOTES_v0.2.1.md`](RELEASE_NOTES_v0.2.1.md).
+
+## [0.2.0] - 2026-12-14
+- `LayerPagedZipSR` + `ZipSRHostOptimizer` MegaTrain plugin, `ExpertPagedZipSR(page_mode="weights_and_states")`, `zipsr-calc` + static HTML calculator, `zipsr-convert`, `MuonWithZipSRAux` (`int8_block128`), and `ZipSRWeightSync`.

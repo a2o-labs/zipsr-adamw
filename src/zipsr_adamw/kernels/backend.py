@@ -16,14 +16,17 @@
 from __future__ import annotations
 
 import inspect
+import math
 import warnings
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 
 from .._device import is_xpu_bf16_supported
+from .._dtensor import is_dtensor, unwrap_local
 from ..quant import (
+    FP32_MAX,
     NF4_LEVELS_TUPLE,
     build_l1_tables,
     make_codebook_tensor,
@@ -487,3 +490,130 @@ def scan_kernel_spills(compiled: Any) -> tuple[int, list[str]]:
             issues.append("ptx_local_memory_spill")
 
     return n_spills, issues
+
+
+class StepAdvance(NamedTuple):
+    """Result of `advance_step_and_validate_lr` (shared zero-eager launcher helper)."""
+
+    ok: bool
+    use_cap: bool
+    lr_f: float
+    lr_t: torch.Tensor | None
+    step_dev: torch.Tensor | None
+    lr_sc_dev: torch.Tensor | None
+    valid_step_dev: torch.Tensor | None
+    step_int: int
+    is_first: bool
+    inv_bc1: float
+    bc1: float
+    inv_sqrt_bc2: float
+
+
+def advance_step_and_validate_lr(
+    st: dict[str, Any], *, lr: float | torch.Tensor, beta1: float, beta2: float,
+    dev: torch.device, lr_scale: torch.Tensor | None = None, capturable: bool = False,
+    step_t: torch.Tensor | None = None, step_counter: int | None = None,
+    is_first_step: bool | None = None, strict_step_t: bool = False,
+) -> StepAdvance:  # fmt: skip
+    """Validate `lr`/`lr_scale` and advance step counter in capturable or eager mode."""
+    if not isinstance(lr, torch.Tensor):
+        lr_h = float(lr)
+        if not (math.isfinite(lr_h) and 0.0 <= lr_h < FP32_MAX):
+            return StepAdvance(False, bool(capturable), 0.0, None, None, None, None, 0, False, 1.0, 1.0, 1.0)  # fmt: skip
+    use_cap = bool(capturable or step_t is not None or lr_scale is not None or isinstance(lr, torch.Tensor))  # fmt: skip
+    if use_cap:
+        st_step = st.get("step") if step_t is None else step_t
+        if strict_step_t:
+            if not isinstance(st_step, torch.Tensor) or st_step.dtype != torch.float32 or st_step.device != dev or st_step.ndim != 0:  # fmt: skip
+                raise ValueError("Capturable launch requires 0-D float32 step_t on param device.")
+        elif not isinstance(st_step, torch.Tensor):
+            st_step = torch.tensor(float(st_step or 0), dtype=torch.float32, device=dev)
+            if step_t is None:
+                st["step"] = st_step
+        elif st_step.device != dev or st_step.dtype != torch.float32 or st_step.ndim != 0:
+            st_step = st_step.to(device=dev, dtype=torch.float32).reshape(())
+            if step_t is None:
+                st["step"] = st_step
+        lr_t = lr.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(lr, torch.Tensor) else torch.full((), float(lr), dtype=torch.float32, device=dev)  # fmt: skip
+        ok_lr = torch.isfinite(lr_t) & (lr_t >= 0.0) & (lr_t < FP32_MAX)
+        if lr_scale is not None:
+            lrs_d = unwrap_local(lr_scale).to(device=dev, dtype=torch.float32).reshape(())
+            prod = lr_t * lrs_d
+            ok_lr = ok_lr & torch.isfinite(lrs_d) & (lrs_d > 0.0) & (lrs_d < FP32_MAX) & torch.isfinite(prod) & (prod >= 0.0) & (prod.abs() < FP32_MAX)  # fmt: skip
+        else:
+            lrs_d = None
+        st_step.add_(ok_lr.to(dtype=st_step.dtype))
+        return StepAdvance(True, True, 0.0 if isinstance(lr, torch.Tensor) else float(lr), lr_t, st_step, lrs_d, ok_lr, 0, False, 1.0, 1.0, 1.0)  # fmt: skip
+    lr_f = float(lr)
+    prev = (int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st.get("step", 0))) if step_counter is None else (int(step_counter) - 1)  # fmt: skip
+    step_next = prev + 1 if step_counter is None else int(step_counter)
+    st["step"] = step_next
+    bc1 = max(1.0 - (float(beta1) ** step_next), 1e-30)
+    bc2 = max(1.0 - (float(beta2) ** step_next), 1e-30)
+    return StepAdvance(True, False, lr_f, None, None, None, None, step_next, (prev == 0) if is_first_step is None else bool(is_first_step), 1.0 / bc1, bc1, 1.0 / (bc2**0.5))  # fmt: skip
+
+
+def extract_and_validate_4bit_state(
+    st: dict[str, Any], state_format: str, p_plain: torch.Tensor, *,
+    weight_mode: int, alloc_kahan_shape: tuple[int, ...] | None = None,
+    allow_sharded: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:  # fmt: skip
+    """Extract `(m_q, m_scale, v_q, v_scale, kahan)` for packed or subclass state."""
+    from .._dtensor import is_shard_placement
+
+    def _unw(t: torch.Tensor, nm: str) -> torch.Tensor:
+        if not allow_sharded and is_dtensor(t) and any(is_shard_placement(pl) for pl in getattr(t, "placements", ())):  # fmt: skip
+            raise ValueError(f"Sharded DTensor {nm!r} rejected; pass allow_sharded_dtensor=True.")
+        return unwrap_local(t)
+
+    if state_format == "subclass":
+        from ..core.state_subclass import is_zipsr_state_4bit
+
+        m_o, v_o = _unw(st["exp_avg"], "exp_avg"), _unw(st["exp_avg_sq"], "exp_avg_sq")
+        if not is_zipsr_state_4bit(m_o) or not is_zipsr_state_4bit(v_o):
+            raise TypeError("state_format='subclass' requires ZipSRState4Bit for exp_avg and exp_avg_sq")  # fmt: skip
+        m_q, m_sc, v_q, v_sc = m_o.codes, m_o.scale, v_o.codes, v_o.scale
+    else:
+        m_q, m_sc = _unw(st["m_q"], "m_q"), _unw(st["m_scale"], "m_scale")
+        v_q, v_sc = _unw(st["v_q"], "v_q"), _unw(st["v_scale"], "v_scale")
+    k_raw = st.get("kahan_i8")
+    if k_raw is None and int(weight_mode) == WEIGHT_MODE_BF16_INT8_KAHAN and alloc_kahan_shape is not None:  # fmt: skip
+        k_raw = torch.zeros_like(p_plain, dtype=torch.int8) if alloc_kahan_shape == tuple(p_plain.shape) else torch.zeros(alloc_kahan_shape, dtype=torch.int8, device=p_plain.device)  # fmt: skip
+        st["kahan_i8"] = k_raw
+    k_plain = _unw(k_raw, "kahan_i8") if k_raw is not None else None
+    return m_q, m_sc, v_q, v_sc, k_plain
+
+
+def prepare_triton_launch_env(
+    device: torch.device | str, *, kernel_fn: Any, blocks_per_program: int | None = None,
+    use_mt_bpp: bool = False, use_l1_lut: bool = True, m_codebook: str = "nf4",
+    num_warps: int | None = None, num_stages: int | None = None, maxnreg: int | None = None,
+    waves_per_eu: int | None = None, available: bool | None = None,
+    launch_kwargs_fn: Any | None = None, l1_tables_fn: Any | None = None,
+    profile_fn: Any | None = None,
+) -> tuple[BackendProfile, int, bool, str, torch.Tensor, torch.Tensor, dict[str, Any], int]:  # fmt: skip
+    """Resolve profile, L1 tables, launch kwargs, and codebook id for Triton launchers."""
+    prof = resolve_backend_profile(device) if profile_fn is None else profile_fn(device)
+    base_bpp = prof.blocks_per_program_mt if use_mt_bpp else prof.blocks_per_program
+    eff_bpp = base_bpp if blocks_per_program is None else max(1, int(blocks_per_program))
+    eff_lut = bool(use_l1_lut and prof.use_l1_lut)
+    if l1_tables_fn is None or l1_tables_fn is build_zipsr_v3_l1_tables:
+        tbl_f32, tbl_u64 = build_zipsr_v3_l1_tables(device, m_codebook=m_codebook)
+    else:
+        try:
+            _ps = inspect.signature(l1_tables_fn).parameters
+            _takes_cb = "m_codebook" in _ps or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _ps.values())  # fmt: skip
+        except (TypeError, ValueError):
+            _takes_cb = False
+        if _takes_cb:
+            tbl_f32, tbl_u64 = l1_tables_fn(device, m_codebook=m_codebook)
+        elif m_codebook == "nf4":
+            tbl_f32, tbl_u64 = l1_tables_fn(device)
+        else:
+            raise TypeError(f"Custom l1_tables_fn must accept m_codebook for {m_codebook!r}.")
+    lkw = (
+        triton_launch_kwargs(device, num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg, waves_per_eu=waves_per_eu, kernel_fn=kernel_fn, available=available)
+        if (launch_kwargs_fn is None or launch_kwargs_fn is triton_launch_kwargs)
+        else launch_kwargs_fn(device, num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg, waves_per_eu=waves_per_eu, kernel_fn=kernel_fn)
+    )  # fmt: skip
+    return prof, eff_bpp, eff_lut, prof.lut_cache_mod or ".ca", tbl_f32, tbl_u64, lkw, m_codebook_id(m_codebook)  # fmt: skip

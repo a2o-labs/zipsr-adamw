@@ -13,10 +13,13 @@
 # limitations under the License.
 """Pure-Python Linux `io_uring` `O_DIRECT` + NVMe FDP write-stream wrapper.
 
-Zero external C extensions or header dependencies: invokes Linux x86_64 syscalls
-(`425` `io_uring_setup`, `426` `io_uring_enter`, `427` `io_uring_register`) via
-`ctypes` and `mmap`, matching `linux/io_uring.h` (verified against kernel 6.18).
-Gracefully falls back from `io_uring_odirect` -> `pwrite_odirect` -> `pwrite_buffered`.
+Zero external C extensions or header dependencies:
+- On Linux `x86_64`, invokes syscalls `425`/`426`/`427` via `ctypes` and `mmap` (matching
+  `linux/io_uring.h`, verified against kernel 6.18).
+- On Linux `aarch64` (weak memory ordering), enforces a 3-tier safety gradient:
+  Tier 1 `liburing-ffi.so.2` (`LIBURING_2.4+` non-inline FFI symbols),
+  Tier 2 `libatomic.so.1` acquire/release atomics (`__atomic_load_4`/`__atomic_store_4`),
+  Tier 3 fail-closed fallback to `pwrite_odirect` -> `pwrite_buffered`.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ import fcntl
 import mmap
 import os
 import platform
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -38,8 +42,9 @@ from typing import Any
 ODIRECT_ALIGNMENT_BYTES: int = 4096
 DEFAULT_CHUNK_BYTES: int = 4 * 1024 * 1024  # 4 MiB
 _MIN_SQE_WRITE_STREAM_KERNEL: tuple[int, int] = (6, 16)
+_MIN_LIBURING_FFI_VERSION: tuple[int, int] = (2, 4)
 
-# Linux x86_64 io_uring syscall numbers.
+# Linux generic io_uring syscall numbers (identical on x86_64 and aarch64 since 5.1).
 SYS_IO_URING_SETUP: int = 425
 SYS_IO_URING_ENTER: int = 426
 SYS_IO_URING_REGISTER: int = 427
@@ -69,7 +74,47 @@ IORING_OFF_SQES: int = 0x10000000
 IORING_ENTER_GETEVENTS: int = 1
 IORING_FEAT_SINGLE_MMAP: int = 1
 
-_O_DIRECT: int = int(getattr(os, "O_DIRECT", 0o0040000))
+# Arch-specific fallback ONLY when os.O_DIRECT is missing (on arm64, 0x4000 is O_DIRECTORY!).
+_ARCH_O_DIRECT_FALLBACK: dict[str, int] = {
+    "x86_64": 0x4000,
+    "amd64": 0x4000,
+    "aarch64": 0x10000,
+    "arm64": 0x10000,
+}
+
+_LIBURING_FFI_REQUIRED_SYMS: tuple[str, ...] = (
+    "io_uring_queue_init_params",
+    "io_uring_queue_exit",
+    "io_uring_get_sqe",
+    "io_uring_prep_read",
+    "io_uring_prep_write",
+    "io_uring_prep_fsync",
+    "io_uring_sqe_set_data64",
+    "io_uring_submit_and_wait",
+    "io_uring_wait_cqe",
+    "io_uring_peek_cqe",
+    "io_uring_cqe_seen",
+)
+
+
+def resolve_odirect_flag(machine: str | None = None, os_mod: Any = os) -> int | None:
+    """Resolve `O_DIRECT` safely across `x86_64` (`0x4000`) and `aarch64` (`0x10000`)."""
+    val = getattr(os_mod, "O_DIRECT", None)
+    if val is not None:
+        return int(val)
+    arch = (platform.machine() if machine is None else str(machine)).lower()
+    return _ARCH_O_DIRECT_FALLBACK.get(arch)
+
+
+def get_system_page_alignment() -> int:
+    """Return `max(4096, SC_PAGESIZE)` to honor 64 KiB pages on GH200/GB200 ARM64 hosts."""
+    try:
+        return max(ODIRECT_ALIGNMENT_BYTES, int(os.sysconf("SC_PAGESIZE")))
+    except (AttributeError, OSError, ValueError):
+        return ODIRECT_ALIGNMENT_BYTES
+
+
+_O_DIRECT: int | None = resolve_odirect_flag()
 
 
 class FDPStreamClass(IntEnum):
@@ -182,12 +227,17 @@ def is_page_aligned(
 
 
 class AlignedBuffer:
-    """4096-byte aligned anonymous `mmap` scratch buffer with safe deterministic cleanup."""
+    """Page-aligned (`max(4096, SC_PAGESIZE)`) anonymous `mmap` scratch buffer."""
 
-    def __init__(self, size: int) -> None:
+    def __init__(self, size: int, *, align: int | None = None) -> None:
         if size <= 0:
             raise ValueError(f"AlignedBuffer size must be > 0, got {size}")
-        self.size: int = align_up(size, ODIRECT_ALIGNMENT_BYTES)
+        self.alignment: int = (
+            get_system_page_alignment()
+            if align is None
+            else max(ODIRECT_ALIGNMENT_BYTES, int(align))
+        )
+        self.size: int = align_up(size, self.alignment)
         self._mm: mmap.mmap | None = mmap.mmap(
             -1,
             self.size,
@@ -327,8 +377,310 @@ def _load_libc() -> Any:
     return libc
 
 
-def _is_supported_linux_x86_64() -> bool:
-    return platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
+def _is_supported_linux_x86_64(machine: str | None = None, byteorder: str | None = None) -> bool:
+    arch = (platform.machine() if machine is None else str(machine)).lower()
+    bo = sys.byteorder if byteorder is None else str(byteorder)
+    return platform.system() == "Linux" and bo == "little" and arch in ("x86_64", "amd64")
+
+
+def _is_supported_linux_arm64(machine: str | None = None, byteorder: str | None = None) -> bool:
+    arch = (platform.machine() if machine is None else str(machine)).lower()
+    bo = sys.byteorder if byteorder is None else str(byteorder)
+    return platform.system() == "Linux" and bo == "little" and arch in ("aarch64", "arm64")
+
+
+_SYM_ATOMIC_LOAD_4 = "__atomic_load_4"
+_SYM_ATOMIC_STORE_4 = "__atomic_store_4"
+
+
+class _Arm64AtomicBarrier:
+    """Tier-2 acquire/release barrier via `libatomic.so.1` (fail-closed if unavailable)."""
+
+    def __init__(
+        self,
+        *,
+        libatomic_loader: Any = ctypes.CDLL,
+        libc_loader: Any = None,
+    ) -> None:
+        del libc_loader
+        self.kind: str = ""
+        self._atomic_load_4: Any = None
+        self._atomic_store_4: Any = None
+        try:
+            liba = libatomic_loader("libatomic.so.1")
+            ld_fn = getattr(liba, _SYM_ATOMIC_LOAD_4)
+            st_fn = getattr(liba, _SYM_ATOMIC_STORE_4)
+            ld_fn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            ld_fn.restype = ctypes.c_uint32
+            st_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
+            st_fn.restype = None
+            self._atomic_load_4 = ld_fn
+            self._atomic_store_4 = st_fn
+            self.kind = "libatomic"
+        except Exception as exc:
+            raise OSError(
+                errno.ENOSYS,
+                f"aarch64_requires_liburing_ffi_or_libatomic_fallback_pwrite_odirect: {exc}",
+            ) from exc
+
+    def load_acquire_u32(self, addr: int) -> int:
+        if self._atomic_load_4 is not None:
+            return int(self._atomic_load_4(ctypes.c_void_p(addr), 2))  # __ATOMIC_ACQUIRE = 2
+        raise RuntimeError("_Arm64AtomicBarrier is closed.")
+
+    def store_release_u32(self, addr: int, val: int) -> None:
+        uval = int(val) & 0xFFFFFFFF
+        if self._atomic_store_4 is not None:
+            self._atomic_store_4(
+                ctypes.c_void_p(addr), ctypes.c_uint32(uval), 3
+            )  # __ATOMIC_RELEASE = 3
+            return
+        raise RuntimeError("_Arm64AtomicBarrier is closed.")
+
+    def close(self) -> None:
+        self._atomic_load_4 = None
+        self._atomic_store_4 = None
+
+
+def _load_liburing_ffi(loader: Any = ctypes.CDLL) -> Any | None:
+    """Load `liburing-ffi.so.2` (`LIBURING_2.4+`); never `liburing.so.2` (lacks non-inline FFI)."""
+    try:
+        lib = loader("liburing-ffi.so.2")
+    except OSError:
+        return None
+    for sym in _LIBURING_FFI_REQUIRED_SYMS:
+        if not hasattr(lib, sym):
+            return None
+    maj_fn = getattr(lib, "io_uring_major_version", None)
+    min_fn = getattr(lib, "io_uring_minor_version", None)
+    if callable(maj_fn) and callable(min_fn):
+        try:
+            ver = (int(maj_fn()), int(min_fn()))
+            if ver < _MIN_LIBURING_FFI_VERSION:
+                return None
+        except Exception:
+            return None
+    return lib
+
+
+class LibUringRing:
+    """Tier-1 ARM64/x86_64 ring backed by `liburing-ffi.so.2` (`LIBURING_2.4+` C11 barriers)."""
+
+    def __init__(
+        self,
+        entries: int = 64,
+        *,
+        allow_sqe_write_stream: bool = True,
+        _lib: Any | None = None,
+    ) -> None:
+        if entries < 1 or (entries & (entries - 1)) != 0:
+            raise ValueError(f"entries must be a positive power of 2, got {entries}")
+        lib = _load_liburing_ffi() if _lib is None else _lib
+        if lib is None:
+            raise OSError(errno.ENOSYS, "liburing-ffi.so.2 (>=2.4) unavailable")
+        self._lib = lib
+        self._closed = True
+        self.barrier_kind: str = "liburing_ffi"
+        self._kver = _parse_kernel_major_minor(platform.release())
+        self.allow_sqe_write_stream = bool(
+            allow_sqe_write_stream and self._kver >= _MIN_SQE_WRITE_STREAM_KERNEL
+        )
+        # Linux struct io_uring is 216 B on 64-bit platforms; 256 B gives safe alignment headroom.
+        self._ring_mem = (ctypes.c_uint64 * 32)()
+        self._ring_ptr = ctypes.c_void_p(ctypes.addressof(self._ring_mem))
+        params = IoUringParams()
+        self._configure_signatures()
+        rc = int(
+            lib.io_uring_queue_init_params(
+                ctypes.c_uint(entries), self._ring_ptr, ctypes.byref(params)
+            )
+        )
+        if rc < 0:
+            raise OSError(-rc, f"io_uring_queue_init_params failed: {os.strerror(-rc)}")
+        self._closed = False
+        self.sq_entries: int = int(params.sq_entries)
+
+    def _configure_signatures(self) -> None:
+        lib = self._lib
+        lib.io_uring_queue_init_params.argtypes = [
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(IoUringParams),
+        ]
+        lib.io_uring_queue_init_params.restype = ctypes.c_int
+        lib.io_uring_queue_exit.argtypes = [ctypes.c_void_p]
+        lib.io_uring_queue_exit.restype = None
+        lib.io_uring_get_sqe.argtypes = [ctypes.c_void_p]
+        lib.io_uring_get_sqe.restype = ctypes.c_void_p
+        lib.io_uring_prep_read.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_uint64,
+        ]
+        lib.io_uring_prep_read.restype = None
+        lib.io_uring_prep_write.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_uint64,
+        ]
+        lib.io_uring_prep_write.restype = None
+        lib.io_uring_prep_fsync.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint]
+        lib.io_uring_prep_fsync.restype = None
+        lib.io_uring_sqe_set_data64.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.io_uring_sqe_set_data64.restype = None
+        lib.io_uring_submit_and_wait.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        lib.io_uring_submit_and_wait.restype = ctypes.c_int
+        lib.io_uring_wait_cqe.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        lib.io_uring_wait_cqe.restype = ctypes.c_int
+        lib.io_uring_peek_cqe.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        lib.io_uring_peek_cqe.restype = ctypes.c_int
+        lib.io_uring_cqe_seen.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.io_uring_cqe_seen.restype = None
+
+    def _submit_wave(self, wave_len: int) -> None:
+        submitted = 0
+        while submitted < wave_len:
+            rc = int(self._lib.io_uring_submit_and_wait(self._ring_ptr, wave_len))
+            if rc < 0:
+                if -rc == errno.EINTR:
+                    continue
+                self.close()
+                raise OSError(-rc, f"io_uring_submit_and_wait failed: {os.strerror(-rc)}")
+            if rc == 0:
+                self.close()
+                raise OSError(
+                    errno.EIO,
+                    f"io_uring_submit_and_wait stalled ({submitted}/{wave_len})",
+                )
+            submitted += rc
+
+    def _reap_n(self, count: int) -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        cqe_ptr = ctypes.c_void_p()
+        while len(out) < count:
+            rc = int(self._lib.io_uring_wait_cqe(self._ring_ptr, ctypes.byref(cqe_ptr)))
+            if rc < 0:
+                if -rc == errno.EINTR:
+                    continue
+                self.close()
+                raise OSError(-rc, f"io_uring_wait_cqe failed: {os.strerror(-rc)}")
+            if not cqe_ptr.value:
+                self.close()
+                raise OSError(errno.EIO, "io_uring_wait_cqe returned NULL CQE pointer")
+            cqe = IoUringCqe.from_address(int(cqe_ptr.value))
+            out.append((int(cqe.user_data), int(cqe.res)))
+            self._lib.io_uring_cqe_seen(self._ring_ptr, cqe_ptr)
+        return out
+
+    def submit_batch_rw(
+        self,
+        ops: list[tuple[int, int, int, int, int, int]],
+        *,
+        stats: IOStats | None = None,
+        require_aligned_resubmit: bool = False,
+        align: int = ODIRECT_ALIGNMENT_BYTES,
+    ) -> list[int]:
+        if self._closed:
+            raise RuntimeError("LibUringRing is closed.")
+        if not ops:
+            return []
+        results = [0] * len(ops)
+        pending = [
+            (i, op, fd, off, addr, length, ws)
+            for i, (op, fd, off, addr, length, ws) in enumerate(ops)
+        ]
+        while pending:
+            wave = pending[: self.sq_entries]
+            pending = pending[self.sq_entries :]
+            for seq, (_, op, fd, off, addr, length, ws) in enumerate(wave):
+                sqe_ptr = self._lib.io_uring_get_sqe(self._ring_ptr)
+                if not sqe_ptr:
+                    raise OSError(errno.EBUSY, "io_uring_get_sqe returned NULL")
+                if op == IORING_OP_READ:
+                    self._lib.io_uring_prep_read(sqe_ptr, fd, ctypes.c_void_p(addr), length, off)
+                elif op == IORING_OP_WRITE:
+                    self._lib.io_uring_prep_write(sqe_ptr, fd, ctypes.c_void_p(addr), length, off)
+                    if self.allow_sqe_write_stream and ws > 0:
+                        ctypes.cast(sqe_ptr, ctypes.POINTER(IoUringSqe)).contents.write_stream = (
+                            int(ws) & 0xFF
+                        )
+                else:
+                    raise ValueError(f"Unsupported opcode for submit_batch_rw: {op}")
+                self._lib.io_uring_sqe_set_data64(sqe_ptr, seq)
+                if stats is not None:
+                    stats.sqe_count += 1
+                    if op == IORING_OP_WRITE and self.allow_sqe_write_stream and ws > 0:
+                        stats.sqe_write_stream_applied += 1
+            self._submit_wave(len(wave))
+            for user_data, res in self._reap_n(len(wave)):
+                orig_idx, op, fd, off, addr, length, ws = wave[user_data]
+                if res < 0:
+                    if stats is not None:
+                        stats.cqe_errors += 1
+                    self.close()
+                    raise OSError(-res, f"io_uring op={op} failed: {os.strerror(-res)}")
+                results[orig_idx] += res
+                if res == 0 and length > 0:
+                    if stats is not None:
+                        stats.cqe_errors += 1
+                    self.close()
+                    raise OSError(errno.EIO, f"io_uring unexpected 0-byte transfer (len={length})")
+                if res < length:
+                    nxt_off, nxt_addr, nxt_len = off + res, addr + res, length - res
+                    if require_aligned_resubmit and not is_page_aligned(
+                        nxt_addr, nxt_len, nxt_off, align
+                    ):
+                        if stats is not None:
+                            stats.cqe_errors += 1
+                        self.close()
+                        raise OSError(
+                            errno.EINVAL,
+                            f"unaligned O_DIRECT short transfer (res={res}, len={length}, off={off})",
+                        )
+                    pending.append((orig_idx, op, fd, nxt_off, nxt_addr, nxt_len, ws))
+        return results
+
+    def submit_fsync(self, fd: int, *, stats: IOStats | None = None) -> float:
+        if self._closed:
+            raise RuntimeError("LibUringRing is closed.")
+        t0 = time.perf_counter()
+        sqe_ptr = self._lib.io_uring_get_sqe(self._ring_ptr)
+        if not sqe_ptr:
+            self.close()
+            raise OSError(errno.EBUSY, "io_uring_get_sqe returned NULL")
+        self._lib.io_uring_prep_fsync(sqe_ptr, fd, 0)
+        self._lib.io_uring_sqe_set_data64(sqe_ptr, 0)
+        if stats is not None:
+            stats.sqe_count += 1
+        self._submit_wave(1)
+        (_, res) = self._reap_n(1)[0]
+        if res < 0:
+            if stats is not None:
+                stats.cqe_errors += 1
+            raise OSError(-res, f"io_uring fsync failed: {os.strerror(-res)}")
+        return (time.perf_counter() - t0) * 1000.0
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._lib.io_uring_queue_exit(self._ring_ptr)
+
+    def __enter__(self) -> LibUringRing:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def apply_fd_write_life_hint(fd: int, stream_class: FDPStreamClass) -> bool:
@@ -360,9 +712,10 @@ def open_stream_file(
     mode = 0o600
     used_odirect = False
     fd = -1
-    if use_odirect and hasattr(os, "O_DIRECT"):
+    od_flag = resolve_odirect_flag()
+    if use_odirect and od_flag is not None:
         try:
-            fd = os.open(str(path), flags | _O_DIRECT, mode)
+            fd = os.open(str(path), flags | od_flag, mode)
             used_odirect = True
         except OSError as exc:
             if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
@@ -394,11 +747,30 @@ def fsync_dir(path: str | Path) -> float:
 class IoUringRing:
     """Minimal pure-Python Linux `io_uring` ring supporting READ, WRITE, and FSYNC."""
 
-    def __init__(self, entries: int = 64, *, allow_sqe_write_stream: bool = True) -> None:
-        if not _is_supported_linux_x86_64():
-            raise OSError(errno.ENOSYS, "Pure-Python io_uring requires Linux x86_64")
+    def __init__(
+        self,
+        entries: int = 64,
+        *,
+        allow_sqe_write_stream: bool = True,
+        barrier: _Arm64AtomicBarrier | None = None,
+        _skip_arch_check: bool = False,
+    ) -> None:
+        if not _skip_arch_check:
+            if _is_supported_linux_arm64():
+                if barrier is None:
+                    raise OSError(
+                        errno.ENOSYS,
+                        "aarch64 IoUringRing requires explicit Tier-2 barrier (use open_io_uring_ring)",
+                    )
+            elif not _is_supported_linux_x86_64():
+                raise OSError(
+                    errno.ENOSYS,
+                    "Pure-Python io_uring requires little-endian Linux x86_64 or aarch64",
+                )
         if entries < 1 or (entries & (entries - 1)) != 0:
             raise ValueError(f"entries must be a positive power of 2, got {entries}")
+        self._barrier = barrier
+        self.barrier_kind: str = barrier.kind if barrier is not None else "tso_x86_64"
         self._libc = _load_libc()
         self._closed = False
         self._kver = _parse_kernel_major_minor(platform.release())
@@ -532,22 +904,35 @@ class IoUringRing:
             sqe.write_stream = int(write_stream) & 0xFF
         arr_addr = self._sq_base + self.params.sq_off.array + idx * 4
         ctypes.c_uint32.from_address(arr_addr).value = idx
-        tail_cell.value = (tail + 1) & 0xFFFFFFFF
+        next_tail = (tail + 1) & 0xFFFFFFFF
+        if self._barrier is not None:
+            self._barrier.store_release_u32(self._sq_base + self.params.sq_off.tail, next_tail)
+        else:
+            tail_cell.value = next_tail
 
     def _reap_n(self, count: int) -> list[tuple[int, int]]:
-        head_cell = ctypes.c_uint32.from_address(self._cq_base + self.params.cq_off.head)
-        tail_cell = ctypes.c_uint32.from_address(self._cq_base + self.params.cq_off.tail)
+        head_addr = self._cq_base + self.params.cq_off.head
+        tail_addr = self._cq_base + self.params.cq_off.tail
+        head_cell = ctypes.c_uint32.from_address(head_addr)
+        tail_cell = ctypes.c_uint32.from_address(tail_addr)
         out: list[tuple[int, int]] = []
         while len(out) < count:
             head = head_cell.value
-            tail = tail_cell.value
+            tail = (
+                self._barrier.load_acquire_u32(tail_addr)
+                if self._barrier is not None
+                else tail_cell.value
+            )
             while head != tail and len(out) < count:
                 cqe_idx = head & self._cq_mask
                 cqe_addr = self._cq_base + self.params.cq_off.cqes + cqe_idx * 16
                 cqe = IoUringCqe.from_address(cqe_addr)
                 out.append((int(cqe.user_data), int(cqe.res)))
                 head = (head + 1) & 0xFFFFFFFF
-            head_cell.value = head
+            if self._barrier is not None:
+                self._barrier.store_release_u32(head_addr, head)
+            else:
+                head_cell.value = head
             if len(out) < count:
                 self._enter(0, count - len(out), IORING_ENTER_GETEVENTS)
         return out
@@ -648,6 +1033,9 @@ class IoUringRing:
             fd = self.ring_fd
             self.ring_fd = -1
             os.close(fd)
+        if self._barrier is not None:
+            bar, self._barrier = self._barrier, None
+            bar.close()
 
     def __enter__(self) -> IoUringRing:
         return self
@@ -660,6 +1048,43 @@ class IoUringRing:
             self.close()
         except Exception:
             pass
+
+
+def open_io_uring_ring(
+    entries: int = 64,
+    *,
+    allow_sqe_write_stream: bool = True,
+    _machine: str | None = None,
+    _byteorder: str | None = None,
+    _liburing_loader: Any = ctypes.CDLL,
+    _libatomic_loader: Any = ctypes.CDLL,
+    _libc_loader: Any = _load_libc,
+) -> IoUringRing | LibUringRing:
+    """Open the safest `io_uring` ring for host arch (ARM64 3-tier safety gradient)."""
+    bo = sys.byteorder if _byteorder is None else str(_byteorder)
+    if bo != "little":
+        raise OSError(errno.ENOSYS, f"big_endian_unsupported: byteorder={bo}")
+    if _is_supported_linux_arm64(machine=_machine, byteorder=bo):
+        lib = _load_liburing_ffi(loader=_liburing_loader)
+        if lib is not None:
+            return LibUringRing(
+                entries=entries, allow_sqe_write_stream=allow_sqe_write_stream, _lib=lib
+            )
+        bar = _Arm64AtomicBarrier(libatomic_loader=_libatomic_loader, libc_loader=_libc_loader)
+        try:
+            return IoUringRing(
+                entries=entries,
+                allow_sqe_write_stream=allow_sqe_write_stream,
+                barrier=bar,
+                _skip_arch_check=True,
+            )
+        except Exception:
+            bar.close()
+            raise
+    if _is_supported_linux_x86_64(machine=_machine, byteorder=bo):
+        return IoUringRing(entries=entries, allow_sqe_write_stream=allow_sqe_write_stream)
+    arch = platform.machine() if _machine is None else str(_machine)
+    raise OSError(errno.ENOSYS, f"unsupported_arch: {platform.system()}/{arch}")
 
 
 def probe_iouring_fdp_capabilities(
@@ -678,26 +1103,32 @@ def probe_iouring_fdp_capabilities(
     odirect_ok = False
     rw_hint_ok = False
     sqe_ws_ok = False
+    page_align = get_system_page_alignment()
 
-    ring: IoUringRing | None = None
-    if _is_supported_linux_x86_64():
+    ring: IoUringRing | LibUringRing | None = None
+    if sys.byteorder != "little":
+        notes.append(f"big_endian_unsupported: {sys.byteorder}")
+    elif _is_supported_linux_x86_64() or _is_supported_linux_arm64():
         try:
-            ring = IoUringRing(
+            ring = open_io_uring_ring(
                 entries=8,
                 allow_sqe_write_stream=(kver >= _MIN_SQE_WRITE_STREAM_KERNEL),
             )
             setup_ok = True
+            if _is_supported_linux_arm64():
+                notes.append(f"aarch64_barrier:{getattr(ring, 'barrier_kind', 'unknown')}")
         except OSError as exc:
             notes.append(f"io_uring_setup_failed: {exc}")
     else:
         notes.append(f"unsupported_arch: {sys_name}/{machine}")
 
+    od_flag = resolve_odirect_flag()
     probe_dir = Path(target_dir) if target_dir is not None else Path(tempfile.gettempdir())
     if read_only:
         try:
             sample = next((p for p in sorted(probe_dir.iterdir()) if p.is_file()), None)
-            if sample is not None and hasattr(os, "O_DIRECT"):
-                rfd = os.open(str(sample), os.O_RDONLY | _O_DIRECT)
+            if sample is not None and od_flag is not None:
+                rfd = os.open(str(sample), os.O_RDONLY | od_flag)
                 os.close(rfd)
                 odirect_ok = True
             else:
@@ -745,8 +1176,8 @@ def probe_iouring_fdp_capabilities(
         if kver < _MIN_SQE_WRITE_STREAM_KERNEL:
             notes.append("sqe_write_stream_requires_linux_6_16")
         elif ring is not None and odirect_ok:
-            buf = AlignedBuffer(ODIRECT_ALIGNMENT_BYTES)
-            buf.zero_range(0, ODIRECT_ALIGNMENT_BYTES)
+            buf = AlignedBuffer(page_align, align=page_align)
+            buf.zero_range(0, page_align)
             try:
                 ring.submit_batch_rw(
                     [
@@ -755,7 +1186,7 @@ def probe_iouring_fdp_capabilities(
                             fd,
                             0,
                             buf.addr,
-                            ODIRECT_ALIGNMENT_BYTES,
+                            page_align,
                             int(FDPStreamClass.HOT_WEIGHTS),
                         )
                     ],
@@ -806,19 +1237,23 @@ def write_aligned_buffer(
     nbytes: int,
     *,
     stream_class: FDPStreamClass,
-    ring: IoUringRing | None,
+    ring: IoUringRing | LibUringRing | None,
     use_odirect: bool,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     stats: IOStats | None = None,
 ) -> int:
     """Write `nbytes` from aligned `buf` starting at `file_offset` via io_uring or pwrite."""
+    if nbytes < 0 or nbytes > buf.size:
+        raise ValueError(f"write_aligned_buffer out of bounds: nbytes={nbytes} cap={buf.size}")
     if nbytes == 0:
         return 0
-    if use_odirect and not is_page_aligned(buf.addr, nbytes, file_offset):
+    io_align = ODIRECT_ALIGNMENT_BYTES
+    if use_odirect and not is_page_aligned(buf.addr, nbytes, file_offset, io_align):
         raise ValueError(
-            f"O_DIRECT write requires 4KB alignment: addr={buf.addr:#x} len={nbytes} off={file_offset}"
+            f"O_DIRECT write requires {io_align}B alignment: "
+            f"addr={buf.addr:#x} len={nbytes} off={file_offset}"
         )
-    eff_chunk = max(ODIRECT_ALIGNMENT_BYTES, align_up(chunk_bytes, ODIRECT_ALIGNMENT_BYTES))
+    eff_chunk = max(io_align, align_up(chunk_bytes, io_align))
     ws_id = int(stream_class)
     if ring is not None and use_odirect:
         ops: list[tuple[int, int, int, int, int, int]] = []
@@ -836,20 +1271,21 @@ def write_aligned_buffer(
         return written
 
     # Fallback: chunked os.pwrite (still honors O_DIRECT when fd was opened with it).
-    mv = buf.memoryview()
-    pos = 0
-    while pos < nbytes:
-        sz = min(eff_chunk, nbytes - pos)
-        if stats is not None:
-            stats.bytes_submitted += sz
-        w = os.pwrite(fd, mv[pos : pos + sz], file_offset + pos)
-        if w <= 0:
-            raise OSError(errno.EIO, f"pwrite returned {w} at off={file_offset + pos}")
-        pos += w
-        if stats is not None:
-            stats.bytes_written_aligned += w
-            stats.add_stream_bytes(stream_class, w)
-    return pos
+    with buf.memoryview() as mv:
+        pos = 0
+        while pos < nbytes:
+            sz = min(eff_chunk, nbytes - pos)
+            if stats is not None:
+                stats.bytes_submitted += sz
+            with mv[pos : pos + sz] as sub:
+                w = os.pwrite(fd, sub, file_offset + pos)
+            if w <= 0:
+                raise OSError(errno.EIO, f"pwrite returned {w} at off={file_offset + pos}")
+            pos += w
+            if stats is not None:
+                stats.bytes_written_aligned += w
+                stats.add_stream_bytes(stream_class, w)
+        return pos
 
 
 def read_aligned_buffer(
@@ -858,19 +1294,23 @@ def read_aligned_buffer(
     file_offset: int,
     nbytes: int,
     *,
-    ring: IoUringRing | None,
+    ring: IoUringRing | LibUringRing | None,
     use_odirect: bool,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     stats: IOStats | None = None,
 ) -> int:
     """Read `nbytes` into aligned `buf` starting at `file_offset` via io_uring or pread."""
+    if nbytes < 0 or nbytes > buf.size:
+        raise ValueError(f"read_aligned_buffer out of bounds: nbytes={nbytes} cap={buf.size}")
     if nbytes == 0:
         return 0
-    if use_odirect and not is_page_aligned(buf.addr, nbytes, file_offset):
+    io_align = ODIRECT_ALIGNMENT_BYTES
+    if use_odirect and not is_page_aligned(buf.addr, nbytes, file_offset, io_align):
         raise ValueError(
-            f"O_DIRECT read requires 4KB alignment: addr={buf.addr:#x} len={nbytes} off={file_offset}"
+            f"O_DIRECT read requires {io_align}B alignment: "
+            f"addr={buf.addr:#x} len={nbytes} off={file_offset}"
         )
-    eff_chunk = max(ODIRECT_ALIGNMENT_BYTES, align_up(chunk_bytes, ODIRECT_ALIGNMENT_BYTES))
+    eff_chunk = max(io_align, align_up(chunk_bytes, io_align))
     if ring is not None and use_odirect:
         ops: list[tuple[int, int, int, int, int, int]] = []
         pos = 0
@@ -919,6 +1359,7 @@ __all__ = [
     "IoUringParams",
     "IoUringRing",
     "IoUringSqe",
+    "LibUringRing",
     "ODIRECT_ALIGNMENT_BYTES",
     "RWH_WRITE_LIFE_EXTREME",
     "RWH_WRITE_LIFE_LONG",
@@ -934,9 +1375,12 @@ __all__ = [
     "apply_fd_write_life_hint",
     "fsync_dir",
     "fsync_fd",
+    "get_system_page_alignment",
     "is_page_aligned",
+    "open_io_uring_ring",
     "open_stream_file",
     "probe_iouring_fdp_capabilities",
     "read_aligned_buffer",
+    "resolve_odirect_flag",
     "write_aligned_buffer",
 ]

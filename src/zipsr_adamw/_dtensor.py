@@ -30,6 +30,28 @@ def is_dtensor(t: Any) -> bool:
     return hasattr(t, "device_mesh") and hasattr(t, "placements")
 
 
+def _import_dtensor() -> Any:
+    """Import `DTensor` supporting both PyTorch 2.6+ (`tensor`) and 2.4 (`_tensor`)."""
+    try:
+        from torch.distributed.tensor import DTensor
+
+        return DTensor
+    except ImportError:
+        from torch.distributed._tensor import DTensor as _LegacyDTensor
+
+        return _LegacyDTensor
+
+
+def is_shard_placement(pl: Any) -> bool:
+    """Return True for PyTorch `Shard` or `_StridedShard` placements."""
+    return type(pl).__name__ in ("Shard", "_StridedShard")
+
+
+def has_non_dim0_shard(placements: Any) -> bool:
+    """Return True if any shard placement splits a dimension other than `0`."""
+    return any(is_shard_placement(pl) and int(pl.dim) != 0 for pl in placements)
+
+
 def unwrap_local(t: torch.Tensor) -> torch.Tensor:
     """Return the rank-local tensor backing `t` (or `t` itself for plain tensors)."""
     if hasattr(t, "to_local"):
@@ -67,7 +89,7 @@ def wrap_like_dtensor(
     """Wrap `local` as a `DTensor` matching `template`'s mesh/placements when applicable."""
     if not is_dtensor(template):
         return local
-    from torch.distributed.tensor import DTensor
+    DTensor = _import_dtensor()
 
     if shape is None:
         g_shape = torch.Size(template.shape)
@@ -100,7 +122,7 @@ def as_cpu_mirror_dtensor(t: torch.Tensor) -> torch.Tensor:
     local_cpu = unwrap_local(t).detach()
     if local_cpu.device.type != "cpu":
         local_cpu = local_cpu.cpu()
-    from torch.distributed.tensor import DTensor
+    DTensor = _import_dtensor()
 
     return DTensor.from_local(
         local_cpu,

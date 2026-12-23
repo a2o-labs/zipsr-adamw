@@ -91,11 +91,11 @@ def _install_fake_sglang_bucket(
 
 
 def test_version_and_python314_classifier() -> None:
-    assert zipsr_adamw.__version__ == "0.2.8.post1"
+    assert zipsr_adamw.__version__ == "0.2.8.1"
     assert len(zipsr_adamw.__all__) == 14
     pyproj = Path(__file__).resolve().parents[2] / "pyproject.toml"
     txt = pyproj.read_text(encoding="utf-8")
-    assert 'version = "0.2.8.post1"' in txt
+    assert 'version = "0.2.8.1"' in txt
     assert '"Programming Language :: Python :: 3.14"' in txt
 
 

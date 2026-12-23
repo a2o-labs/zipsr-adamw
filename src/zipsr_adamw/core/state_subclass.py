@@ -626,6 +626,53 @@ def _op_slice(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
     return return_and_correct_aliasing(func, args, kwargs, out)
 
 
+def _split_by_ranges(
+    x: ZipSRState4Bit, types: Any, dim: int, ranges: list[tuple[int, int]]
+) -> tuple[torch.Tensor, ...]:
+    if dim != 0:
+        sizes = [en - st for st, en in ranges]
+        return tuple(torch.split(x.dequantize(), sizes, dim=dim))
+    return tuple(_op_slice(aten.slice.Tensor, types, (x, dim, st, en, 1), {}) for st, en in ranges)
+
+
+def _op_split(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[torch.Tensor, ...]:
+    del func
+    x: ZipSRState4Bit = args[0]
+    split_size = int(args[1])
+    dim = int(args[2]) if len(args) > 2 else int(kwargs.get("dim", 0))
+    if dim < 0:
+        dim += len(x._shape)
+    dim_sz = x._shape[dim]
+    if split_size <= 0:
+        raise ValueError(f"split_size must be > 0, got {split_size}")
+    if dim_sz == 0:
+        return (x.clone(),)
+    ranges = [(st, min(st + split_size, dim_sz)) for st in range(0, dim_sz, split_size)]
+    return _split_by_ranges(x, types, dim, ranges)
+
+
+def _op_split_with_sizes(
+    func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[torch.Tensor, ...]:
+    del func
+    x: ZipSRState4Bit = args[0]
+    split_sizes = [int(s) for s in args[1]]
+    dim = int(args[2]) if len(args) > 2 else int(kwargs.get("dim", 0))
+    if dim < 0:
+        dim += len(x._shape)
+    dim_sz = x._shape[dim]
+    if any(s < 0 for s in split_sizes) or sum(split_sizes) != dim_sz:
+        raise ValueError(f"split_sizes {split_sizes} invalid for dim={dim} size={dim_sz}")
+    ranges: list[tuple[int, int]] = []
+    pos = 0
+    for s in split_sizes:
+        ranges.append((pos, pos + s))
+        pos += s
+    return _split_by_ranges(x, types, dim, ranges)
+
+
 def _op_c10d_forward(
     func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> ZipSRState4Bit:
@@ -723,6 +770,8 @@ def _register_builtin_ops() -> None:
     ZipSRState4Bit.register_aten(aten.equal.default)(_op_equal)
     ZipSRState4Bit.register_aten(aten.is_pinned.default)(_op_is_pinned)
     ZipSRState4Bit.register_aten(aten.slice.Tensor)(_op_slice)
+    ZipSRState4Bit.register_aten(aten.split.Tensor)(_op_split)
+    ZipSRState4Bit.register_aten(aten.split_with_sizes.default)(_op_split_with_sizes)
     ZipSRState4Bit.register_aten(aten.constant_pad_nd.default)(_op_constant_pad_nd)
 
     try:
@@ -759,10 +808,11 @@ def wrap_local_state_for_dtensor(
     placements = getattr(ref_param, "placements", None)
     if mesh is None or placements is None:
         return local_state
-    try:
-        from torch.distributed.tensor import DTensor
-    except ImportError:
-        from torch.distributed._tensor import DTensor
+    from .._dtensor import _import_dtensor
+
+    DTensor = _import_dtensor()
+    if DTensor is None:
+        raise ImportError("torch.distributed.tensor.DTensor is unavailable.")
     out = DTensor.from_local(
         local_tensor=local_state,
         device_mesh=mesh,

@@ -52,12 +52,12 @@ from .backend import (
     WEIGHT_MODE_BF16_INT8_KAHAN,
     WEIGHT_MODE_BF16_SR_NOECO,
     build_zipsr_v3_l1_tables,
-    m_codebook_id,
+    prepare_triton_launch_env,
     resolve_backend_profile,
     triton,
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
-)
+)  # fmt: skip
 from .philox_sr import _philox4x32_scalar_hi
 
 _WARNED_MOE3D_CPU_FALLBACK: bool = False
@@ -207,16 +207,19 @@ def launch_zipsr_moe3d_step(
 
     blocks_per_expert = (expert_numel + ADAMW4BIT_BLOCK_SIZE - 1) // ADAMW4BIT_BLOCK_SIZE
     prof = resolve_backend_profile(dev)
-    bpp = int(blocks_per_program if blocks_per_program is not None else prof.blocks_per_program)
-    eff_lut = bool(use_l1_lut and prof.use_l1_lut)
-    lut_mod = prof.lut_cache_mod if eff_lut else ""
     dummies = _get_moe3d_dummy_tensors(dev)
-    m_cb_id = m_codebook_id(m_codebook)
-    packed_tbl, sqrt_pair_u64 = (
-        build_zipsr_v3_l1_tables(dev, m_codebook=m_codebook)
-        if eff_lut
-        else (dummies["dummy_f32"], dummies["dummy_u64"])
-    )
+    _p, bpp, eff_lut, _cm, _tbl_f, _tbl_u, lkwargs, m_cb_id = prepare_triton_launch_env(
+        dev, kernel_fn=zipsr_adamw_4bit_moe3d_v3_kernel, blocks_per_program=blocks_per_program,
+        use_l1_lut=use_l1_lut, m_codebook=m_codebook,
+        num_warps=prof.num_warps if num_warps is None else num_warps,
+        num_stages=prof.num_stages if num_stages is None else num_stages,
+        maxnreg=maxnreg, waves_per_eu=prof.waves_per_eu if waves_per_eu is None else waves_per_eu,
+        available=TRITON_ZIPSR_AVAILABLE,
+        launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
+        profile_fn=resolve_backend_profile,
+    )  # fmt: skip
+    lut_mod = _p.lut_cache_mod if eff_lut else ""
+    packed_tbl, sqrt_pair_u64 = (_tbl_f, _tbl_u) if eff_lut else (dummies["dummy_f32"], dummies["dummy_u64"])  # fmt: skip
     n_slots = (
         num_experts
         if use_captured
@@ -275,14 +278,6 @@ def launch_zipsr_moe3d_step(
         has_monitor = False
         mon_row_arg, mon_cnt_arg = dummies["dummy_f32"], dummies["dummy_f32"]
 
-    lkwargs = triton_launch_kwargs(
-        dev,
-        num_warps=prof.num_warps if num_warps is None else num_warps,
-        num_stages=prof.num_stages if num_stages is None else num_stages,
-        maxnreg=maxnreg,
-        waves_per_eu=prof.waves_per_eu if waves_per_eu is None else waves_per_eu,
-        kernel_fn=zipsr_adamw_4bit_moe3d_v3_kernel,
-    )
     if use_captured:
         assert lr_t is not None
         eff_maxnreg = int(lkwargs["maxnreg"]) if "maxnreg" in lkwargs else -1
@@ -338,19 +333,9 @@ def launch_zipsr_moe3d_step(
 
 
 __all__ = [
-    "DEFAULT_BLOCKS_PER_PROGRAM",
-    "WEIGHT_MODE_BF16_INT8_KAHAN",
-    "WEIGHT_MODE_BF16_SR_NOECO",
-    "_MOE3D_CUSTOM_OP_MODE",
-    "_philox4x32_scalar_hi",
-    "_step_moe3d_captured_impl",
-    "_step_moe3d_cpu_ref_capturable",
-    "derive_expert_seed",
-    "detect_active_expert_mask",
-    "init_moe3d_expert_state",
-    "launch_zipsr_moe3d_step",
-    "moe_expert_state_geometry",
-    "step_moe3d_cpu_ref",
-    "view_moe_experts_2d",
-    "zipsr_adamw_4bit_moe3d_v3_kernel",
-]
+    "DEFAULT_BLOCKS_PER_PROGRAM", "WEIGHT_MODE_BF16_INT8_KAHAN", "WEIGHT_MODE_BF16_SR_NOECO",
+    "_MOE3D_CUSTOM_OP_MODE", "_philox4x32_scalar_hi", "_step_moe3d_captured_impl",
+    "_step_moe3d_cpu_ref_capturable", "derive_expert_seed", "detect_active_expert_mask",
+    "init_moe3d_expert_state", "launch_zipsr_moe3d_step", "moe_expert_state_geometry",
+    "step_moe3d_cpu_ref", "view_moe_experts_2d", "zipsr_adamw_4bit_moe3d_v3_kernel",
+]  # fmt: skip

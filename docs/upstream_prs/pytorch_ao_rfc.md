@@ -101,7 +101,7 @@ Caveats:
 
 ## v0.2.7 Root-Cause Addendum (2026-12-23)
 
-All three open caveats noted in the A100 head-to-head section above have now been root-caused (with the peak-allocation bug fixed in `v0.2.7` on `RX 7800 XT ROCm 6.4`, `torchao 0.16.0`; A100 `1.5B/3.5B` re-measurement remains queued):
+All three open caveats noted in the A100 head-to-head section above have now been root-caused (with the peak-allocation bug fixed in `v0.2.7` on `RX 7800 XT ROCm 6.4`, `torchao 0.16.0`; post-fix `v0.2.7` A100 isolated microbench re-measurements measuring peak allocated VRAM after the `_mt_cache` leak fix — distinct from the pre-fix table above — are tracked in `pytorch/ao#5261`: `1.5B` `8.146` vs `6.678 GiB` / `6.49×`, `3.5B` `18.449` vs `16.247 GiB` / `3.29×`, plus `OLMoE-1B-7B` `33.51` resident / `26.81 GiB` expert-paged — keeping the `2.24×` in-loop measurement as the conservative headline):
 
 1. **Peak allocation (`+0.6–3.3 GiB` at `1.5B/3.5B`) — real `_mt_cache` bug fixed**:
    - `build_or_get_mt_bucket` in `src/zipsr_adamw/core/step_dispatch.py` kept `bucket["entries"][i]["g"] = it["g_local"]` inside `optimizer._mt_cache` across steps even after `opt.zero_grad(set_to_none=True)`.

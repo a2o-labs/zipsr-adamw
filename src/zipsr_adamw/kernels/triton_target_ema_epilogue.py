@@ -19,17 +19,13 @@ All GPU step math delegates to `core/kernels/shells.py::zipsr_single_shell_kerne
 
 from __future__ import annotations
 
-import math
 import warnings
 from typing import Any
 
 import torch
 
 from .._device import is_triton_device
-from .._dtensor import unwrap_local
-from ..core.kernels.shells import (
-    check_epilogue_supported,
-)
+from ..core.kernels.shells import check_epilogue_supported
 from ..core.kernels.shells import (
     zipsr_single_shell_kernel as zipsr_adamw_4bit_target_ema_v3_kernel,
 )
@@ -39,7 +35,10 @@ from ..quant import ADAMW4BIT_BLOCK_SIZE, bf16_half_ulp_f32, fp32_to_bf16_sr_u16
 from ..seed import to_signed_i64
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,
+    advance_step_and_validate_lr,
     build_zipsr_v3_l1_tables,
+    extract_and_validate_4bit_state,
+    prepare_triton_launch_env,
     resolve_backend_profile,
     triton,
     triton_launch_kwargs,
@@ -306,108 +305,34 @@ def launch_zipsr_target_ema_step(
         )  # fmt: skip
         return "cpu_ref_target_ema", tk_out
 
-    if state_format == "subclass":
-        from ..core.step_dispatch import is_zipsr_state_4bit
-
-        m_obj = unwrap_local(st["exp_avg"])
-        v_obj = unwrap_local(st["exp_avg_sq"])
-        if not is_zipsr_state_4bit(m_obj) or not is_zipsr_state_4bit(v_obj):
-            raise TypeError(
-                "state_format='subclass' requires ZipSRState4Bit for exp_avg and exp_avg_sq"
-            )
-        m_q, m_scale, v_q, v_scale = m_obj.codes, m_obj.scale, v_obj.codes, v_obj.scale
-    else:
-        m_q, m_scale = unwrap_local(st["m_q"]), unwrap_local(st["m_scale"])
-        v_q, v_scale = unwrap_local(st["v_q"]), unwrap_local(st["v_scale"])
-
-    kahan_raw = st.get("kahan_i8")
-    if int(weight_mode) == 2 and kahan_raw is None:
-        kahan_raw = torch.zeros_like(p_local, dtype=torch.int8)
-        st["kahan_i8"] = kahan_raw
-    kahan_ptr = unwrap_local(kahan_raw) if kahan_raw is not None else p_local
+    m_q, m_scale, v_q, v_scale, k_raw = extract_and_validate_4bit_state(
+        st, state_format, p_local, weight_mode=weight_mode, alloc_kahan_shape=tuple(p_local.shape)
+    )
+    kahan_ptr = k_raw if k_raw is not None else p_local
     tk_ptr = tgt_kahan if tgt_kahan is not None else p_local
-
     has_lr_scale = lr_scale is not None
     has_lr_ptr = isinstance(lr, torch.Tensor)
-    if not has_lr_ptr:
-        lr_host_val = float(lr)
-        if not (math.isfinite(lr_host_val) and 0.0 <= lr_host_val < _FLT_MAX_F32):
-            return "skipped_invalid_lr", tgt_kahan
-    use_captured = bool(capturable or has_lr_scale or has_lr_ptr or tau_is_tensor)
+    sa = advance_step_and_validate_lr(
+        st, lr=lr, beta1=beta1, beta2=beta2, dev=dev, lr_scale=lr_scale,
+        capturable=bool(capturable or tau_is_tensor),
+    )  # fmt: skip
+    if not sa.ok:
+        return "skipped_invalid_lr", tgt_kahan
+    use_captured = sa.use_cap
     if use_captured:
-        prev_raw = st["step"]
-        step_t = (
-            prev_raw.to(device=dev, dtype=torch.float32).reshape(())
-            if isinstance(prev_raw, torch.Tensor)
-            else torch.tensor(float(prev_raw), dtype=torch.float32, device=dev)
-        )
-        st["step"] = step_t
-        if has_lr_scale:
-            assert lr_scale is not None
-            ls_f = lr_scale.to(device=dev, dtype=torch.float32).reshape(())
-            valid_inc = torch.isfinite(ls_f) & (ls_f > 0.0) & (ls_f < _FLT_MAX_F32)
-            if has_lr_ptr:
-                assert isinstance(lr, torch.Tensor)
-                lr_f_t = lr.to(device=dev, dtype=torch.float32).reshape(())
-                lr_prod = lr_f_t * ls_f
-                valid_inc = (
-                    valid_inc & torch.isfinite(lr_f_t) & (lr_f_t >= 0.0)
-                    & (lr_f_t.abs() < _FLT_MAX_F32) & torch.isfinite(lr_prod)
-                    & (lr_prod >= 0.0) & (lr_prod.abs() < _FLT_MAX_F32)
-                )  # fmt: skip
-            else:
-                lr_prod = float(lr) * ls_f
-                valid_inc = (
-                    valid_inc & torch.isfinite(lr_prod) & (lr_prod >= 0.0)
-                    & (lr_prod.abs() < _FLT_MAX_F32)
-                )  # fmt: skip
-            step_t.add_(valid_inc.to(dtype=torch.float32))
-        elif has_lr_ptr:
-            assert isinstance(lr, torch.Tensor)
-            lr_f_t = lr.to(device=dev, dtype=torch.float32).reshape(())
-            step_t.add_(
-                (torch.isfinite(lr_f_t) & (lr_f_t >= 0.0) & (lr_f_t.abs() < _FLT_MAX_F32)).to(
-                    dtype=torch.float32
-                )
-            )
-        else:
-            step_t.add_(1.0)
-        tau_t = (
-            tau.to(device=dev, dtype=torch.float32).reshape(())
-            if isinstance(tau, torch.Tensor)
-            else torch.tensor(float(tau), dtype=torch.float32, device=dev)
-        )
-        lr_val = 0.0 if has_lr_ptr else float(lr)
-        lr_ptr_arg = (
-            lr.to(device=dev, dtype=torch.float32).reshape(())
-            if isinstance(lr, torch.Tensor)
-            else p_local
-        )
-        step_next, inv_bc1, bc1, inv_sqrt_bc2 = 1, 1.0, 1.0, 1.0
-        is_first_step, tau_val = False, 0.0
+        tau_t = tau.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(tau, torch.Tensor) else torch.tensor(float(tau), dtype=torch.float32, device=dev)  # fmt: skip
+        lr_val, lr_ptr_arg = (0.0 if has_lr_ptr else float(lr)), (sa.lr_t if has_lr_ptr else p_local)  # fmt: skip
+        step_t, step_next, inv_bc1, bc1, inv_sqrt_bc2, is_first_step, tau_val = sa.step_dev, 1, 1.0, 1.0, 1.0, False, 0.0  # fmt: skip
     else:
-        prev_step = (
-            int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
-        )
-        step_next = prev_step + 1
-        st["step"] = step_next
-        bc1 = 1.0 - (float(beta1) ** step_next)
-        bc2 = 1.0 - (float(beta2) ** step_next)
-        inv_bc1 = 1.0 / max(bc1, 1e-30)
-        inv_sqrt_bc2 = 1.0 / (max(bc2, 1e-30) ** 0.5)
-        is_first_step, step_t, tau_t = prev_step == 0, p_local, p_local
-        lr_val, lr_ptr_arg, tau_val = float(lr), p_local, float(tau)
-
-    prof = resolve_backend_profile(dev)
-    bpp = prof.blocks_per_program if blocks_per_program is None else max(1, int(blocks_per_program))
-    eff_l1 = bool(use_l1_lut and prof.use_l1_lut)
-    tbl_f32, tbl_u64 = build_zipsr_v3_l1_tables(dev)
-    lk = triton_launch_kwargs(
-        dev,
-        num_warps=num_warps,
-        num_stages=num_stages,
-        kernel_fn=zipsr_adamw_4bit_target_ema_v3_kernel,
-    )
+        step_t, step_next, inv_bc1, bc1, inv_sqrt_bc2, is_first_step = p_local, sa.step_int, sa.inv_bc1, sa.bc1, sa.inv_sqrt_bc2, sa.is_first  # fmt: skip
+        tau_t, lr_val, lr_ptr_arg, tau_val = p_local, sa.lr_f, p_local, float(tau)
+    prof, bpp, eff_l1, _cm, tbl_f32, tbl_u64, lk, _cb = prepare_triton_launch_env(
+        dev, kernel_fn=zipsr_adamw_4bit_target_ema_v3_kernel,
+        blocks_per_program=blocks_per_program, use_l1_lut=use_l1_lut,
+        num_warps=num_warps, num_stages=num_stages, available=TRITON_ZIPSR_AVAILABLE,
+        launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
+        profile_fn=resolve_backend_profile,
+    )  # fmt: skip
     lr_scale_ptr = lr_scale if has_lr_scale else p_local
     zipsr_adamw_4bit_target_ema_v3_kernel[(triton.cdiv(p_local.numel() // block_size, bpp),)](
         p_local, g_local, m_q, m_scale, v_q, v_scale, kahan_ptr,

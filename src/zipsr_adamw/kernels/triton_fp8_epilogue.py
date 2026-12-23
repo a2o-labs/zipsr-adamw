@@ -19,7 +19,6 @@ All GPU step math delegates to `core/kernels/shells.py` (`zipsr_single_shell_ker
 
 from __future__ import annotations
 
-import math
 import warnings
 from typing import Any
 
@@ -42,11 +41,14 @@ from ..core.kernels.step_device import (
     _f32_to_e8m0_rceil_triton,
 )
 from ..core.step_cpu import step_quant_cpu_or_eager
-from ..quant import ADAMW4BIT_BLOCK_SIZE, FP32_MAX
+from ..quant import ADAMW4BIT_BLOCK_SIZE
 from ..seed import to_signed_i64
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,
+    advance_step_and_validate_lr,
     build_zipsr_v3_l1_tables,
+    extract_and_validate_4bit_state,
+    prepare_triton_launch_env,
     resolve_backend_profile,
     triton,
     triton_launch_kwargs,
@@ -386,77 +388,34 @@ def launch_zipsr_fp8_epilogue_step(
         )  # fmt: skip
         return "cpu_ref_fp8_epilogue"
 
-    from .._dtensor import unwrap_local
-
-    if state_format == "subclass":
-        from ..core.step_dispatch import is_zipsr_state_4bit
-
-        m_obj = unwrap_local(st["exp_avg"])
-        v_obj = unwrap_local(st["exp_avg_sq"])
-        if not is_zipsr_state_4bit(m_obj) or not is_zipsr_state_4bit(v_obj):
-            raise TypeError(
-                "state_format='subclass' requires ZipSRState4Bit for exp_avg and exp_avg_sq"
-            )
-        m_q, m_scale, v_q, v_scale = m_obj.codes, m_obj.scale, v_obj.codes, v_obj.scale
-    else:
-        m_q, m_scale = unwrap_local(st["m_q"]), unwrap_local(st["m_scale"])
-        v_q, v_scale = unwrap_local(st["v_q"]), unwrap_local(st["v_scale"])
-    kahan_raw = st.get("kahan_i8")
-    if int(weight_mode) == 2 and kahan_raw is None:
-        kahan_raw = torch.zeros_like(p_local, dtype=torch.int8)
-        st["kahan_i8"] = kahan_raw
-    kahan_ptr = unwrap_local(kahan_raw) if kahan_raw is not None else p_local
-
+    m_q, m_scale, v_q, v_scale, k_raw = extract_and_validate_4bit_state(
+        st, state_format, p_local, weight_mode=weight_mode, alloc_kahan_shape=tuple(p_local.shape)
+    )
+    kahan_ptr = k_raw if k_raw is not None else p_local
     has_lr_scale = lr_scale is not None
-    lr_val_f = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
-    if not (math.isfinite(lr_val_f) and 0.0 <= lr_val_f < FP32_MAX):
+    sa = advance_step_and_validate_lr(
+        st, lr=lr, beta1=beta1, beta2=beta2, dev=dev, lr_scale=lr_scale, capturable=False
+    )
+    if not sa.ok:
         return "skipped_invalid_lr"
-    valid_step_dev: torch.Tensor | None = None
-    if has_lr_scale:
-        assert lr_scale is not None
-        prev_raw = st["step"]
-        step_t = (
-            prev_raw.to(device=dev, dtype=torch.float32).reshape(())
-            if isinstance(prev_raw, torch.Tensor)
-            else torch.tensor(float(prev_raw), dtype=torch.float32, device=dev)
-        )
-        st["step"] = step_t
-        ls_f = lr_scale.to(device=dev, dtype=torch.float32).reshape(())
-        lr_prod = ls_f * lr_val_f
-        valid_step_dev = (
-            torch.isfinite(ls_f) & (ls_f > 0.0) & (ls_f < FP32_MAX)
-            & torch.isfinite(lr_prod) & (lr_prod >= 0.0) & (lr_prod.abs() < FP32_MAX)
-        )  # fmt: skip
-        step_t.add_(valid_step_dev.to(dtype=torch.float32))
-        step_next, inv_bc1, bc1, inv_sqrt_bc2 = 1, 1.0, 1.0, 1.0
-        is_first_step, step_ptr, captured_step = False, step_t, True
-    else:
-        prev_step = (
-            int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
-        )
-        step_next = prev_step + 1
-        st["step"] = step_next
-        bc1 = 1.0 - (float(beta1) ** step_next)
-        bc2 = 1.0 - (float(beta2) ** step_next)
-        inv_bc1 = 1.0 / max(bc1, 1e-30)
-        inv_sqrt_bc2 = 1.0 / (max(bc2, 1e-30) ** 0.5)
-        is_first_step, step_ptr, captured_step = prev_step == 0, p_local, False
-
-    prof = resolve_backend_profile(dev)
-    bpp = prof.blocks_per_program if blocks_per_program is None else max(1, int(blocks_per_program))
-    eff_l1 = bool(use_l1_lut and prof.use_l1_lut)
-    tbl_f32, tbl_u64 = build_zipsr_v3_l1_tables(dev)
+    lr_val_f = sa.lr_f if not sa.use_cap else float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)  # fmt: skip
+    valid_step_dev = sa.valid_step_dev if has_lr_scale else None
+    step_next, inv_bc1, bc1, inv_sqrt_bc2 = (1, 1.0, 1.0, 1.0) if sa.use_cap else (sa.step_int, sa.inv_bc1, sa.bc1, sa.inv_sqrt_bc2)  # fmt: skip
+    is_first_step, step_ptr, captured_step = (False, sa.step_dev, True) if sa.use_cap else (sa.is_first, p_local, False)  # fmt: skip
+    prof, bpp, eff_l1, _cm, tbl_f32, tbl_u64, lk, _cb = prepare_triton_launch_env(
+        dev,
+        kernel_fn=zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel if mode == "mxfp8_ue8m0_dual" else zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
+        blocks_per_program=blocks_per_program, use_l1_lut=use_l1_lut,
+        num_warps=(4 if (mode == "mxfp8_ue8m0_dual" and num_warps is None) else num_warps),
+        num_stages=num_stages, available=TRITON_ZIPSR_AVAILABLE,
+        launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
+        profile_fn=resolve_backend_profile,
+    )  # fmt: skip
     n_rows = int(p_local.shape[0]) if p_local.ndim >= 2 else 1
     n_cols = int(p_local.shape[1]) if p_local.ndim >= 2 else int(p_local.numel())
     lr_scale_ptr = lr_scale if has_lr_scale else p_local
 
     if mode == "mxfp8_ue8m0_dual":
-        lk = triton_launch_kwargs(
-            dev,
-            num_warps=4 if num_warps is None else num_warps,
-            num_stages=num_stages,
-            kernel_fn=zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
-        )
         zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel[(n_rows // 32, n_cols // 128)](
             p_local, g_local, m_q, m_scale, v_q, v_scale, kahan_ptr,
             row_data, row_scale, col_data, col_scale, tbl_f32, tbl_u64,
@@ -484,12 +443,6 @@ def launch_zipsr_fp8_epilogue_step(
     else:
         amax_i32_view = p_local
 
-    lk = triton_launch_kwargs(
-        dev,
-        num_warps=num_warps,
-        num_stages=num_stages,
-        kernel_fn=zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
-    )
     zipsr_adamw_4bit_fp8_epilogue_v3_kernel[(triton.cdiv(p_local.numel() // 128, bpp),)](
         p_local, g_local, m_q, m_scale, v_q, v_scale, kahan_ptr,
         tbl_f32, tbl_u64, p_local.numel(), lr_val_f, p_local, step_ptr, lr_scale_ptr,

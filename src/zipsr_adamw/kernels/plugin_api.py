@@ -13,11 +13,12 @@
 # limitations under the License.
 """Thin opt-in `ZipSRKernelBackend` resolver ABI & lazy `entry_points` loader (`v0.2.8 B3`).
 
-Callers opt in via `resolve_kernel_backend(...)`; `ZipSRAdamW` keeps `optim.py` untouched (`<1050` LOC).
+External backend discovery is strictly opt-in via explicit `kernel_backend=...` or `ZIPSR_KERNEL_BACKEND`.
 """
 
 from __future__ import annotations
 
+import functools
 import importlib.metadata
 import inspect
 import os
@@ -142,6 +143,7 @@ class TritonZipSRKernelBackend:
 
 _REGISTERED_BACKENDS: dict[str, ZipSRKernelBackend] = {}
 _DISCOVERED_EP_BACKENDS: dict[str, ZipSRKernelBackend] = {}
+_BACKEND_DISTS: dict[str, str] = {"triton": "zipsr-adamw"}
 _ENTRY_POINTS_SCANNED: bool = False
 _DISCOVERY_LOCK = threading.Lock()
 _BUILTIN_TRITON = TritonZipSRKernelBackend()
@@ -154,14 +156,25 @@ def register_kernel_backend(backend: ZipSRKernelBackend, *, replace: bool = True
     if not name or name == "none" or (name in _REGISTERED_BACKENDS and not replace):
         raise ValueError(f"Invalid or duplicate kernel backend name: {backend.name!r}")
     _REGISTERED_BACKENDS[name] = backend
+    _BACKEND_DISTS[name] = getattr(type(backend), "__module__", "registered")
 
 
 def unregister_kernel_backend(name: str) -> bool:
-    return _REGISTERED_BACKENDS.pop(str(name), None) is not None
+    key = str(name)
+    if key != "triton":
+        _BACKEND_DISTS.pop(key, None)
+    return _REGISTERED_BACKENDS.pop(key, None) is not None
+
+
+def get_kernel_backend_dist(name: str) -> str:
+    return _BACKEND_DISTS.get(str(name), "unknown")
 
 
 def reset_kernel_backend_discovery() -> None:
     global _ENTRY_POINTS_SCANNED
+    for nm in list(_DISCOVERED_EP_BACKENDS):
+        if nm not in _REGISTERED_BACKENDS:
+            _BACKEND_DISTS.pop(nm, None)
     _DISCOVERED_EP_BACKENDS.clear()
     _ENTRY_POINTS_SCANNED = False
 
@@ -184,19 +197,228 @@ def discover_kernel_backends(*, force_rescan: bool = False) -> list[ZipSRKernelB
                     if not isinstance(cand, ZipSRKernelBackend):
                         raise TypeError(f"Entry point {ep.name!r} did not yield a ZipSRKernelBackend.")  # fmt: skip
                     _DISCOVERED_EP_BACKENDS[str(cand.name)] = cand
+                    ep_dist = getattr(ep, "dist", None)
+                    _BACKEND_DISTS[str(cand.name)] = str(getattr(ep_dist, "name", None) or getattr(ep, "name", "entry_point"))  # fmt: skip
                 except Exception as exc:
                     warnings.warn(f"Ignoring broken ZipSR kernel backend entry point {getattr(ep, 'name', '?')!r}: {exc}", UserWarning, stacklevel=2)  # fmt: skip
         merged = {_BUILTIN_TRITON.name: _BUILTIN_TRITON, **_DISCOVERED_EP_BACKENDS, **_REGISTERED_BACKENDS}  # fmt: skip
     return sorted(merged.values(), key=lambda b: (-int(b.priority), str(b.name)))
 
 
+def has_external_kernel_backends() -> bool:
+    """Return True iff any non-builtin backend is registered or discovered via entry points."""
+    if _REGISTERED_BACKENDS or _DISCOVERED_EP_BACKENDS:
+        return True
+    return any(bk.name != _BUILTIN_TRITON.name for bk in discover_kernel_backends())
+
+
+@functools.lru_cache(maxsize=64)
+def _opt_kw_drop_mask(bk_cls: Any, method_name: str) -> frozenset[str]:
+    fn = getattr(bk_cls, method_name, None)
+    if fn is None:
+        return frozenset()
+    ps = inspect.signature(fn).parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values()):
+        return frozenset()
+    return frozenset(k for k in ("use_cautious", "m_nf4_sr") if k not in ps)
+
+
+def filter_opt_kwargs(bk: Any, method_name: str, kw: dict[str, Any]) -> dict[str, Any]:
+    """Drop optional `use_cautious`/`m_nf4_sr` kwargs absent from a plugin method signature."""
+    bk_cls: Any = type(bk)
+    if getattr(bk_cls, method_name, None) is not None:
+        drop = _opt_kw_drop_mask(bk_cls, method_name)
+    else:
+        fn = getattr(bk, method_name, None)
+        if fn is None:
+            return kw
+        ps = inspect.signature(fn).parameters
+        has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
+        drop = frozenset() if has_vk else frozenset(k for k in ("use_cautious", "m_nf4_sr") if k not in ps)  # fmt: skip
+    return kw if not drop else {k: v for k, v in kw.items() if k not in drop}
+
+
+class _KwMultiTensorBridge:
+    """Compat bridge adapting kw-unpacked `prepare_multi(m_qs=...)` plugins (e.g. `ologan-sleek>=0.2.1`)."""
+
+    _is_kw_mt_bridge: bool = True
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.name: str = str(inner.name)
+        self.priority: int = int(inner.priority)
+        self.min_mt: int = max(1, int(getattr(inner, "min_mt", 1)))
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+    def supports(self, **kw: Any) -> bool:
+        return _call_supports(self._inner, kw)
+
+    def step_single(self, **kw: Any) -> None:
+        self._inner.step_single(**filter_opt_kwargs(self._inner, "step_single", kw))
+
+    def _check_not_capturing(self, dev: torch.device, msg: str) -> None:
+        if dev.type == "cuda" and torch.cuda.is_available():
+            try:
+                capturing = bool(torch.cuda.is_current_stream_capturing())
+            except Exception as exc:
+                warnings.warn(
+                    f"CUDA Graph capture probe failed ({type(exc).__name__}: {exc}); assuming eager.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                capturing = False
+            if capturing:
+                raise RuntimeError(msg)
+
+    def _call_inner_prepare(
+        self,
+        params: list[torch.Tensor],
+        states: list[dict[str, torch.Tensor]],
+        grads: list[torch.Tensor] | None,
+        param_ids: list[int],
+    ) -> Any:
+        if params:
+            self._check_not_capturing(
+                params[0].device,
+                "Plugin MT prepare_multi missed during CUDA Graph capture; run an eager warmup step first.",
+            )
+        eff_grads = [torch.empty_like(p) for p in params] if grads is None else grads
+        return self._inner.prepare_multi(
+            params=params,
+            grads=eff_grads,
+            m_qs=[s["m_q"] for s in states],
+            v_qs=[s["v_q"] for s in states],
+            m_scales=[s["m_scale"] for s in states],
+            v_scales=[s["v_scale"] for s in states],
+            param_ids=param_ids,
+        )
+
+    def prepare_multi(
+        self,
+        params: list[torch.Tensor],
+        states: list[dict[str, torch.Tensor]],
+        *,
+        device: torch.device | str,
+        grads: list[torch.Tensor] | None = None,
+        param_ids: list[int] | None = None,
+        wds: list[float] | None = None,
+    ) -> Any:
+        del device, wds
+        pids = list(range(len(params))) if param_ids is None else list(param_ids)
+        return {
+            "params": list(params),
+            "states": list(states),
+            "grads": list(grads) if grads is not None else None,
+            "param_ids": pids,
+            "plans": {},
+        }
+
+    def step_multi(
+        self,
+        handle: Any,
+        grads: list[torch.Tensor],
+        *,
+        lr_t: torch.Tensor,
+        inv_bc1_t: torch.Tensor,
+        inv_bc2_t: torch.Tensor,
+        step_t: torch.Tensor,
+        weight_mode: int,
+        beta1: float,
+        beta2: float,
+        eps: float,
+        wds: list[float],
+        seeds_u64: list[int],
+        use_cautious: bool = True,
+        m_nf4_sr: bool = False,
+        stream: Any | None = None,
+    ) -> None:
+        buckets: dict[tuple[float, int], list[int]] = {}
+        for idx, (wd_val, sd_val) in enumerate(zip(wds, seeds_u64, strict=True)):
+            buckets.setdefault((float(wd_val), int(sd_val) & 0xFFFFFFFFFFFFFFFF), []).append(idx)
+        ps = inspect.signature(self._inner.step_multi).parameters
+        has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
+        params_all, states_all, pids_all, plans = (
+            handle["params"],
+            handle["states"],
+            handle["param_ids"],
+            handle["plans"],
+        )
+        for (wd_val, seed_val), idxs in buckets.items():
+            sub_p = [params_all[i] for i in idxs]
+            sub_s = [states_all[i] for i in idxs]
+            sub_g = [grads[i] for i in idxs]
+            sub_pids = [pids_all[i] for i in idxs]
+            g_ptrs = tuple(int(g.data_ptr()) for g in sub_g)
+            group_key = (wd_val, seed_val, tuple(sub_pids))
+            cached_entry = plans.get(group_key)
+            if cached_entry is not None and cached_entry[0] == g_ptrs:
+                plan = cached_entry[1]
+            else:
+                self._check_not_capturing(
+                    sub_p[0].device,
+                    "Plugin MT plan cache miss (grad ptr or wd/seed changed) during CUDA Graph capture.",
+                )
+                plan = self._call_inner_prepare(sub_p, sub_s, sub_g, sub_pids)
+                plans[group_key] = (g_ptrs, plan)
+            call_kw: dict[str, Any] = {
+                "params": sub_p,
+                "grads": sub_g,
+                "m_qs": [s["m_q"] for s in sub_s],
+                "v_qs": [s["v_q"] for s in sub_s],
+                "m_scales": [s["m_scale"] for s in sub_s],
+                "v_scales": [s["v_scale"] for s in sub_s],
+                "kahan_i8s": [s.get("kahan_i8") for s in sub_s],
+                "lr_t": lr_t,
+                "inv_bc1_t": inv_bc1_t,
+                "inv_bc2_t": inv_bc2_t,
+                "step_t": step_t,
+                "weight_mode": weight_mode,
+                "beta1": beta1,
+                "beta2": beta2,
+                "eps": eps,
+                "wd": wd_val,
+                "seed_u64": seed_val,
+                "param_ids": sub_pids,
+                "plan": plan,
+                "use_cautious": use_cautious,
+                "m_nf4_sr": m_nf4_sr,
+                "stream": stream,
+            }
+            if not has_vk:
+                call_kw = {k: v for k, v in call_kw.items() if k in ps}
+            self._inner.step_multi(**call_kw)
+
+
+def adapt_kw_multitensor_backend(bk: Any) -> Any:
+    """Wrap plugins whose `prepare_multi` takes kw-unpacked `m_qs=` (e.g. `ologan-sleek>=0.2.1`)."""
+    if getattr(bk, "_is_kw_mt_bridge", False):
+        return bk
+    pm = getattr(bk, "prepare_multi", None)
+    sm = getattr(bk, "step_multi", None)
+    if not callable(pm) or not callable(sm):
+        return bk
+    if "m_qs" in inspect.signature(pm).parameters:
+        return _KwMultiTensorBridge(bk)
+    return bk
+
+
 def _call_supports(bk: ZipSRKernelBackend, kw: dict[str, Any]) -> bool:
+    return (
+        bool(bk.supports(**filter_opt_kwargs(bk, "supports", kw)))
+        if _supports_allows(bk, kw)
+        else False
+    )
+
+
+def _supports_allows(bk: ZipSRKernelBackend, kw: dict[str, Any]) -> bool:
     ps = inspect.signature(bk.supports).parameters
     has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
     drop = {k for k in ("use_cautious", "m_nf4_sr") if not has_vk and k not in ps}
     if ("use_cautious" in drop and not kw["use_cautious"]) or ("m_nf4_sr" in drop and kw["m_nf4_sr"]):  # fmt: skip
         return False
-    return bool(bk.supports(**{k: v for k, v in kw.items() if k not in drop}))
+    return True
 
 
 def resolve_kernel_backend(
@@ -262,7 +484,8 @@ def make_step_scalars_0d(
 
 __all__ = [
     "ENTRY_POINT_GROUP", "ENV_KERNEL_BACKEND", "STATE_LAYOUT_CONTRACT", "TritonZipSRKernelBackend",
-    "ZipSRKernelBackend", "ZipSRMultiTensorKernelBackend", "discover_kernel_backends",
+    "ZipSRKernelBackend", "ZipSRMultiTensorKernelBackend", "adapt_kw_multitensor_backend",
+    "discover_kernel_backends", "filter_opt_kwargs", "has_external_kernel_backends",
     "make_step_scalars_0d", "register_kernel_backend", "reset_kernel_backend_discovery",
     "resolve_kernel_backend", "unregister_kernel_backend",
 ]  # fmt: skip

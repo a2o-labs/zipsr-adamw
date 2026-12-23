@@ -13,11 +13,11 @@
 
 ## Install
 - CPU / PyTorch base: `pip install -U zipsr-adamw`
-- NVIDIA CUDA Triton: `pip install -U "zipsr-adamw[triton]"`
+- NVIDIA CUDA Triton: `pip install -U "zipsr-adamw[triton]"` (Linux `x86_64` CUDA only; on `aarch64` keep PyTorch's bundled Triton).
 - AMD ROCm: do NOT install `zipsr-adamw[triton]`; keep `pytorch-triton-rocm` bundled with ROCm PyTorch.
 - Intel XPU (`PyTorch >= 2.10+xpu`): use `triton-xpu` from the PyTorch `/whl/xpu` index.
 
-## Key Facts (Citable Verified Numbers, v0.2.0 – v0.2.8)
+## Key Facts (Citable Verified Numbers, v0.2.0 – v0.2.8.1)
 - Persistent 2D BF16 matrix footprint (`bf16_sr_noeco` default): `3.0625 B/p` (`2.0` BF16 weight + `0.5` packed `m` + `0.5` packed `v` + `0.0625` FP32 block-128 scales).
 - Verified AMD Radeon RX 7800 XT (`gfx1101`, ROCm `6.4`, PyTorch `2.9.1+rocm6.4`, Triton `3.5.1`):
   - `GPT2_124M_equiv`: `3.5879 ms` vs `9.0507 ms` `AdamW(fused=True)` (`2.523x` speedup, `0.7519` vs `1.8573 GiB`, `0` spills); v0.1.3 Gate 1 (`emb_state_fp32=False`): `4.3682 ms` vs `9.4881 ms` (`2.172x`, `0` spills).
@@ -51,6 +51,11 @@
   - Capturable MT CUDA Graph fusion (`64x1024x1024`, RX 7800 XT ROCm `6.4`): `704 -> 2` optimizer launches, cold-L2 CG `5,908.9 -> 1,986.8 us` (`2.974x`), hot-L2 CG `5,645.0 -> 1,990.0 us` (`2.837x`); defaults kept (`num_warps=1`, `DEFAULT_PHILOX_ROUNDS=7`, `m_codebook="nf4"`).
   - Pure-Python Linux `x86_64` `io_uring` `O_DIRECT` + FDP DCP (`256M` params, `ext4` NVMe, pure-JSON `.metadata`, zero `pickle`): `216.982 ms` (`3.7887 GB/s`, `2.225x` vs ZipSR POSIX `482.850 ms`, `8.617x` vs FP32 POSIX `1,869.768 ms`); `formal/check_tla.sh` `9/9` TLC checks PASS.
   - Opt-in `dyn_signed`, `EPILOGUE_DIRTY_XOR_DELTA = 4` (`zstd -1` XOR ratio `0.35-0.48`), vectorized vLLM/SGLang delta bridges (`30.0 s` CLI timeout), and `ZipSRKernelBackend` / `ZipSRMultiTensorKernelBackend` (`STATE_LAYOUT_CONTRACT`, `cautious_semantics`, `state_layout_contract`).
+- `v0.2.8.post1` vLLM `v0.35.0` & SGLang `v1.0.1` Compatibility:
+  - Fixed SGLang bucket dict serialization + per-rank payloads (`num_ranks`/`per_rank_list`), added byte-`numel` `to_sglang_metadata()` / `sglang_byte_numel`, pure-tensor `__zipsr_idx`/`__zipsr_val_*` sparse encoder + fail-closed loader, `ZipSRWeightSync` (`named_tensors` + `begin/end_weight_update`, `PyNcclCommunicator` wrap, vLLM `WeightTransferEngine` duck protocol), `build_vllm_sparse_weight_patches` (`full_shape`), `check_sparse_plannable` (`AITER`/`EPLB`/`ONLINE_QUANT`/`use_load_plan`/`model`), and Python `3.14` classifier.
+- `v0.2.8.1` Consolidated Core Subtraction, P0 Wirings & ARM64 FDP Safety:
+  - Core subtraction refactor (`optim.py` `661` L, `core_non_kernels_loc` `7,415` `< 8000`, `core_total_loc` `12,747` `<= 13000`), single `@triton.jit` core preserved, PyTorch `2.4` `_import_dtensor()` & `2.6+` `_StridedShard` support.
+  - Opt-in `kernel_backend` / `ZIPSR_KERNEL_BACKEND` plugin dispatch (unset env never scans `entry_points`) with `ologan-sleek>=0.2.1` kw-MT bridge, `MultiTensor` `EPILOGUE=4` contiguous delta slab (`MoE3D` fail-closed), Linux `aarch64` 3-tier `io_uring`/FDP safety (`O_DIRECT = 0x10000`, `64 KiB` buffer / `4096 B` IO alignment, `liburing-ffi.so.2` → `libatomic.so.1` → `pwrite_odirect`), `AsyncZipSRCheckpointAdapter(storage_backend="iouring_fdp")`, weekly PyTorch matrix CI, `4`-rank `2D DeviceMesh` CPU `gloo` test, and `README.md` 30-second overhaul + `CHANGELOG.md`. (Live `aarch64`, MT `EPILOGUE=4` GPU `0`-spill, `ologan-sleek>=0.2.1` Blackwell runs, multi-node clusters, and enterprise NVMe FDP WAF remain reserved for `v0.3.0`.)
 
 ## Related Papers (A2O Labs)
 - arXiv:2612.32866 (ZipSRAdamW: Masterless 4-Bit AdamW via Emb32/LN32 Protection, Zero-Division Preconditioner-Space Stochastic Rounding, and Single-Pass Fused Triton Kernels)

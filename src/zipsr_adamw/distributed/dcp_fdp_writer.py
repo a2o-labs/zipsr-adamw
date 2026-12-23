@@ -62,9 +62,12 @@ from .iouring_fdp import (
     FDPStreamClass,
     IOStats,
     IoUringRing,
+    LibUringRing,
     align_up,
     fsync_dir,
     fsync_fd,
+    get_system_page_alignment,
+    open_io_uring_ring,
     open_stream_file,
     probe_iouring_fdp_capabilities,
     read_aligned_buffer,
@@ -473,13 +476,17 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
         self.path: Path = Path(os.fspath(path))
         self.prefer_iouring = bool(prefer_iouring)
         self.prefer_odirect = bool(prefer_odirect)
-        self.chunk_bytes = max(ODIRECT_ALIGNMENT_BYTES, align_up(chunk_bytes))
-        self.staging_buffer_bytes = max(self.chunk_bytes, align_up(staging_buffer_bytes))
+        self.chunk_bytes = max(
+            ODIRECT_ALIGNMENT_BYTES, align_up(chunk_bytes, get_system_page_alignment())
+        )
+        self.staging_buffer_bytes = max(
+            self.chunk_bytes, align_up(staging_buffer_bytes, get_system_page_alignment())
+        )
         self.ring_entries = int(ring_entries)
         self.is_coordinator = True
         self._rank = 0
         self._gen_id = uuid.uuid4().hex[:12]
-        self._ring: IoUringRing | None = None
+        self._ring: IoUringRing | LibUringRing | None = None
         self._buf: AlignedBuffer | None = None
         self._caps_probed = False
         self._sqe_ws_ok = False
@@ -494,7 +501,17 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
         if checkpoint_id is not None:
             self.path = Path(os.fspath(checkpoint_id))
         self._gen_id = uuid.uuid4().hex[:12]
-        self.stats = IOStats()
+        st = self.stats
+        st.backend_used = "uninitialized"
+        st.bytes_submitted = 0
+        st.bytes_written_aligned = 0
+        st.sqe_count = 0
+        st.cqe_errors = 0
+        st.fsync_ms = 0.0
+        st.write_stream_hints_applied = 0
+        st.sqe_write_stream_applied = 0
+        st.stream_bytes_by_class.clear()
+        st.fallback_reasons.clear()
 
     def set_up_storage_writer(self, is_coordinator: bool, *args: Any, **kwargs: Any) -> None:
         del args, kwargs
@@ -512,7 +529,7 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
             self._sqe_ws_ok = bool(caps.sqe_write_stream_ok)
             if self.prefer_iouring and caps.io_uring_setup_ok and caps.odirect_ok:
                 try:
-                    self._ring = IoUringRing(
+                    self._ring = open_io_uring_ring(
                         entries=self.ring_entries,
                         allow_sqe_write_stream=caps.sqe_write_stream_ok,
                     )
@@ -835,10 +852,12 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
         self.path: Path = Path(os.fspath(path))
         self.prefer_iouring = bool(prefer_iouring)
         self.prefer_odirect = bool(prefer_odirect)
-        self.chunk_bytes = max(ODIRECT_ALIGNMENT_BYTES, align_up(chunk_bytes))
+        self.chunk_bytes = max(
+            ODIRECT_ALIGNMENT_BYTES, align_up(chunk_bytes, get_system_page_alignment())
+        )
         self.ring_entries = int(ring_entries)
         self._storage_data: dict[MetadataIndex, ZSlabLocator] = {}
-        self._ring: IoUringRing | None = None
+        self._ring: IoUringRing | LibUringRing | None = None
         self._closed = False
         self.stats = IOStats()
 
@@ -850,7 +869,17 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
         if checkpoint_id is not None:
             self.path = Path(os.fspath(checkpoint_id))
         self._storage_data = {}
-        self.stats = IOStats()
+        st = self.stats
+        st.backend_used = "uninitialized"
+        st.bytes_submitted = 0
+        st.bytes_written_aligned = 0
+        st.sqe_count = 0
+        st.cqe_errors = 0
+        st.fsync_ms = 0.0
+        st.write_stream_hints_applied = 0
+        st.sqe_write_stream_applied = 0
+        st.stream_bytes_by_class.clear()
+        st.fallback_reasons.clear()
 
     def read_metadata(self, *args: Any, **kwargs: Any) -> Metadata:
         del args, kwargs
@@ -867,7 +896,7 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
             caps = probe_iouring_fdp_capabilities(self.path, read_only=True)
             if caps.io_uring_setup_ok and caps.odirect_ok:
                 try:
-                    self._ring = IoUringRing(
+                    self._ring = open_io_uring_ring(
                         entries=self.ring_entries, allow_sqe_write_stream=False
                     )
                 except OSError:

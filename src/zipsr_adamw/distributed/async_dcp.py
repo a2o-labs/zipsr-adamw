@@ -32,7 +32,7 @@ import time
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.distributed as dist
@@ -58,6 +58,19 @@ from ..runtime.host_dma import align_up as _align_up
 from ..runtime.host_dma import is_rocm_build as _is_rocm_build
 
 logger = logging.getLogger(__name__)
+_READER_FDP_KEYS: tuple[str, ...] = (
+    "prefer_iouring",
+    "prefer_odirect",
+    "chunk_bytes",
+    "ring_entries",
+)
+_WRITER_FDP_KEYS: tuple[str, ...] = (
+    "prefer_iouring",
+    "prefer_odirect",
+    "chunk_bytes",
+    "staging_buffer_bytes",
+    "ring_entries",
+)
 
 
 def _wrap_cpu_mirror_dtensor(
@@ -413,7 +426,32 @@ class AsyncZipSRCheckpointAdapter:
         single_file_per_rank: bool = True,
         use_pinned_mem: bool = True,
         process_group: Any | None = None,
+        storage_backend: Literal["posix", "iouring_fdp"] = "posix",
+        fdp_kwargs: dict[str, Any] | None = None,
     ) -> None:
+        if storage_backend not in ("posix", "iouring_fdp"):
+            raise ValueError(
+                f"storage_backend must be 'posix' or 'iouring_fdp', got {storage_backend!r}"
+            )
+        self.storage_backend: Literal["posix", "iouring_fdp"] = storage_backend
+        fkw = dict(fdp_kwargs) if fdp_kwargs is not None else {}
+        bad_keys = sorted(set(fkw) - set(_WRITER_FDP_KEYS))
+        if bad_keys:
+            raise ValueError(
+                f"Unknown fdp_kwargs key(s): {bad_keys}; allowed={list(_WRITER_FDP_KEYS)}"
+            )
+        if "ring_entries" in fkw:
+            re_val = fkw["ring_entries"]
+            if (
+                isinstance(re_val, bool)
+                or not isinstance(re_val, int)
+                or re_val < 1
+                or (re_val & (re_val - 1)) != 0
+            ):
+                raise ValueError(
+                    f"fdp_kwargs['ring_entries'] must be a positive power-of-2 int, got {re_val!r}"
+                )
+        self._fdp_kwargs: dict[str, Any] = fkw
         self.model = model
         self.optimizer = optimizer
         self.ema = ema
@@ -1325,15 +1363,29 @@ class AsyncZipSRCheckpointAdapter:
         import torch.distributed.checkpoint as dcp
         from torch.distributed.checkpoint.filesystem import FileSystemWriter
 
-        writer = (
-            storage_writer
-            if storage_writer is not None
-            else FileSystemWriter(
+        telemetry["storage_backend"] = self.storage_backend
+        owns_writer = False
+        if storage_writer is not None:
+            writer: Any = storage_writer
+        elif self.storage_backend == "iouring_fdp":
+            from .dcp_fdp_writer import ZipSRIOUringFDPStorageWriter
+
+            writer = ZipSRIOUringFDPStorageWriter(ckpt_dir, **self._fdp_kwargs)
+            owns_writer = True
+            telemetry["fdp_stats"] = writer.stats
+        else:
+            writer = FileSystemWriter(
                 ckpt_dir,
                 single_file_per_rank=self.single_file_per_rank,
                 thread_count=self.thread_count,
             )
-        )
+
+        def _close_writer(_f: Any) -> None:
+            try:
+                writer.close()
+            except Exception as close_exc:
+                logger.warning("FDP writer close failed (save result preserved): %s", close_exc)
+
         ev_stages = list(slot.events)
         ev_stage = ev_stages[-1] if ev_stages else slot.event
         eff_pg = process_group if process_group is not None else self._ckpt_pg
@@ -1368,6 +1420,8 @@ class AsyncZipSRCheckpointAdapter:
                 fut: Future[Any] = (
                     raw_fut.upload_completion if hasattr(raw_fut, "upload_completion") else raw_fut
                 )
+                if owns_writer:
+                    fut.add_done_callback(_close_writer)
                 slot.future = fut
                 self._last_backend = backend
                 telemetry["backend"] = backend
@@ -1384,18 +1438,35 @@ class AsyncZipSRCheckpointAdapter:
         telemetry["backend"] = backend
 
         def _bg_save() -> Any:
-            for ev in ev_stages:
-                ev.synchronize()
-            return dcp.save(
-                payload,
-                checkpoint_id=ckpt_dir,
-                storage_writer=writer,
-                planner=planner,
-                process_group=eff_pg,
-            )
+            try:
+                for ev in ev_stages:
+                    ev.synchronize()
+                return dcp.save(
+                    payload,
+                    checkpoint_id=ckpt_dir,
+                    storage_writer=writer,
+                    planner=planner,
+                    process_group=eff_pg,
+                )
+            finally:
+                if owns_writer:
+                    try:
+                        writer.close()
+                    except Exception as close_exc:
+                        logger.warning(
+                            "FDP writer close failed in _bg_save (save result preserved): %s",
+                            close_exc,
+                        )
 
         assert self._executor is not None
-        fut_bg = self._executor.submit(_bg_save)
+        try:
+            fut_bg = self._executor.submit(_bg_save)
+        except BaseException:
+            if owns_writer:
+                writer.close()
+            raise
+        if owns_writer:
+            fut_bg.add_done_callback(_close_writer)
         slot.future = fut_bg
         logger.debug("async_save using backend=%s ckpt=%s", backend, ckpt_dir)
         return AsyncSaveHandle(fut_bg, slot, backend=backend, telemetry=telemetry)
@@ -1414,52 +1485,67 @@ class AsyncZipSRCheckpointAdapter:
         import torch.distributed.checkpoint as dcp
         from torch.distributed.checkpoint.filesystem import FileSystemReader
 
-        reader = (
-            storage_reader if storage_reader is not None else FileSystemReader(str(checkpoint_id))
-        )
+        owns_reader = False
+        if storage_reader is not None:
+            reader: Any = storage_reader
+        elif self.storage_backend == "iouring_fdp":
+            from .dcp_fdp_writer import ZipSRIOUringFDPStorageReader
+
+            reader_kw = {k: v for k, v in self._fdp_kwargs.items() if k in _READER_FDP_KEYS}
+            reader = ZipSRIOUringFDPStorageReader(str(checkpoint_id), **reader_kw)
+            owns_reader = True
+        else:
+            reader = FileSystemReader(str(checkpoint_id))
         eff_pg = (
             process_group if process_group is not None else (None if no_dist else self._ckpt_pg)
         )
-        present_opt: set[str] | None = None
-        fp32_opt: set[str] = set()
-        packed_opt: set[str] = set()
         try:
-            ckpt_meta = reader.read_metadata()
-            prefix = "app.opt_state."
-            sd_meta = getattr(ckpt_meta, "state_dict_metadata", {})
-            present_opt = set()
-            fields_by_param: dict[str, set[str]] = {}
-            for key in sd_meta.keys():
-                if isinstance(key, str) and key.startswith(prefix):
-                    rem = key[len(prefix) :]
-                    if "." in rem:
-                        pname, fld = rem.rsplit(".", 1)
-                        present_opt.add(pname)
-                        fields_by_param.setdefault(pname, set()).add(fld)
-            for pname, flds in fields_by_param.items():
-                if "exp_avg" in flds and "exp_avg__codes" not in flds:
-                    fp32_opt.add(pname)
-                elif "m_q" in flds or "exp_avg__codes" in flds:
-                    packed_opt.add(pname)
-        except Exception:
-            present_opt = None
-            fp32_opt = set()
-            packed_opt = set()
-        self._load_present_opt_names = present_opt
-        self._load_fp32_names = fp32_opt
-        self._load_packed_names = packed_opt
-        try:
-            dcp.load(
-                {"app": self},
-                checkpoint_id=str(checkpoint_id),
-                storage_reader=reader,
-                process_group=eff_pg,
-                no_dist=no_dist,
-            )
+            present_opt: set[str] | None = None
+            fp32_opt: set[str] = set()
+            packed_opt: set[str] = set()
+            try:
+                ckpt_meta = reader.read_metadata()
+                prefix = "app.opt_state."
+                sd_meta = getattr(ckpt_meta, "state_dict_metadata", {})
+                present_opt = set()
+                fields_by_param: dict[str, set[str]] = {}
+                for key in sd_meta.keys():
+                    if isinstance(key, str) and key.startswith(prefix):
+                        rem = key[len(prefix) :]
+                        if "." in rem:
+                            pname, fld = rem.rsplit(".", 1)
+                            present_opt.add(pname)
+                            fields_by_param.setdefault(pname, set()).add(fld)
+                for pname, flds in fields_by_param.items():
+                    if "exp_avg" in flds and "exp_avg__codes" not in flds:
+                        fp32_opt.add(pname)
+                    elif "m_q" in flds or "exp_avg__codes" in flds:
+                        packed_opt.add(pname)
+            except Exception:
+                present_opt = None
+                fp32_opt = set()
+                packed_opt = set()
+            self._load_present_opt_names = present_opt
+            self._load_fp32_names = fp32_opt
+            self._load_packed_names = packed_opt
+            try:
+                dcp.load(
+                    {"app": self},
+                    checkpoint_id=str(checkpoint_id),
+                    storage_reader=reader,
+                    process_group=eff_pg,
+                    no_dist=no_dist,
+                )
+            finally:
+                self._load_present_opt_names = None
+                self._load_fp32_names = set()
+                self._load_packed_names = set()
         finally:
-            self._load_present_opt_names = None
-            self._load_fp32_names = set()
-            self._load_packed_names = set()
+            if owns_reader:
+                try:
+                    reader.close()
+                except Exception as close_exc:
+                    logger.warning("FDP reader close failed (load result preserved): %s", close_exc)
 
     def wait_all(self) -> None:
         if self._pool is not None:

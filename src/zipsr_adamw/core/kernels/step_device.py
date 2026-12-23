@@ -19,7 +19,7 @@ Every addressing shell (`Single`, `MultiTensor`, `MoE3D`, and `MXFP8Dual`) invok
   - `EPILOGUE_FP8_MXFP8 = 1`
   - `EPILOGUE_TARGET_EMA = 2`
   - `EPILOGUE_MONITOR = 3`
-  - `EPILOGUE_DIRTY_XOR_DELTA = 4` (reserved; launchers raise `NotImplementedError`)
+  - `EPILOGUE_DIRTY_XOR_DELTA = 4` (supported in `Single` and `MultiTensor` shells; `MoE3D` fail-closed)
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ EPILOGUE_NONE: int = 0
 EPILOGUE_FP8_MXFP8: int = 1
 EPILOGUE_TARGET_EMA: int = 2
 EPILOGUE_MONITOR: int = 3
-EPILOGUE_DIRTY_XOR_DELTA: int = 4  # Reserved experimental slot (NotImplementedError in launchers).
+EPILOGUE_DIRTY_XOR_DELTA: int = 4  # Supported in Single & MultiTensor shells; MoE3D fail-closed.
 
 FP8_SUBMODE_MXFP8_ROWWISE: int = 0
 FP8_SUBMODE_FP8_ROWWISE: int = 1
@@ -151,38 +151,13 @@ def _zipsr_adamw_block_step_device(
         w = tl.load(p_blk + offs_128).to(tl.float32)
         g = tl.load(g_blk + offs_128).to(tl.float32)
 
-    if CAPTURED_TENSORS or ALWAYS_RT_FIRST:
-        if ALWAYS_RT_FIRST:
-            if is_first_rt:
-                m_prev = tl.zeros([128], dtype=tl.float32)
-                v_prev = tl.zeros([128], dtype=tl.float32)
-            else:
-                ms_prev = tl.load(ms_elem_ptr).to(tl.float32)
-                vs_prev = tl.load(vs_elem_ptr).to(tl.float32)
-                mb_prev = tl.load(mq_blk + offs_64)
-                vb_prev = tl.load(vq_blk + offs_64)
-                mc_128 = tl.reshape(
-                    tl.join((mb_prev & 0x0F).to(tl.int32), ((mb_prev >> 4) & 0x0F).to(tl.int32)),
-                    (128,),
-                )
-                vc_128 = tl.reshape(
-                    tl.join((vb_prev & 0x0F).to(tl.int32), ((vb_prev >> 4) & 0x0F).to(tl.int32)),
-                    (128,),
-                )
-                if USE_L1_LUT:
-                    m_prev = (
-                        tl.load(packed_tbl_ptr + mc_128, cache_modifier=LUT_CACHE_MOD) * ms_prev
-                    )
-                    v_prev = (
-                        tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=LUT_CACHE_MOD)
-                        * vs_prev
-                    )
-                else:
-                    if M_CODEBOOK == 1:
-                        m_prev = _dequant_dynsigned_reg(mc_128) * ms_prev
-                    else:
-                        m_prev = _dequant_nf4_reg(mc_128) * ms_prev
-                    v_prev = _dequant_dyn4_reg(vc_128) * vs_prev
+    if IS_FIRST_STATIC and not CAPTURED_TENSORS and not ALWAYS_RT_FIRST:
+        m_prev = tl.zeros([128], dtype=tl.float32)
+        v_prev = tl.zeros([128], dtype=tl.float32)
+    elif ALWAYS_RT_FIRST:
+        if is_first_rt:
+            m_prev = tl.zeros([128], dtype=tl.float32)
+            v_prev = tl.zeros([128], dtype=tl.float32)
         else:
             ms_prev = tl.load(ms_elem_ptr).to(tl.float32)
             vs_prev = tl.load(vs_elem_ptr).to(tl.float32)
@@ -197,22 +172,15 @@ def _zipsr_adamw_block_step_device(
                 (128,),
             )
             if USE_L1_LUT:
-                m_dec = tl.load(packed_tbl_ptr + mc_128, cache_modifier=LUT_CACHE_MOD) * ms_prev
-                v_dec = (
+                m_prev = tl.load(packed_tbl_ptr + mc_128, cache_modifier=LUT_CACHE_MOD) * ms_prev
+                v_prev = (
                     tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=LUT_CACHE_MOD) * vs_prev
                 )
             else:
-                if M_CODEBOOK == 1:
-                    m_dec = _dequant_dynsigned_reg(mc_128) * ms_prev
-                else:
-                    m_dec = _dequant_nf4_reg(mc_128) * ms_prev
-                v_dec = _dequant_dyn4_reg(vc_128) * vs_prev
-            z_128 = tl.zeros([128], dtype=tl.float32)
-            m_prev = tl.where(is_first_rt, z_128, m_dec)
-            v_prev = tl.where(is_first_rt, z_128, v_dec)
-    elif IS_FIRST_STATIC:
-        m_prev = tl.zeros([128], dtype=tl.float32)
-        v_prev = tl.zeros([128], dtype=tl.float32)
+                m_prev = (
+                    _dequant_dynsigned_reg(mc_128) if M_CODEBOOK == 1 else _dequant_nf4_reg(mc_128)
+                ) * ms_prev
+                v_prev = _dequant_dyn4_reg(vc_128) * vs_prev
     else:
         ms_prev = tl.load(ms_elem_ptr).to(tl.float32)
         vs_prev = tl.load(vs_elem_ptr).to(tl.float32)
@@ -227,14 +195,20 @@ def _zipsr_adamw_block_step_device(
             (128,),
         )
         if USE_L1_LUT:
-            m_prev = tl.load(packed_tbl_ptr + mc_128, cache_modifier=LUT_CACHE_MOD) * ms_prev
-            v_prev = tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=LUT_CACHE_MOD) * vs_prev
+            m_dec = tl.load(packed_tbl_ptr + mc_128, cache_modifier=LUT_CACHE_MOD) * ms_prev
+            v_dec = tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=LUT_CACHE_MOD) * vs_prev
         else:
-            if M_CODEBOOK == 1:
-                m_prev = _dequant_dynsigned_reg(mc_128) * ms_prev
-            else:
-                m_prev = _dequant_nf4_reg(mc_128) * ms_prev
-            v_prev = _dequant_dyn4_reg(vc_128) * vs_prev
+            m_dec = (
+                _dequant_dynsigned_reg(mc_128) if M_CODEBOOK == 1 else _dequant_nf4_reg(mc_128)
+            ) * ms_prev
+            v_dec = _dequant_dyn4_reg(vc_128) * vs_prev
+        if CAPTURED_TENSORS:
+            z_128 = tl.zeros([128], dtype=tl.float32)
+            m_prev = tl.where(is_first_rt, z_128, m_dec)
+            v_prev = tl.where(is_first_rt, z_128, v_dec)
+        else:
+            m_prev = m_dec
+            v_prev = v_dec
 
     if HAS_MASK:
         m_new = (b1_f * m_prev + one_m_b1 * g) * valid_f

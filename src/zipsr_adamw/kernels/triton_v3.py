@@ -39,6 +39,7 @@ from ..core.kernels.shells import (
 )
 from ..core.kernels.step_device import (
     EPILOGUE_DIRTY_XOR_DELTA,
+    EPILOGUE_MONITOR,
     EPILOGUE_NONE,
 )
 from ..core.kernels.step_device import (
@@ -64,19 +65,19 @@ from .backend import (
     _is_compiling,
     _triton_jit,
     build_zipsr_v3_l1_tables,
-    m_codebook_id,
+    prepare_triton_launch_env,
     resolve_backend_profile,
     tl,
     tl_random,
     triton,
     validate_triton_kernel_dtypes,
-)
+)  # fmt: skip
 from .philox_sr import (
     _bf16_half_ulp_f32,
     _fp32_to_bf16_sr_u16_triton,
     _pack_kahan_i8_rtn_triton,
     _philox4x32_scalar_hi,
-)
+)  # fmt: skip
 from .quant_device import (
     _dequant_dyn4_reg,
     _dequant_inv_dsqrt_dyn4_reg,
@@ -87,53 +88,24 @@ from .quant_device import (
     _quant_nf4_sr_reg_mul,
     _quant_zipsr_dyn4_l1_nodiv,
     _quant_zipsr_dyn4_reg_nodiv,
-)
+)  # fmt: skip
 
 __all__ = [
-    "BackendProfile",
-    "DEFAULT_BLOCKS_PER_PROGRAM",
-    "TRITON_ZIPSR_AVAILABLE",
-    "WEIGHT_MODE_BF16_INT8_KAHAN",
-    "WEIGHT_MODE_BF16_RTN_ECO050",
-    "WEIGHT_MODE_BF16_SR_NOECO",
-    "WEIGHT_MODE_FP32_MASTER",
-    "_ALLOWED_GRAD_DTYPES",
-    "_ALLOWED_PARAM_DTYPES",
-    "_BACKEND_PROFILE_CACHE",
-    "_L1_TABLE_CACHE",
-    "_WARNED_MAXNREG_DEVICES",
-    "_bf16_half_ulp_f32",
-    "_dequant_dyn4_reg",
-    "_dequant_inv_dsqrt_dyn4_reg",
-    "_dequant_nf4_reg",
-    "_dequant_sqrt_dyn4_reg",
-    "_detect_hip_family",
-    "_fp32_to_bf16_sr_u16_triton",
-    "_is_compiling",
-    "_pack_kahan_i8_rtn_triton",
-    "_philox4x32_scalar_hi",
-    "_quant_nf4_rtn_reg_mul",
-    "_quant_nf4_sr_l1_mul",
-    "_quant_nf4_sr_reg_mul",
-    "_quant_zipsr_dyn4_l1_nodiv",
-    "_quant_zipsr_dyn4_reg_nodiv",
-    "_supports_hip_launch_kwarg",
-    "_supports_maxnreg",
-    "_triton_jit",
-    "_unwrap_plain_tensor",
-    "_zipsr_v3_tile_update",
-    "build_zipsr_v3_l1_tables",
-    "launch_zipsr_multitensor_step",
-    "launch_zipsr_single_step",
-    "resolve_backend_profile",
-    "tl",
-    "tl_random",
-    "triton",
-    "triton_launch_kwargs",
-    "validate_triton_kernel_dtypes",
-    "zipsr_adamw_4bit_multitensor_v3_kernel",
-    "zipsr_adamw_4bit_single_v3_kernel",
-]
+    "BackendProfile", "DEFAULT_BLOCKS_PER_PROGRAM", "TRITON_ZIPSR_AVAILABLE",
+    "WEIGHT_MODE_BF16_INT8_KAHAN", "WEIGHT_MODE_BF16_RTN_ECO050", "WEIGHT_MODE_BF16_SR_NOECO",
+    "WEIGHT_MODE_FP32_MASTER", "_ALLOWED_GRAD_DTYPES", "_ALLOWED_PARAM_DTYPES",
+    "_BACKEND_PROFILE_CACHE", "_L1_TABLE_CACHE", "_WARNED_MAXNREG_DEVICES",
+    "_bf16_half_ulp_f32", "_dequant_dyn4_reg", "_dequant_inv_dsqrt_dyn4_reg",
+    "_dequant_nf4_reg", "_dequant_sqrt_dyn4_reg", "_detect_hip_family",
+    "_fp32_to_bf16_sr_u16_triton", "_is_compiling", "_pack_kahan_i8_rtn_triton",
+    "_philox4x32_scalar_hi", "_quant_nf4_rtn_reg_mul", "_quant_nf4_sr_l1_mul",
+    "_quant_nf4_sr_reg_mul", "_quant_zipsr_dyn4_l1_nodiv", "_quant_zipsr_dyn4_reg_nodiv",
+    "_supports_hip_launch_kwarg", "_supports_maxnreg", "_triton_jit", "_unwrap_plain_tensor",
+    "_zipsr_v3_tile_update", "build_zipsr_v3_l1_tables", "launch_zipsr_multitensor_step",
+    "launch_zipsr_single_step", "resolve_backend_profile", "tl", "tl_random", "triton",
+    "triton_launch_kwargs", "validate_triton_kernel_dtypes",
+    "zipsr_adamw_4bit_multitensor_v3_kernel", "zipsr_adamw_4bit_single_v3_kernel",
+]  # fmt: skip
 
 
 def _supports_hip_launch_kwarg(kernel_fn: Any, name: str) -> bool:
@@ -247,19 +219,16 @@ def launch_zipsr_single_step(
         if lr_scale is not None
         else torch.empty(0, dtype=torch.float32, device=p_plain.device)
     )
-    profile = resolve_backend_profile(p_plain.device)
-    eff_bpp = profile.blocks_per_program if blocks_per_program is None else int(blocks_per_program)
-    eff_cache_mod = profile.lut_cache_mod or ".ca"
-    m_cb_id = m_codebook_id(m_codebook)
-    packed_tbl, sqrt_pair_u64 = build_zipsr_v3_l1_tables(p_plain.device, m_codebook=m_codebook)
-    lkwargs = triton_launch_kwargs(
-        p_plain.device,
-        num_warps=num_warps,
-        num_stages=num_stages,
-        maxnreg=maxnreg,
-        waves_per_eu=waves_per_eu,
-        kernel_fn=zipsr_adamw_4bit_single_v3_kernel,
-    )
+    _prof, eff_bpp, eff_lut, eff_cache_mod, packed_tbl, sqrt_pair_u64, lkwargs, m_cb_id = (
+        prepare_triton_launch_env(
+            p_plain.device, kernel_fn=zipsr_adamw_4bit_single_v3_kernel,
+            blocks_per_program=blocks_per_program, use_l1_lut=use_l1_lut,
+            m_codebook=m_codebook, num_warps=num_warps, num_stages=num_stages,
+            maxnreg=maxnreg, waves_per_eu=waves_per_eu, available=TRITON_ZIPSR_AVAILABLE,
+            launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
+            profile_fn=resolve_backend_profile,
+        )
+    )  # fmt: skip
     eff_maxnreg = int(lkwargs["maxnreg"]) if "maxnreg" in lkwargs else -1
     eff_wpe = int(lkwargs["waves_per_eu"]) if "waves_per_eu" in lkwargs else -1
     is_captured = any(isinstance(x, torch.Tensor) for x in (lr, step_t, inv_bc1, bc1, inv_sqrt_bc2))
@@ -286,7 +255,7 @@ def launch_zipsr_single_step(
             float(beta1), float(beta2), float(eps), float(weight_decay),
             float(eco_ef_gain), float(eco_ef_cap), to_signed_i64(int(base_seed)),
             eff_bpp, int(weight_mode), bool(use_cautious), bool(m_stochastic),
-            bool(use_l1_lut), int(philox_rounds), has_lr_scale,
+            bool(eff_lut), int(philox_rounds), has_lr_scale,
             int(lkwargs["num_warps"]), int(lkwargs["num_stages"]),
             eff_maxnreg, eff_cache_mod, eff_wpe, m_cb_id,
         )  # fmt: skip
@@ -303,7 +272,7 @@ def launch_zipsr_single_step(
         float(beta1), float(beta2), float(inv_bc1), float(bc1), float(inv_sqrt_bc2),
         float(eps), float(weight_decay), float(eco_ef_gain), float(eco_ef_cap),
         to_signed_i64(int(base_seed)), eff_bpp, bool(is_first_step),
-        int(weight_mode), bool(use_cautious), bool(m_stochastic), bool(use_l1_lut),
+        int(weight_mode), bool(use_cautious), bool(m_stochastic), bool(eff_lut),
         int(philox_rounds), has_lr_scale,
         int(lkwargs["num_warps"]), int(lkwargs["num_stages"]),
         eff_maxnreg, eff_cache_mod, eff_wpe, m_cb_id,
@@ -344,7 +313,7 @@ def launch_zipsr_multitensor_step(
     check_epilogue_supported(epilogue)
     if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
         raise NotImplementedError(
-            "Use kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
+            "Use kernels.triton_delta_epilogue.launch_zipsr_multitensor_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
         )
     if _is_compiling():
         for entry in bucket["entries"]:
@@ -369,12 +338,22 @@ def launch_zipsr_multitensor_step(
     if not is_cap and any(isinstance(x, torch.Tensor) for x in (lr, inv_bc1, bc1, inv_sqrt_bc2)):
         raise ValueError("launch_zipsr_multitensor_step requires scalar float hparams unless capturable=True.")  # fmt: skip
     device = bucket["device"]
-    profile = resolve_backend_profile(device)
-    eff_bpp = profile.blocks_per_program_mt if blocks_per_program is None else int(blocks_per_program)  # fmt: skip
-    eff_cache_mod = profile.lut_cache_mod or ".ca"
-    m_cb_id = m_codebook_id(m_codebook)
-    packed_tbl, sqrt_pair_u64 = build_zipsr_v3_l1_tables(device, m_codebook=m_codebook)
-    lkwargs = triton_launch_kwargs(device, num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg, waves_per_eu=waves_per_eu, kernel_fn=zipsr_adamw_4bit_multitensor_v3_kernel)  # fmt: skip
+    _prof, eff_bpp, eff_lut, eff_cache_mod, packed_tbl, sqrt_pair_u64, lkwargs, m_cb_id = (
+        prepare_triton_launch_env(
+            device, kernel_fn=zipsr_adamw_4bit_multitensor_v3_kernel,
+            blocks_per_program=blocks_per_program, use_mt_bpp=True, use_l1_lut=use_l1_lut,
+            m_codebook=m_codebook, num_warps=num_warps, num_stages=num_stages,
+            maxnreg=maxnreg, waves_per_eu=waves_per_eu, available=TRITON_ZIPSR_AVAILABLE,
+            launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
+            profile_fn=resolve_backend_profile,
+        )
+    )  # fmt: skip
+    if int(epilogue) == EPILOGUE_MONITOR and (monitor_row is None or monitor_cnt is None):
+        raise ValueError("EPILOGUE_MONITOR requires non-None monitor_row and monitor_cnt buffers.")
+    if "blocks_per_program" in bucket and eff_bpp != int(bucket["blocks_per_program"]):
+        raise ValueError(
+            f"Multi-tensor bucket built with blocks_per_program={bucket['blocks_per_program']}, got {eff_bpp}."
+        )
     total_ctas, n_tensors = int(bucket["total_ctas"]), int(bucket["n_tensors"])
     log2_t = max(1, n_tensors.bit_length())
     cap_sc_ptr = bucket["cap_scalars"] if is_cap else packed_tbl
@@ -400,7 +379,7 @@ def launch_zipsr_multitensor_step(
         P_IS_BF16=bool(bucket["p_is_bf16"]), G_IS_BF16=bool(bucket["g_is_bf16"]),
         IS_FIRST_STEP=eff_first, WEIGHT_MODE=int(weight_mode),
         USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_stochastic),
-        USE_L1_LUT=bool(use_l1_lut), PHILOX_ROUNDS=int(philox_rounds),
+        USE_L1_LUT=bool(eff_lut), PHILOX_ROUNDS=int(philox_rounds),
         LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
         CAPTURED_SCALARS=is_cap, UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
         **lkwargs,

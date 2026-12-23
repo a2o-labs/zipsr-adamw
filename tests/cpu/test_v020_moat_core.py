@@ -479,7 +479,7 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
 
 
 def test_rt12_fixes_and_public_graduation() -> None:
-    assert zipsr_adamw.__version__ == "0.2.8.post1"
+    assert zipsr_adamw.__version__ == "0.2.8.1"
     assert "HostPolyakEMA" in zipsr_adamw.__all__, "Missing public export: HostPolyakEMA"
     for sym in (
         "ExpertPagedZipSR",
