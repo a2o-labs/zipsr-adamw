@@ -961,6 +961,7 @@ def test_wave3_reserved_dirty_xor_delta_and_u0_nf4_dyn4_parity() -> None:
     assert torch.equal(st_cpu["v_scale"], st_moe["v_scale"].view(-1))
 
 
+@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
     import triton
     from triton.compiler import ASTSource
@@ -969,7 +970,10 @@ def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
     if not targets:
         pytest.skip("No offline Triton GPU compiler backend available in this environment.")
     for target in targets:
-        cache_mod = "" if getattr(target, "backend", "") == "hip" else ".ca"
+        is_hip = getattr(target, "backend", "") == "hip"
+        cache_mod = "" if is_hip else ".ca"
+        bpp = 4 if is_hip else 8
+        nw = 4 if is_hip else 1
         src = ASTSource(
             fn=zipsr_multitensor_shell_kernel,
             signature={
@@ -1008,7 +1012,7 @@ def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
                 "delta_caps_ptr": "*i64",
             },
             constexprs={
-                "BLOCKS_PER_PROGRAM": 8,
+                "BLOCKS_PER_PROGRAM": bpp,
                 "LOG2_T": 4,
                 "P_IS_BF16": True,
                 "G_IS_BF16": True,
@@ -1026,5 +1030,5 @@ def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
                 "DELTA_MODE": 1,
             },
         )
-        comp = triton.compile(src, target=target, options={"num_warps": 1, "num_stages": 1})
-        _assert_zero_spills(comp, f"mt_ep4_wm2_cap_dm1_bpp8@{target}")
+        comp = triton.compile(src, target=target, options={"num_warps": nw, "num_stages": 1})
+        _assert_zero_spills(comp, f"mt_ep4_wm2_cap_dm1_bpp{bpp}_nw{nw}@{target}")

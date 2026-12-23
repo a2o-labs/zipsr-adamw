@@ -418,7 +418,7 @@ def launch_zipsr_multitensor_delta_epilogue_step(
         return "cpu_ref"
     _prof, bpp, eff_lut, cache_mod, packed_tbl, sqrt_pair_u64, lkw, m_cb_id = prepare_triton_launch_env(
         dev, kernel_fn=zipsr_multitensor_shell_kernel, blocks_per_program=blocks_per_program,
-        use_mt_bpp=True, use_l1_lut=use_l1_lut, m_codebook=m_codebook, num_warps=num_warps,
+        use_mt_bpp=True, use_l1_lut=use_l1_lut, m_codebook=m_codebook, num_warps=4 if (num_warps is None and dev.type == "cuda" and getattr(torch.version, "hip", None) is not None) else num_warps,
         num_stages=num_stages, maxnreg=maxnreg, waves_per_eu=waves_per_eu, available=TRITON_ZIPSR_AVAILABLE,
         launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
         profile_fn=resolve_backend_profile,
