@@ -61,7 +61,7 @@ def test_backward_compat_reexports_and_shared_identities() -> None:
     import zipsr_adamw.runtime.builder as builder_mod
     import zipsr_adamw.runtime.rlvr_sync as rlvr_mod
 
-    assert zipsr_adamw.__version__ == "0.2.8.2"
+    assert zipsr_adamw.__version__ == "0.2.8.3"
 
     for name in (
         "is_dtensor",
@@ -154,7 +154,7 @@ sys.meta_path[:0] = [Blocker()]
 sys.path[:0] = [sys.argv[1]]
 
 import zipsr_adamw
-assert zipsr_adamw.__version__ == "0.2.8.2", zipsr_adamw.__version__
+assert zipsr_adamw.__version__ == "0.2.8.3", zipsr_adamw.__version__
 bare_mods = sorted(m for m in sys.modules if m == "zipsr_adamw" or m.startswith("zipsr_adamw."))
 assert len(bare_mods) == 1, f"Expected bare import=1, got {bare_mods}"
 assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}, len(zipsr_adamw.__all__)

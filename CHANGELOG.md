@@ -3,6 +3,24 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.8.3] - 2026-12-25
+
+### Added
+- **`HostPolyakEMA` `mode="swa"` (`1×` Host RAM)** with merged piecewise-constant `_swa_weight_spans` for exact weighted averaging across unaligned multi-chunk GPU staging slabs (`fae3f37`).
+- **`ZipSRAdamW.switch_mode()`** for in-place WSD cooldown transitions (`bf16_sr_noeco <-> bf16_int8_kahan`) with lazy zero-initialized `kahan_i8`, DTensor/FSDP guards, and `_mt_cache` invalidation (`fae3f37`).
+- **Refactor v2 Phase 1 governance & registries (`d8e8962`)**: typed `register_emb_rowv_ops` / `get_emb_rowv_ops` in `core/plugin.py`, shared `kernels/_epilogue_launch.py`, `runtime/ema/{__init__, schedules, aggregators, engine, dcp}.py` (`ShadowAggregator` protocol), `runtime/kernels/triton_emb_rowv.py`, and `tests/cpu/test_v029_refactor_governance.py`.
+- **Standalone A100 `124M` `4k` WSD benchmark** (`benchmarks/bench_gpt2_124m_wsd_4k.py`) and `PASS_PARITY` summary (`a3adaf9`, `c8fd27c`).
+
+### Changed
+- **`core` slim-down without relaxing AST ceilings** (`core_total_loc`: `12,971 -> 12,657 / 13,000`, `core_non_kernels_loc`: `7,580 / 8,000`, `optim.py`: `710`): relocated `triton_emb_rowv` kernel body to `runtime/kernels/` and config helpers to `core/grouping_policy.py`; slimmed `kernels/triton_emb_rowv.py` (`40` LOC) and `kernels/triton_muon_int8.py` (`26` LOC) to PEP 562 `FutureWarning` shims; split `ema.py` (`2,064 -> 51` LOC silent facade).
+- **PEP 562 `FutureWarning(stacklevel=2)` governance**: switched `_COMPAT_EXPORTS`, `kernels/__init__.py` deprecated Muon exports, and deprecated shims to `FutureWarning` (hidden from `__all__` / `__dir__()` with `v0.3.0` migration paths).
+- **Updated paper links** across docs and metadata to `arXiv:2612.32866v2` (`74600bf`).
+
+### Fixed
+- **`HostPolyakEMA(mode="polyak_window")` `O(W·N)` CPU bottleneck**: replaced full-window per-update recomputation with an `O(N)` running-sum accumulator and added `self.wait()` before `report_memory_bytes()` (`fae3f37`).
+- **Dense `EPILOGUE_MONITOR = 3` telemetry**: wired `monitor_row` / `monitor_cnt` into dense single-tensor and multi-tensor branches in `core/step_dispatch.py`, restoring non-zero `sub_ulp_update_ratio`, `cautious_active_rate`, and `step_weight_flip_ratio` (`fae3f37`).
+- **Spurious `FutureWarning` from `integrations/__init__.py`**: repointed 14 canonical exports directly to `..runtime.*` (`d8e8962`).
+
 ## [0.2.8.2] - 2026-12-24
 
 ### Added

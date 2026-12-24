@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-ZIPSR_VERSION = "0.2.8.2"
+ZIPSR_VERSION = "0.2.8.3"
 FORMULA_OVERHEAD_FACTOR = 1.07
 FORMULA_CUDA_CTX_GIB = 0.85
 COLD_WEIGHT_DEFAULT = "bfloat16"

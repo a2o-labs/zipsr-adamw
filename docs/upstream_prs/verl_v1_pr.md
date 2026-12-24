@@ -3,7 +3,7 @@
 - **CI-Enforced PR Title**: `[recipe, doc] feat: add single-GPU 16GB/24GB full-parameter GRPO recipe with ZipSRAdamW` *(matches `[{modules}] {type}: {description}`)*
 - **Status**: Draft PR blueprint (for human review BEFORE opening on `verl-project/verl`)
 - **Upstream Target**: `verl-project/verl` (renamed from `volcengine/verl`; audited `2026-12-24`, `Apache-2.0`; `verl/workers/config/optimizer.py::build_optimizer` already dynamically imports arbitrary `optimizer_impl` + `optimizer` + `override_optimizer_config` and forwards `betas` whenever `"adam"` appears in the class name — **zero core engine changes required**)
-- **Reference Package & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.8.2`, `arXiv:2612.32866`; builds on `v0.2.5` verified Gemma-4 / Qwen3.5-4B GRPO parity baselines)
+- **Reference Package & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.8.3`, `arXiv:2612.32866`; builds on `v0.2.5` verified Gemma-4 / Qwen3.5-4B GRPO parity baselines)
 
 ## Why This Recipe (3 Files, `~125` LOC, Zero Core Edits)
 

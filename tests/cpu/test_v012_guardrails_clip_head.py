@@ -65,7 +65,7 @@ def _find_group_for(opt: ZipSRAdamW, target: torch.Tensor) -> dict[str, Any]:
 
 
 def test_version_and_exports_v012_dev0() -> None:
-    assert zipsr_adamw.__version__ == "0.2.8.2"
+    assert zipsr_adamw.__version__ == "0.2.8.3"
     assert ZipSRFSDP2LMHead is LossesZipSRFSDP2LMHead
     assert "ZipSRFSDP2LMHead" in zipsr_adamw._COMPAT_EXPORTS
     assert hasattr(zipsr_adamw, "ZipSRFSDP2LMHead")
@@ -576,7 +576,7 @@ def test_item5_fsdp2_lm_head_plain_parity_mock_lifecycle_and_notebook() -> None:
     for needle in (
         "Qwen/Qwen2.5-1.5B",
         "google/gemma-4-E2B-it",
-        "zipsr-adamw==0.2.8.2",
+        "zipsr-adamw==0.2.8.3",
         "build_zipsr_adamw(",
         "gradient_checkpointing_enable()",
         "openai/gsm8k",

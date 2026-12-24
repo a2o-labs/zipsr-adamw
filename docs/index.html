@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>zipsr-adamw v0.2.8.2 — Masterless BF16 + 4-bit Stochastic-Rounded AdamW for PyTorch</title>
+  <title>zipsr-adamw v0.2.8.3 — Masterless BF16 + 4-bit Stochastic-Rounded AdamW for PyTorch</title>
   <meta name="description" content="Open-source Apache-2.0 masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (3.0625 B/p on 2D matrices) with Triton v3 CUDA/ROCm kernels, 3-domain real-model benchmarks (Qwen3.5-4B, FLUX.1-schnell 11.89B, LeRobot PushT), zipsr-export-delta, zero-VRAM HostAnchorW0/WiSE-FT, and enable_fast_full_ft().">
   <link rel="canonical" href="https://a2o-labs.github.io/zipsr-adamw/">
-  <meta property="og:title" content="zipsr-adamw v0.2.8.2 — Masterless BF16 + 4-bit SR AdamW">
+  <meta property="og:title" content="zipsr-adamw v0.2.8.3 — Masterless BF16 + 4-bit SR AdamW">
   <meta property="og:description" content="3.0625 B/p persistent 2D optimizer state. Qwen3.5-4B 73.5->34.7 GiB (497 ms), FLUX.1-schnell 11.89B fits 96GB, PushT ROCm 3.79x smaller opt, zipsr-export-delta & zero-VRAM HostAnchorW0.">
   <meta property="og:url" content="https://a2o-labs.github.io/zipsr-adamw/">
   <meta property="og:type" content="website">
@@ -15,7 +15,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareSourceCode",
     "name": "zipsr-adamw",
-    "version": "0.2.8.2",
+    "version": "0.2.8.3",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "codeRepository": "https://github.com/a2o-labs/zipsr-adamw",
     "url": "https://a2o-labs.github.io/zipsr-adamw/",
@@ -72,7 +72,7 @@
       <nav class="links" aria-label="Primary links">
         <a href="https://arxiv.org/abs/2612.32866v2">Paper (arXiv:2612.32866v2)</a>
         <a href="https://github.com/a2o-labs/zipsr-adamw">GitHub</a>
-        <a href="https://pypi.org/project/zipsr-adamw/">PyPI (v0.2.8.2)</a>
+        <a href="https://pypi.org/project/zipsr-adamw/">PyPI (v0.2.8.3)</a>
         <a href="./calculator/">VRAM &amp; RL Fleet Calculator</a>
         <a href="https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks">HF Benchmarks</a>
         <a href="./llms.txt">llms.txt</a>
@@ -92,7 +92,7 @@ pip install -U "zipsr-adamw[triton]"
     </section>
 
     <section>
-      <h2>Highlights (v0.2.0 – v0.2.8.2)</h2>
+      <h2>Highlights (v0.2.0 – v0.2.8.3)</h2>
       <table>
         <thead>
           <tr><th>Release</th><th>Feature</th><th>Verified Telemetry</th></tr>
@@ -112,6 +112,7 @@ pip install -U "zipsr-adamw[triton]"
           <tr><td><code>v0.2.8.post1</code></td><td>vLLM <code>v0.35.0</code> &amp; SGLang <code>v1.0.1</code> Compatibility</td><td>Pure-tensor sparse deltas · <code>WeightTransferEngine</code> · Python 3.14 classifier</td></tr>
           <tr><td><code>v0.2.8.1</code></td><td>Core Subtraction, Plugin Wiring, MT <code>EPILOGUE=4</code> &amp; ARM64 FDP Safety</td><td class="ok">Opt-in plugin ABI · <code>ologan-sleek&gt;=0.2.1</code> bridge · 64K-page 3-tier FDP · PyTorch matrix CI</td></tr>
           <tr><td><code>v0.2.8.2</code></td><td>CDNA3 Wave64, TE v3.0.0-rc.1 MXFP8 Compat, <code>SWIZZLE_32_4_4</code> &amp; Blackwell <code>num_stages=1</code></td><td class="ok">Wave64 <code>nw=2</code> · Fused 128×4 preswizzle (<code>0</code> spills, offline compile; live silicon pending) · <code>allow_pad_zero</code> · TLA+ <code>v1.8.0</code> SHA-256</td></tr>
+          <tr><td><code>v0.2.8.3</code></td><td><code>O(N)</code> <code>polyak_window</code>, Span-Safe <code>SWA</code>, Dense Monitor, <code>switch_mode()</code> &amp; Refactor v2 Phase 1</td><td class="ok"><code>core</code> −314 LOC (<code>12,657/13,000</code>) · <code>runtime/ema/</code> 4-file split · PEP 562 <code>FutureWarning</code> · <code>527</code> CPU + RX 7800 XT smoke</td></tr>
         </tbody>
       </table>
     </section>

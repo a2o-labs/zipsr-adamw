@@ -33,7 +33,7 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 
 ## Benchmarks
 
-Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1–v0.2.8`; `v0.2.8.2` defaults unchanged except CDNA3/CDNA2 `num_warps=2` and Blackwell `num_stages=1`):
+Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1–v0.2.8.3`; defaults unchanged from `v0.2.8.2`):
 
 | Optimizer | 2D Persistent `B/p` | A100 1.5B (VRAM / Step) | A100 3.5B (VRAM / Step) | OLMoE 6.92B (A100) | RX 7800 XT ROCm 6.4 (`124M`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -55,11 +55,11 @@ On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K d
 
 </details>
 
-## Latest Release (`v0.2.8.2`)
+## Latest Release (`v0.2.8.3`)
 
-`v0.2.8.2` adds AMD CDNA3/CDNA2 Wave64 `num_warps=2` defaults (`gfx942` offline CI), `NVIDIA/TransformerEngine v3.0.0-rc.1` MXFP8 compatibility hardening (`fc1_weight`/`fc2_weight`/`weight{i}`, `is_fsdp2` fail-closed, non-transposed `_columnwise_data`, `uint8` views, `fuse_wgrad_accumulation` guard), fused Triton `128×4` (`SWIZZLE_32_4_4`) MXFP8 preswizzle scale storage (`0` spills on `sm_89`/`sm_90`/`sm_120` offline compile, `swizzle_te_scales=True` + `allow_pad_zero` `grad_accum`/lazy-post-hook protection), Blackwell `major >= 10` `num_stages=1` tuning (`core_total_loc` `12,875 / 13,000`), and the `tla2tools.jar v1.8.0` stable-release SHA-256 refresh (`9/9` TLC checks). Live `SM100`/`SM120`/`CDNA3` silicon validation for these kernels remains queued; Colab A100 Phase 1 `124M 4k` WSD achieved `PASS_PARITY`, while `v0.2.9` awaits Phase 2A (`1.5B` WSD), and multi-node clusters / enterprise NVMe FDP WAF measurements remain reserved for `v0.3.0`.
+`v0.2.8.3` ships `HostPolyakEMA` `O(N)` incremental `polyak_window`, `1×` Host RAM span-safe weighted `mode="swa"`, dense `EPILOGUE_MONITOR = 3` telemetry wiring in `core/step_dispatch.py`, `ZipSRAdamW.switch_mode()` for in-place WSD cooldown transitions (`bf16_sr_noeco <-> bf16_int8_kahan`), Refactor v2 Phase 1 (`core_total_loc` `12,971 → 12,657 / 13,000`, `ema.py` `2,064 → 51` LOC facade over `runtime/ema/`, `triton_emb_rowv` relocated behind `core/plugin.py`, shared `kernels/_epilogue_launch.py`, and PEP 562 `FutureWarning` shim governance), the standalone `benchmarks/bench_gpt2_124m_wsd_4k.py` script, and `arXiv:2612.32866v2` links. Verified on CPU (`527 passed, 3 skipped`), dual offline `mypy 2.5.0`, `ruff`, and AMD RX 7800 XT ROCm `6.4` live smoke (`0` spills); live `SM100`/`SM120`/`CDNA3` silicon validation for `v0.2.8.2` kernels and multi-node / enterprise NVMe FDP WAF remain reserved for `v0.3.0`.
 
-See [`RELEASE_NOTES_v0.2.8.2.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/RELEASE_NOTES_v0.2.8.2.md) and [`CHANGELOG.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md).
+See [`RELEASE_NOTES_v0.2.8.3.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/RELEASE_NOTES_v0.2.8.3.md) and [`CHANGELOG.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md).
 
 ## Documentation & Integrations
 

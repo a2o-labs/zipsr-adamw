@@ -116,7 +116,7 @@ def test_rt021_01_fsdp2_5arg_pickle_and_assign_true_no_leak() -> None:
     if not hasattr(torch, "float8_e4m3fn"):
         pytest.skip("float8_e4m3fn unavailable")
 
-    assert zipsr_adamw.__version__ == "0.2.8.2"
+    assert zipsr_adamw.__version__ == "0.2.8.3"
 
     # 1. Fresh-process pickle.loads works without pre-calling make_precomputed_fp8_weight_cls.
     sub_cls = make_precomputed_fp8_weight_cls(_FakeAO5ArgWeight)
