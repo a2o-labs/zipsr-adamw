@@ -3,6 +3,20 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.8.2] - 2026-12-24
+
+### Added
+- **Fused Triton `128×4` (`SWIZZLE_32_4_4`) MXFP8 preswizzle store** (`core/kernels/step_device.py`, `core/kernels/shells.py`, `kernels/triton_fp8_epilogue.py`, `runtime/fp8_cache.py`, `core/step_dispatch.py`): backward-compatible `SWIZZLE_32_4_4: tl.constexpr = False` matching `NVIDIA/TransformerEngine@v3.0.0-rc.1` `swizzle.cu` for rowwise and both `COL_TRANSPOSED=True`/`False` columnwise scales, `0` spills on `sm_89`/`sm_90`/`sm_120` (offline compile; live SM100/SM120/CDNA3 silicon validation pending), opt-in `swizzle_te_scales=True` (mutually exclusive with `unswizzle_te_scales=True`), exact 2D padded-shape checks, and `allow_pad_zero` protection during `grad_accum` (`is_first_microbatch=False`) and lazy `_te_post_hook` binds.
+- **Offline `gfx942` CDNA3 CI compilation gate** (`ce7016e`).
+
+### Changed
+- **AMD CDNA3/CDNA2 Wave64 default**: `num_warps=2` on `gfx942`/`gfx95x`/`gfx90x` (`ce7016e`; RDNA3/4 unchanged at `num_warps=1`).
+- **Blackwell (`major >= 10`) launch profile**: `num_stages=1` in `resolve_backend_profile` (`17d4e73`; `major < 10` unchanged at `num_stages=2`, `num_warps=1` unchanged).
+- **Updated `tla2tools.jar v1.8.0` SHA-256 pin** to the `2026-12-24T01:06:33Z` stable `tlaplus/tlaplus` release (`146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89`).
+
+### Fixed
+- **`NVIDIA/TransformerEngine v3.0.0-rc.1` MXFP8 compatibility** (`bfb9038`, `b3022fc`): `LayerNormMLP` (`fc1_weight`/`fc2_weight`) & `GroupedLinear` (`weight{i}`) workspace keys, fail-closed `is_fsdp2` / `with_2d_quantization` / `_with_gemm_swizzled_scales` guards, non-transposed `_columnwise_data` (`[R, C]`), zero-copy `uint8 -> float8_e4m3fn` view binding, `fuse_wgrad_accumulation` guard, and explicit `COL_TRANSPOSED` constexpr in `ASTSource` for Triton `3.9.0 abi3`.
+
 ## [0.2.8.1] - 2026-12-24
 
 ### Added

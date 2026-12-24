@@ -961,11 +961,12 @@ def _bind_te_workspace(
     if target.swizzle_32_4_4:
         row_blocks = cols // MXFP8_BLOCK_SIZE
         if (
-            (
+            allow_pad_zero
+            and (
                 not had_bound
                 or not old_swizzle
                 or new_ptrs[1] != old_ptrs[1]
-                or (target.fresh_step < 0 and allow_pad_zero)
+                or target.fresh_step < 0
             )
             and target.row_scale is not None
             and (rows % 128 != 0 or row_blocks % 4 != 0)
@@ -974,11 +975,15 @@ def _bind_te_workspace(
         if target.mode == "mxfp8_ue8m0_dual" and target.col_scale is not None:
             col_blocks = rows // MXFP8_BLOCK_SIZE
             if (
-                not had_bound
-                or not old_swizzle
-                or new_ptrs[3] != old_ptrs[3]
-                or (target.fresh_step < 0 and allow_pad_zero)
-            ) and (cols % 128 != 0 or col_blocks % 4 != 0):
+                allow_pad_zero
+                and (
+                    not had_bound
+                    or not old_swizzle
+                    or new_ptrs[3] != old_ptrs[3]
+                    or target.fresh_step < 0
+                )
+                and (cols % 128 != 0 or col_blocks % 4 != 0)
+            ):
                 target.col_scale.zero_()
         target._te_unswizzle_ws = None
         target._on_fresh[:] = [cb for cb in target._on_fresh if cb is not _unswizzle_te_workspace]
@@ -988,6 +993,7 @@ def _bind_te_workspace(
             target._on_fresh.append(_unswizzle_te_workspace)
     else:
         target._te_unswizzle_ws = None
+        target._on_fresh[:] = [cb for cb in target._on_fresh if cb is not _unswizzle_te_workspace]
     return True
 
 
@@ -1122,7 +1128,11 @@ def attach_te_fp8_epilogue(
                 )
                 if t.row_data is None:
                     _bind_te_workspace(
-                        m, t, unswizzle_te_scales=unswizzle, swizzle_te_scales=swizzle
+                        m,
+                        t,
+                        unswizzle_te_scales=unswizzle,
+                        swizzle_te_scales=swizzle,
+                        allow_pad_zero=False,
                     )
 
         def _te_load_post(

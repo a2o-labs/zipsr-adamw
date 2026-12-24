@@ -33,7 +33,7 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 
 ## Benchmarks
 
-Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1–v0.2.8`; `v0.2.8.1` defaults unchanged: `num_warps=1`, `DEFAULT_PHILOX_ROUNDS=7`, `m_codebook="nf4"`):
+Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1–v0.2.8`; `v0.2.8.2` defaults unchanged except CDNA3/CDNA2 `num_warps=2` and Blackwell `num_stages=1`):
 
 | Optimizer | 2D Persistent `B/p` | A100 1.5B (VRAM / Step) | A100 3.5B (VRAM / Step) | OLMoE 6.92B (A100) | RX 7800 XT ROCm 6.4 (`124M`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -50,16 +50,16 @@ On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K d
 
 1. **Zero-`W_old` Async RL Sparse Delta (`EPILOGUE=4`)**: Single-pass dirty/XOR emission inside both `Single` and `MultiTensor` Triton shells (`zstd -1` XOR ratio `0.35–0.48` on `Single`; MT GPU `0`-spill verification deferred to `v0.3.0`), aligned with vLLM `v0.35.0` & SGLang `v1.0.1` (`__zipsr_idx` / `__zipsr_val_xor` / `__zipsr_val_ow`).
 2. **`io_uring O_DIRECT` / NVMe FDP DCP**: Pure-Python Linux `x86_64` and ARM64 3-tier safety (`liburing-ffi.so.2` → `libatomic.so.1` → `pwrite_odirect`), pure-JSON `.metadata` (zero `pickle`), `8.617×` vs FP32 POSIX on `x86_64` NVMe (`ext4`, Linux `6.18.37`; live `aarch64` hardware verification deferred to `v0.3.0`), one-click `AsyncZipSRCheckpointAdapter(storage_backend="iouring_fdp")`.
-3. **`0 B` GPU VRAM Tail-Averaging & RLVR Memory**: `HostPolyakEMA` (`-5.38` LAMBADA PPL on `124M`), `HostAnchorW0` + `WiSE-FT`, `emb_state_mode="row_v_int8_m"` (`1.032 B/p`), and zero-graph-break `chunked_linear_cross_entropy`.
+3. **`0 B` GPU VRAM Tail-Averaging & RLVR Memory**: `HostPolyakEMA` (`-5.38` LAMBADA PPL on `124M`), `HostAnchorW0` + `WiSE-FT`, `emb_state_mode="row_v_int8_m"` (`1.032 B/p` opt state), and zero-graph-break `chunked_linear_cross_entropy`.
 4. **Formal Verification, Blackwell Fusion & Plugin ABI**: `9/9` TLC TLA+ checks, capturable MT CUDA Graph fusion (`704 → 2` launches, `2.974×` on RX 7800 XT), and opt-in `kernel_backend` / `ZIPSR_KERNEL_BACKEND` plugin dispatch compatible with **`ologan-sleek>=0.2.1`** (live Blackwell joint run deferred to `v0.3.0`; do **not** install unrelated PyPI package `sleek==0.0.1`).
 
 </details>
 
-## Latest Release (`v0.2.8.1`)
+## Latest Release (`v0.2.8.2`)
 
-`v0.2.8.1` consolidates core subtraction (`optim.py` `661` L, `core_total_loc` `12,747` L), opt-in `kernel_backend` / `ZIPSR_KERNEL_BACKEND` (with `ologan-sleek>=0.2.1` kw-MT bridge), `MultiTensor` `EPILOGUE=4` contiguous delta slab, Linux `aarch64` `io_uring`/FDP 3-tier safety (`O_DIRECT = 0x10000`, `64 KiB` page alignment), `AsyncZipSRCheckpointAdapter(storage_backend="iouring_fdp")`, weekly PyTorch matrix CI (`2.4`/`2.6`/`latest`/`3.14`/`nightly`), and `4`-rank `2D DeviceMesh` CPU `gloo` coverage. Live `aarch64`, MT `EPILOGUE=4` GPU `0`-spill, `ologan-sleek>=0.2.1` Blackwell runs, multi-node clusters, and enterprise NVMe FDP WAF measurements remain reserved for `v0.3.0`.
+`v0.2.8.2` adds AMD CDNA3/CDNA2 Wave64 `num_warps=2` defaults (`gfx942` offline CI), `NVIDIA/TransformerEngine v3.0.0-rc.1` MXFP8 compatibility hardening (`fc1_weight`/`fc2_weight`/`weight{i}`, `is_fsdp2` fail-closed, non-transposed `_columnwise_data`, `uint8` views, `fuse_wgrad_accumulation` guard), fused Triton `128×4` (`SWIZZLE_32_4_4`) MXFP8 preswizzle scale storage (`0` spills on `sm_89`/`sm_90`/`sm_120` offline compile, `swizzle_te_scales=True` + `allow_pad_zero` `grad_accum`/lazy-post-hook protection), Blackwell `major >= 10` `num_stages=1` tuning (`core_total_loc` `12,875 / 13,000`), and the `tla2tools.jar v1.8.0` stable-release SHA-256 refresh (`9/9` TLC checks). Live `SM100`/`SM120`/`CDNA3` silicon validation for these kernels remains queued; `v0.2.9` is held off pending Colab A100 Phase 1, and multi-node clusters / enterprise NVMe FDP WAF measurements remain reserved for `v0.3.0`.
 
-See [`RELEASE_NOTES_v0.2.8.1.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/RELEASE_NOTES_v0.2.8.1.md) and [`CHANGELOG.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md).
+See [`RELEASE_NOTES_v0.2.8.2.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/RELEASE_NOTES_v0.2.8.2.md) and [`CHANGELOG.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md).
 
 ## Documentation & Integrations
 

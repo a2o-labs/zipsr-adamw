@@ -6,7 +6,7 @@ set -euo pipefail
 
 TLA_VERSION="v1.8.0"
 TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
-TLA_SHA256="b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
+TLA_SHA256="146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89"
 DOWNLOAD=0
 
 if [ $# -gt 0 ]; then

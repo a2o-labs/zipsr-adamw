@@ -466,3 +466,42 @@ def test_resolve_backend_profile_blackwell_num_stages(
     finally:
         backend._BACKEND_PROFILE_CACHE.clear()
         backend._BACKEND_PROFILE_CACHE.update(saved)
+
+
+def test_te_lazy_workspace_post_hook_preserves_live_scales() -> None:
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("torch.float8_e4m3fn unavailable")
+
+    class _LazyTELinear(nn.Module):
+        def __init__(self, rows: int, cols: int) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(rows, cols, dtype=torch.bfloat16))
+            self._fp8_workspaces: dict[str, Any] = {}
+            self._rows, self._cols = rows, cols
+
+        def forward(self, x: torch.Tensor, is_first_microbatch: bool | None = None) -> torch.Tensor:
+            if "weight" not in self._fp8_workspaces:
+                self._fp8_workspaces["weight"] = _make_swizzled_te_ws(
+                    self._rows, self._cols, sentinel=0x7F
+                )
+            return x @ self.weight.t()
+
+    mod = _LazyTELinear(64, 128)
+    opt = ZipSRAdamW(mod, lr=1e-3, mode="bf16_sr_noeco", warn_untagged_params=False)
+    h = attach_te_fp8_epilogue(mod, opt, mode="mxfp8_ue8m0_dual", swizzle_te_scales=True)
+    x = torch.randn(4, 128, dtype=torch.bfloat16)
+    mod(x)
+    ws = mod._fp8_workspaces["weight"]
+    assert bool((ws._rowwise_scale_inv == 0x7F).all())
+    assert bool((ws._columnwise_scale_inv == 0x7F).all())
+    h.detach()
+
+    mod2 = _LazyTELinear(64, 128)
+    opt2 = ZipSRAdamW(mod2, lr=1e-3, mode="bf16_sr_noeco", warn_untagged_params=False)
+    h2 = attach_te_fp8_epilogue(mod2, opt2, mode="mxfp8_ue8m0_dual", swizzle_te_scales=True)
+    ws2 = _make_swizzled_te_ws(64, 128, sentinel=0x7F)
+    mod2._fp8_workspaces["weight"] = ws2
+    mod2(x, is_first_microbatch=False)
+    assert bool((ws2._rowwise_scale_inv == 0x7F).all())
+    assert bool((ws2._columnwise_scale_inv == 0x7F).all())
+    h2.detach()

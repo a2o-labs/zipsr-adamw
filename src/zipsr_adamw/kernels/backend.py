@@ -178,7 +178,12 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
     """Resolve and cache hardware-tuned Triton v3 defaults for CUDA/ROCm/XPU/CPU."""
     dev = torch.device(device)
     hip_ver = getattr(torch.version, "hip", None)
-    key = (dev.type, dev.index, str(hip_ver) if hip_ver is not None else None)
+    eff_idx = (
+        torch.cuda.current_device()
+        if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available())
+        else dev.index
+    )
+    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None)
     cached = _BACKEND_PROFILE_CACHE.get(key)
     if cached is not None:
         return cached
