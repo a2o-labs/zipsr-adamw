@@ -55,7 +55,7 @@ def build_verl_tier0_config(
     state_format: str = "auto",
 ) -> dict[str, Any]:
     """Return a zero-code `verl` `FSDPOptimizerConfig` dict safe for unnamed iterators."""
-    from ..kernels.triton_emb_rowv import resolve_preset
+    from ..core.grouping_policy import resolve_preset
 
     mode_res, _caut_unused, emb_mode_res = resolve_preset(
         preset,
@@ -160,7 +160,8 @@ class ZipSRVerlAdamW(ZipSRAdamW):
         require_param_names_for_cautious: bool = True,
         **kwargs: Any,
     ) -> None:
-        from ..kernels.triton_emb_rowv import normalize_emb_state_mode, resolve_preset
+        from ..core.grouping_policy import normalize_emb_state_mode, resolve_preset
+        from ..runtime.kernels import triton_emb_rowv as _emb_rowv_ops  # noqa: F401
 
         mode_res, use_cautious_res, emb_mode_raw = resolve_preset(
             preset,

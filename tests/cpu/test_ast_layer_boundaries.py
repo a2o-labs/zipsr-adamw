@@ -207,7 +207,9 @@ def test_ast_single_triton_adamw_core() -> None:
         {"m_new", "m_prev", "v_pos", "sqrt_v_bc2", "m_next", "v_row_new"}
     )
     allowed_4bit_core = {("core/kernels/step_device.py", "_zipsr_adamw_block_step_device")}
-    allowed_moment_non4bit = {("kernels/triton_emb_rowv.py", "_emb_row_v_fp32_m_int8_kernel")}
+    allowed_moment_non4bit = {
+        ("runtime/kernels/triton_emb_rowv.py", "_emb_row_v_fp32_m_int8_kernel")
+    }
 
     found_4bit: set[tuple[str, str]] = set()
     found_moment: set[tuple[str, str]] = set()

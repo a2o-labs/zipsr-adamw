@@ -376,7 +376,7 @@ def _build_groups_from_named_params(
     preserve_user_decay_1d: bool = False,
     profile: ArchProfile | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    from .kernels.triton_emb_rowv import normalize_emb_state_mode
+    from .core.grouping_policy import normalize_emb_state_mode
 
     prof = _DEFAULT_PROF if profile is None else profile
     canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(

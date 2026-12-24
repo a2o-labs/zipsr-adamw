@@ -24,7 +24,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-import zipsr_adamw.ema as ema_mod
+import zipsr_adamw.runtime.ema.aggregators as ema_mod
 from zipsr_adamw.ema import HostEDM2MultiEMA, HostPolyakEMA
 
 

@@ -21,7 +21,7 @@ from typing import Any
 
 import torch
 
-from .._dtensor import is_dtensor, is_shard_placement, unwrap_local
+from .._dtensor import unwrap_local
 from ..core.kernels.shells import (
     _zipsr_mt_cap_prep_kernel,
     check_epilogue_supported,
@@ -32,11 +32,11 @@ from ..core.kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA
 from ..core.step_cpu import step_quant_cpu_or_eager
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from ..seed import to_signed_i64
+from ._epilogue_launch import prepare_epilogue_launch, unwrap_checked
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,
     WEIGHT_MODE_BF16_SR_NOECO,
     WEIGHT_MODE_FP32_MASTER,
-    advance_step_and_validate_lr,
     build_zipsr_v3_l1_tables,
     extract_and_validate_4bit_state,
     prepare_triton_launch_env,
@@ -237,13 +237,6 @@ def _check_mt_delta_buffers(bufs: MultiTensorDeltaBuffers, dev: torch.device, n_
         )
 
 
-def _unwrap_check(t: torch.Tensor, name: str, allow_sharded: bool) -> torch.Tensor:
-    if is_dtensor(t) and not allow_sharded:
-        if any(is_shard_placement(pl) for pl in getattr(t, "placements", ())):
-            raise ValueError(f"Sharded DTensor {name!r} rejected; pass allow_sharded_dtensor=True.")
-    return unwrap_local(t)
-
-
 def _validate_delta_common(weight_mode: int, delta_mode: int, m_codebook: str) -> None:
     check_epilogue_supported(EPILOGUE_DIRTY_XOR_DELTA)
     if int(weight_mode) == WEIGHT_MODE_FP32_MASTER:
@@ -257,8 +250,8 @@ def _validate_delta_common(weight_mode: int, delta_mode: int, m_codebook: str) -
 def _validate_bf16_tensor_and_state(
     p: torch.Tensor, g: torch.Tensor, state: dict[str, Any], weight_mode: int, allow_sharded: bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int, int]:  # fmt: skip
-    p_plain = _unwrap_check(p, "p", allow_sharded)
-    g_plain = _unwrap_check(g, "g", allow_sharded)
+    p_plain = unwrap_checked(p, "p", allow_sharded)
+    g_plain = unwrap_checked(g, "g", allow_sharded)
     if p_plain.dtype != torch.bfloat16:
         raise TypeError(f"EPILOGUE_DIRTY_XOR_DELTA (4) requires bfloat16 param, got {p_plain.dtype}.")  # fmt: skip
     n_el = p_plain.numel()
@@ -338,36 +331,36 @@ def launch_zipsr_delta_epilogue_step(
         state["step"] = st_cpu.get("step", state.get("step", 0))
         _cpu_emit_into_slice(w_old, p_plain.detach(), delta_buffers.idx_i32, delta_buffers.val_u16, delta_buffers.cursor_i32, delta_buffers.overflow_i32, cap, delta_mode=int(delta_mode))  # fmt: skip
         return "cpu_ref"
-    adv = advance_step_and_validate_lr(
-        state, lr=lr, beta1=beta1, beta2=beta2, dev=dev, lr_scale=lr_scale,
+    ctx = prepare_epilogue_launch(
+        p_plain, state, kernel_fn=zipsr_single_shell_kernel, state_format="packed",
+        weight_mode=weight_mode, lr=lr, beta1=beta1, beta2=beta2, lr_scale=lr_scale,
         capturable=bool(capturable or isinstance(state.get("step"), torch.Tensor)),
         step_t=step_t, step_counter=step_counter, is_first_step=is_first_step, strict_step_t=True,
+        blocks_per_program=blocks_per_program, use_l1_lut=use_l1_lut, m_codebook=m_codebook,
+        num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg, waves_per_eu=waves_per_eu,
+        allow_sharded=allow_sharded_dtensor, empty_kahan_fallback=True,
+        preextracted_state=(m_q, m_sc, v_q, v_sc, k_plain), dummy_on_m_scale=True,
     )  # fmt: skip
-    if not adv.ok:
+    if ctx is None:
         return "triton"
-    k_arg = k_plain if k_plain is not None else torch.empty(0, dtype=torch.int8, device=dev)
-    _prof, bpp, eff_lut, cache_mod, packed_tbl, sqrt_pair_u64, lkw, m_cb_id = prepare_triton_launch_env(
-        dev, kernel_fn=zipsr_single_shell_kernel, blocks_per_program=blocks_per_program,
-        use_l1_lut=use_l1_lut, m_codebook=m_codebook, num_warps=num_warps, num_stages=num_stages,
-        maxnreg=maxnreg, waves_per_eu=waves_per_eu, available=TRITON_ZIPSR_AVAILABLE,
-        launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
-        profile_fn=resolve_backend_profile,
-    )  # fmt: skip
-    zipsr_single_shell_kernel[(triton.cdiv(n_blk, bpp),)](
-        p_plain, g_plain, m_q, m_sc, v_q, v_sc, k_arg, packed_tbl, sqrt_pair_u64, n_el, adv.lr_f,
-        adv.lr_t if adv.lr_t is not None else p_plain, adv.step_dev if adv.step_dev is not None else m_sc,
-        adv.lr_sc_dev if adv.lr_sc_dev is not None else m_sc, adv.step_int, float(beta1), float(beta2),
-        float(adv.inv_bc1), float(adv.bc1), float(adv.inv_sqrt_bc2), float(eps), float(weight_decay),
-        float(eco_ef_gain), float(eco_ef_cap), to_signed_i64(int(base_seed)),
-        fp8_row_data_ptr=p_plain, fp8_row_scale_ptr=m_sc, amax_out_ptr=m_sc, n_cols=1,
-        tgt_ptr=p_plain, tgt_kahan_ptr=k_arg, tau=0.0, tau_ptr=m_sc, monitor_row_ptr=m_sc, monitor_cnt_ptr=m_sc,
-        BLOCKS_PER_PROGRAM=bpp, IS_FIRST_STEP=adv.is_first, WEIGHT_MODE=int(weight_mode),
-        USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr), USE_L1_LUT=eff_lut,
-        PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=adv.use_cap, HAS_LR_PTR=adv.use_cap,
-        HAS_LR_SCALE=(adv.lr_sc_dev is not None), LUT_CACHE_MOD=cache_mod, EPILOGUE=EPILOGUE_DIRTY_XOR_DELTA,
-        M_CODEBOOK=m_cb_id, delta_idx_ptr=delta_buffers.idx_i32, delta_val_ptr=delta_buffers.val_u16,
-        delta_cursor_ptr=delta_buffers.cursor_i32, delta_ovf_ptr=delta_buffers.overflow_i32,
-        delta_max_entries=cap, DELTA_MODE=int(delta_mode), **lkw,
+    zipsr_single_shell_kernel[(triton.cdiv(n_blk, ctx.bpp),)](
+        p_plain, g_plain, ctx.m_q, ctx.m_scale, ctx.v_q, ctx.v_scale, ctx.kahan_ptr,
+        ctx.tbl_f32, ctx.tbl_u64, n_el, ctx.lr_val, ctx.lr_ptr_arg, ctx.step_ptr,
+        ctx.lr_scale_ptr, ctx.step_next, float(beta1), float(beta2),
+        float(ctx.inv_bc1), float(ctx.bc1), float(ctx.inv_sqrt_bc2), float(eps),
+        float(weight_decay), float(eco_ef_gain), float(eco_ef_cap), to_signed_i64(int(base_seed)),
+        fp8_row_data_ptr=p_plain, fp8_row_scale_ptr=ctx.m_scale, amax_out_ptr=ctx.m_scale, n_cols=1,
+        tgt_ptr=p_plain, tgt_kahan_ptr=ctx.kahan_ptr, tau=0.0, tau_ptr=ctx.m_scale,
+        monitor_row_ptr=ctx.m_scale, monitor_cnt_ptr=ctx.m_scale,
+        BLOCKS_PER_PROGRAM=ctx.bpp, IS_FIRST_STEP=ctx.adv.is_first, WEIGHT_MODE=int(weight_mode),
+        USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr), USE_L1_LUT=ctx.eff_l1,
+        PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=ctx.captured_step,
+        HAS_LR_PTR=ctx.captured_step, HAS_LR_SCALE=ctx.has_lr_scale,
+        LUT_CACHE_MOD=ctx.cache_mod, EPILOGUE=EPILOGUE_DIRTY_XOR_DELTA,
+        M_CODEBOOK=ctx.m_cb_id, delta_idx_ptr=delta_buffers.idx_i32,
+        delta_val_ptr=delta_buffers.val_u16, delta_cursor_ptr=delta_buffers.cursor_i32,
+        delta_ovf_ptr=delta_buffers.overflow_i32, delta_max_entries=cap,
+        DELTA_MODE=int(delta_mode), **ctx.lk,
     )  # fmt: skip
     return "triton"
 

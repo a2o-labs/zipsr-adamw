@@ -55,7 +55,7 @@ from ..kernels.plugin_api import (
 from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
 from ..seed import to_signed_i64
 from .kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
-from .plugin import active_monitor_step, record_optimizer_step_stats
+from .plugin import active_monitor_step, get_emb_rowv_ops, record_optimizer_step_stats
 from .runtime_meta import get_param_name
 from .state_subclass import ZipSRState4Bit, is_zipsr_state_4bit, wrap_local_state_for_dtensor
 from .step_cpu import detect_active_expert_mask, init_moe3d_expert_state
@@ -451,7 +451,7 @@ def step_emb_rowv_param(
     wd: float, capturable: bool, lr_scale: torch.Tensor | None = None,
 ) -> None:  # fmt: skip
     """Dispatch a `row_v_int8_m` embedding step unwrapping any `Shard(0)` DTensor state."""
-    from ..kernels.triton_emb_rowv import launch_emb_rowv_int8_m_step
+    _, launch_emb_rowv_int8_m_step = get_emb_rowv_ops()
 
     local_st = {k: (st[k] if k == "step" else unwrap_local(st[k])) for k in ("step", "v_row", "m_q_i8", "m_scale_i8")}  # fmt: skip
     launch_emb_rowv_int8_m_step(
@@ -489,7 +489,7 @@ def init_param_state(
     p_local, dev = unwrap_local(p), unwrap_local(p).device
     step_val: int | torch.Tensor = torch.zeros((), dtype=torch.float32, device=dev) if capturable else 0  # fmt: skip
     if use_emb_rowv:
-        from ..kernels.triton_emb_rowv import init_emb_rowv_state
+        init_emb_rowv_state, _ = get_emb_rowv_ops()
 
         est = init_emb_rowv_state(p_local, capturable=capturable, block_c=block_size)
         if is_dtensor(p):

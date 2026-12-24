@@ -34,12 +34,12 @@ from zipsr_adamw import (
     tag_zipsr_param_groups,
     unfreeze_module_for_zipsr,
 )
+from zipsr_adamw.core.grouping_policy import normalize_emb_state_mode
 from zipsr_adamw.grouping import (
     _DIT_COND_FP32_TOKENS,
     _VLA_FP32_HEAD_TOKENS,
     is_modality_fp32_param_name,
 )
-from zipsr_adamw.kernels.triton_emb_rowv import normalize_emb_state_mode
 
 
 class AdaLayerNormZero(nn.Module):

@@ -33,15 +33,10 @@ from ..core.kernels.step_device import EPILOGUE_TARGET_EMA, _pack_kahan_i8_sr_tr
 from ..core.step_cpu import step_quant_cpu_or_eager
 from ..quant import ADAMW4BIT_BLOCK_SIZE, bf16_half_ulp_f32, fp32_to_bf16_sr_u16, philox4x32
 from ..seed import to_signed_i64
+from ._epilogue_launch import prepare_epilogue_launch, validate_optional_scalar_on_device
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,
-    advance_step_and_validate_lr,
-    build_zipsr_v3_l1_tables,
-    extract_and_validate_4bit_state,
-    prepare_triton_launch_env,
-    resolve_backend_profile,
     triton,
-    triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
 
@@ -264,11 +259,9 @@ def launch_zipsr_target_ema_step(
     if target_mode == "bf16_kahan_sr" and tgt_kahan is None:
         tgt_kahan = torch.zeros_like(tgt_local, dtype=torch.int8)
 
-    lr_scale_ok = lr_scale is None or (
-        isinstance(lr_scale, torch.Tensor) and lr_scale.ndim == 0 and lr_scale.device == dev
-    )
+    lr_scale_ok = validate_optional_scalar_on_device(lr_scale, dev)
     tau_is_tensor = isinstance(tau, torch.Tensor)
-    tau_ok = (not isinstance(tau, torch.Tensor)) or (tau.ndim == 0 and tau.device == dev)
+    tau_ok = validate_optional_scalar_on_device(tau if isinstance(tau, torch.Tensor) else None, dev)
     can_triton = (
         bool(use_triton)
         and TRITON_ZIPSR_AVAILABLE
@@ -305,50 +298,39 @@ def launch_zipsr_target_ema_step(
         )  # fmt: skip
         return "cpu_ref_target_ema", tk_out
 
-    m_q, m_scale, v_q, v_scale, k_raw = extract_and_validate_4bit_state(
-        st, state_format, p_local, weight_mode=weight_mode, alloc_kahan_shape=tuple(p_local.shape)
-    )
-    kahan_ptr = k_raw if k_raw is not None else p_local
     tk_ptr = tgt_kahan if tgt_kahan is not None else p_local
-    has_lr_scale = lr_scale is not None
-    has_lr_ptr = isinstance(lr, torch.Tensor)
-    sa = advance_step_and_validate_lr(
-        st, lr=lr, beta1=beta1, beta2=beta2, dev=dev, lr_scale=lr_scale,
-        capturable=bool(capturable or tau_is_tensor),
+    ctx = prepare_epilogue_launch(
+        p_local, st, kernel_fn=zipsr_adamw_4bit_target_ema_v3_kernel, state_format=state_format,
+        weight_mode=weight_mode, lr=lr, beta1=beta1, beta2=beta2, lr_scale=lr_scale,
+        capturable=bool(capturable or tau_is_tensor), blocks_per_program=blocks_per_program,
+        use_l1_lut=use_l1_lut, num_warps=num_warps, num_stages=num_stages,
     )  # fmt: skip
-    if not sa.ok:
+    if ctx is None:
         return "skipped_invalid_lr", tgt_kahan
-    use_captured = sa.use_cap
-    if use_captured:
-        tau_t = tau.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(tau, torch.Tensor) else torch.tensor(float(tau), dtype=torch.float32, device=dev)  # fmt: skip
-        lr_val, lr_ptr_arg = (0.0 if has_lr_ptr else float(lr)), (sa.lr_t if has_lr_ptr else p_local)  # fmt: skip
-        step_t, step_next, inv_bc1, bc1, inv_sqrt_bc2, is_first_step, tau_val = sa.step_dev, 1, 1.0, 1.0, 1.0, False, 0.0  # fmt: skip
+    if ctx.captured_step:
+        tau_t = (
+            tau.to(device=dev, dtype=torch.float32).reshape(())
+            if isinstance(tau, torch.Tensor)
+            else torch.tensor(float(tau), dtype=torch.float32, device=dev)
+        )
+        tau_val = 0.0
     else:
-        step_t, step_next, inv_bc1, bc1, inv_sqrt_bc2, is_first_step = p_local, sa.step_int, sa.inv_bc1, sa.bc1, sa.inv_sqrt_bc2, sa.is_first  # fmt: skip
-        tau_t, lr_val, lr_ptr_arg, tau_val = p_local, sa.lr_f, p_local, float(tau)
-    prof, bpp, eff_l1, _cm, tbl_f32, tbl_u64, lk, _cb = prepare_triton_launch_env(
-        dev, kernel_fn=zipsr_adamw_4bit_target_ema_v3_kernel,
-        blocks_per_program=blocks_per_program, use_l1_lut=use_l1_lut,
-        num_warps=num_warps, num_stages=num_stages, available=TRITON_ZIPSR_AVAILABLE,
-        launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
-        profile_fn=resolve_backend_profile,
-    )  # fmt: skip
-    lr_scale_ptr = lr_scale if has_lr_scale else p_local
-    zipsr_adamw_4bit_target_ema_v3_kernel[(triton.cdiv(p_local.numel() // block_size, bpp),)](
-        p_local, g_local, m_q, m_scale, v_q, v_scale, kahan_ptr,
-        tbl_f32, tbl_u64, p_local.numel(), lr_val, lr_ptr_arg, step_t, lr_scale_ptr,
-        step_next, float(beta1), float(beta2), inv_bc1, bc1, inv_sqrt_bc2,
-        float(eps), float(weight_decay), float(eco_ef_gain), float(eco_ef_cap),
+        tau_t, tau_val = p_local, float(tau)
+    zipsr_adamw_4bit_target_ema_v3_kernel[(triton.cdiv(p_local.numel() // block_size, ctx.bpp),)](
+        p_local, g_local, ctx.m_q, ctx.m_scale, ctx.v_q, ctx.v_scale, ctx.kahan_ptr,
+        ctx.tbl_f32, ctx.tbl_u64, p_local.numel(), ctx.lr_val, ctx.lr_ptr_arg, ctx.step_ptr,
+        ctx.lr_scale_ptr, ctx.step_next, float(beta1), float(beta2), ctx.inv_bc1, ctx.bc1,
+        ctx.inv_sqrt_bc2, float(eps), float(weight_decay), float(eco_ef_gain), float(eco_ef_cap),
         to_signed_i64(base_seed),
-        fp8_row_data_ptr=p_local, fp8_row_scale_ptr=m_scale, amax_out_ptr=m_scale, n_cols=1,
+        fp8_row_data_ptr=p_local, fp8_row_scale_ptr=ctx.m_scale, amax_out_ptr=ctx.m_scale, n_cols=1,
         tgt_ptr=tgt_local, tgt_kahan_ptr=tk_ptr, tau=tau_val, tau_ptr=tau_t,
-        monitor_row_ptr=m_scale, monitor_cnt_ptr=m_scale,
-        BLOCKS_PER_PROGRAM=bpp, IS_FIRST_STEP=is_first_step, WEIGHT_MODE=int(weight_mode),
-        USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr), USE_L1_LUT=eff_l1,
-        PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=use_captured,
-        HAS_LR_PTR=has_lr_ptr, HAS_LR_SCALE=has_lr_scale, CAPTURED_STEP=use_captured,
-        LUT_CACHE_MOD=prof.lut_cache_mod, EPILOGUE=EPILOGUE_TARGET_EMA,
-        TARGET_MODE=t_mode_int, **lk,
+        monitor_row_ptr=ctx.m_scale, monitor_cnt_ptr=ctx.m_scale,
+        BLOCKS_PER_PROGRAM=ctx.bpp, IS_FIRST_STEP=ctx.is_first_step, WEIGHT_MODE=int(weight_mode),
+        USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr), USE_L1_LUT=ctx.eff_l1,
+        PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=ctx.captured_step,
+        HAS_LR_PTR=ctx.has_lr_ptr, HAS_LR_SCALE=ctx.has_lr_scale, CAPTURED_STEP=ctx.captured_step,
+        LUT_CACHE_MOD=ctx.prof.lut_cache_mod, EPILOGUE=EPILOGUE_TARGET_EMA,
+        TARGET_MODE=t_mode_int, **ctx.lk,
     )  # fmt: skip
     return "triton_target_ema", tgt_kahan
 

@@ -235,7 +235,8 @@ def test_rt20_19_lazy_imports_and_public_all_exports(tmp_path: Path) -> None:
         "launch_muon_bf16_sr_writeback",
         "compute_muon_trunk_bytes_per_param",
     ):
-        assert ksym in zk.__all__
+        assert ksym in zk._COMPAT_EXPORTS
+        assert ksym not in zk.__all__
         assert hasattr(zk, ksym)
 
     # Stubbed axolotl & torchao on PYTHONPATH must NOT be loaded by import zipsr_adamw or integrations.axolotl!

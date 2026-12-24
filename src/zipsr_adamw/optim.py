@@ -29,6 +29,7 @@ from ._device import get_device_module, is_accelerator_tensor, is_triton_device
 from ._dtensor import has_non_dim0_shard, wrap_like_dtensor
 from ._dtensor import is_dtensor as _is_dtensor
 from ._dtensor import unwrap_local as _unwrap_local
+from .core.grouping_policy import normalize_emb_state_mode, resolve_preset
 from .core.plugin import (
     StepContext,
     StepControllerProtocol,
@@ -97,7 +98,6 @@ from .core.step_dispatch import (
 )
 from .kernels.backend import validate_m_codebook
 from .kernels.plugin_api import ZipSRKernelBackend
-from .kernels.triton_emb_rowv import normalize_emb_state_mode, resolve_preset
 from .kernels.triton_v3 import (
     TRITON_ZIPSR_AVAILABLE,
     WEIGHT_MODE_FP32_MASTER,

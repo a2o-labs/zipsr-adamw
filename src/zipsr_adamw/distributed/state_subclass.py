@@ -11,28 +11,54 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Backward-compatible re-export shim; canonical module is `zipsr_adamw.core.state_subclass`."""
+"""Deprecated PEP 562 shim; import from `zipsr_adamw.core.state_subclass` (removed in v0.3.0)."""
 
 from __future__ import annotations
 
-from typing import Any
+import importlib
+import warnings
+from typing import TYPE_CHECKING, Any
 
-from ..core import state_subclass as _canonical
-from ..core.state_subclass import (
-    TORCHAO_BASE_AVAILABLE,
-    ZipSRState4Bit,
-    is_zipsr_state_4bit,
-    wrap_local_state_for_dtensor,
+if TYPE_CHECKING:
+    from ..core.state_subclass import (
+        TORCHAO_BASE_AVAILABLE as TORCHAO_BASE_AVAILABLE,
+    )
+    from ..core.state_subclass import (
+        ZipSRState4Bit as ZipSRState4Bit,
+    )
+    from ..core.state_subclass import (
+        is_zipsr_state_4bit as is_zipsr_state_4bit,
+    )
+    from ..core.state_subclass import (
+        wrap_local_state_for_dtensor as wrap_local_state_for_dtensor,
+    )
+
+_TARGET = "zipsr_adamw.core.state_subclass"
+_DEPRECATED = frozenset(
+    {
+        "TORCHAO_BASE_AVAILABLE",
+        "ZipSRState4Bit",
+        "is_zipsr_state_4bit",
+        "wrap_local_state_for_dtensor",
+    }
 )
+__all__: list[str] = []
 
 
 def __getattr__(name: str) -> Any:
-    return getattr(_canonical, name)
+    mod = importlib.import_module(_TARGET)
+    if not hasattr(mod, name):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    warnings.warn(
+        f"`{__name__}.{name}` is deprecated and will be removed in v0.3.0; "
+        f"import from `{_TARGET}` instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
 
 
-__all__ = [
-    "TORCHAO_BASE_AVAILABLE",
-    "ZipSRState4Bit",
-    "is_zipsr_state_4bit",
-    "wrap_local_state_for_dtensor",
-]
+def __dir__() -> list[str]:
+    return sorted(k for k in globals() if k not in _DEPRECATED)

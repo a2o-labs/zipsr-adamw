@@ -11,30 +11,52 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Backward-compatible re-export shim; canonical module is `zipsr_adamw.runtime.tensor_bucket`."""
+"""Deprecated PEP 562 shim; import from `zipsr_adamw.runtime.tensor_bucket` (removed in v0.3.0)."""
 
 from __future__ import annotations
 
-from typing import Any
+import importlib
+import warnings
+from typing import TYPE_CHECKING, Any
 
-from ..runtime import tensor_bucket as _canonical
-from ..runtime.tensor_bucket import (
-    FlattenedTensorMetadata,
-    ZipSRFlattenedTensorBucket,
-    _ipc_shareable_allocations,
-    pack_flattened_bucket_payloads,
-    resolve_sglang_bucket_primitives,
+if TYPE_CHECKING:
+    from ..runtime.tensor_bucket import FlattenedTensorMetadata as FlattenedTensorMetadata
+    from ..runtime.tensor_bucket import ZipSRFlattenedTensorBucket as ZipSRFlattenedTensorBucket
+    from ..runtime.tensor_bucket import _ipc_shareable_allocations as _ipc_shareable_allocations
+    from ..runtime.tensor_bucket import (
+        pack_flattened_bucket_payloads as pack_flattened_bucket_payloads,
+    )
+    from ..runtime.tensor_bucket import (
+        resolve_sglang_bucket_primitives as resolve_sglang_bucket_primitives,
+    )
+
+_TARGET = "zipsr_adamw.runtime.tensor_bucket"
+_DEPRECATED = frozenset(
+    {
+        "FlattenedTensorMetadata",
+        "ZipSRFlattenedTensorBucket",
+        "_ipc_shareable_allocations",
+        "pack_flattened_bucket_payloads",
+        "resolve_sglang_bucket_primitives",
+    }
 )
+__all__: list[str] = []
 
 
 def __getattr__(name: str) -> Any:
-    return getattr(_canonical, name)
+    mod = importlib.import_module(_TARGET)
+    if not hasattr(mod, name):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    warnings.warn(
+        f"`{__name__}.{name}` is deprecated and will be removed in v0.3.0; "
+        f"import from `{_TARGET}` instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
 
 
-__all__ = [
-    "FlattenedTensorMetadata",
-    "ZipSRFlattenedTensorBucket",
-    "_ipc_shareable_allocations",
-    "pack_flattened_bucket_payloads",
-    "resolve_sglang_bucket_primitives",
-]
+def __dir__() -> list[str]:
+    return sorted(k for k in globals() if k not in _DEPRECATED)

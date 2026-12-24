@@ -20,7 +20,23 @@ optional integrations (`axolotl`, `torchao`, `vllm`, `sglang`, `trl`, `verl`, `b
 from __future__ import annotations
 
 import importlib
-from typing import Any
+import warnings
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .anchor import HostAnchorW0 as HostAnchorW0
+    from .core.state_subclass import ZipSRState4Bit as ZipSRState4Bit
+    from .distributed.layer_pager import LayerPagedZipSR as LayerPagedZipSR
+    from .ema import HostPolyakEMA as HostPolyakEMA
+    from .fast_full_ft import enable_fast_full_ft as enable_fast_full_ft
+    from .grouping import split_zipsr_param_groups as split_zipsr_param_groups
+    from .integrations.muon import MuonWithZipSRAux as MuonWithZipSRAux
+    from .losses import chunked_linear_cross_entropy as chunked_linear_cross_entropy
+    from .monitor import ZipSRMonitor as ZipSRMonitor
+    from .optim import ZipSRAdamW as ZipSRAdamW
+    from .runtime.builder import ZipSRBundle as ZipSRBundle
+    from .runtime.builder import build_zipsr_adamw as build_zipsr_adamw
+    from .runtime.presets import build_zipsr_preset as build_zipsr_preset
 
 __version__ = "0.2.8.2"
 
@@ -185,11 +201,20 @@ def __getattr__(name: str) -> Any:
     if spec is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = spec
+    if name in _COMPAT_EXPORTS:
+        warnings.warn(
+            f"`zipsr_adamw.{name}` is deprecated and will be removed in v0.3.0; "
+            f"import `{attr_name}` from `zipsr_adamw{mod_name}` instead.",
+            FutureWarning,
+            stacklevel=2,
+        )
     mod = importlib.import_module(mod_name, __name__)
+    if name == "ZipSRAdamW":
+        importlib.import_module(".runtime.kernels.triton_emb_rowv", __name__)
     val = getattr(mod, attr_name)
     globals()[name] = val
     return val
 
 
 def __dir__() -> list[str]:
-    return sorted(list(globals().keys()) + __all__)
+    return sorted({k for k in globals() if k not in _COMPAT_EXPORTS} | set(__all__))

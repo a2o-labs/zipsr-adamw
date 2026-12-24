@@ -71,7 +71,7 @@ def test_ema_materialize_dtensor_never_uses_non_cpu_mesh() -> None:
 
         with (
             patch(
-                "zipsr_adamw.ema.cpu_mirror_mesh",
+                "zipsr_adamw.runtime.ema.dcp.cpu_mirror_mesh",
                 return_value=type("_CM", (), {"device_type": "cpu"})(),
             ),
             patch.object(

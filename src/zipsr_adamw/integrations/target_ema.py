@@ -11,30 +11,50 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Backward-compatible re-export shim; canonical module is `zipsr_adamw.runtime.target_ema`."""
+"""Deprecated PEP 562 shim; import from `zipsr_adamw.runtime.target_ema` (removed in v0.3.0)."""
 
 from __future__ import annotations
 
-from typing import Any
+import importlib
+import warnings
+from typing import TYPE_CHECKING, Any
 
-from ..runtime import target_ema as _canonical
-from ..runtime.target_ema import (
-    SUPPORTED_TARGET_EMA_MODES,
-    TargetEMAEpilogueHandle,
-    TargetEMAEpilogueTarget,
-    TargetEMAMode,
-    attach_target_encoder_ema_epilogue,
+if TYPE_CHECKING:
+    from ..runtime.target_ema import SUPPORTED_TARGET_EMA_MODES as SUPPORTED_TARGET_EMA_MODES
+    from ..runtime.target_ema import TargetEMAEpilogueHandle as TargetEMAEpilogueHandle
+    from ..runtime.target_ema import TargetEMAEpilogueTarget as TargetEMAEpilogueTarget
+    from ..runtime.target_ema import TargetEMAMode as TargetEMAMode
+    from ..runtime.target_ema import (
+        attach_target_encoder_ema_epilogue as attach_target_encoder_ema_epilogue,
+    )
+
+_TARGET = "zipsr_adamw.runtime.target_ema"
+_DEPRECATED = frozenset(
+    {
+        "SUPPORTED_TARGET_EMA_MODES",
+        "TargetEMAEpilogueHandle",
+        "TargetEMAEpilogueTarget",
+        "TargetEMAMode",
+        "attach_target_encoder_ema_epilogue",
+    }
 )
+__all__: list[str] = []
 
 
 def __getattr__(name: str) -> Any:
-    return getattr(_canonical, name)
+    mod = importlib.import_module(_TARGET)
+    if not hasattr(mod, name):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    warnings.warn(
+        f"`{__name__}.{name}` is deprecated and will be removed in v0.3.0; "
+        f"import from `{_TARGET}` instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
 
 
-__all__ = [
-    "SUPPORTED_TARGET_EMA_MODES",
-    "TargetEMAEpilogueHandle",
-    "TargetEMAEpilogueTarget",
-    "TargetEMAMode",
-    "attach_target_encoder_ema_epilogue",
-]
+def __dir__() -> list[str]:
+    return sorted(k for k in globals() if k not in _DEPRECATED)

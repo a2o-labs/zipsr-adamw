@@ -242,8 +242,9 @@ def build_zipsr_adamw(
             "use_ddp_transient_hook=True cannot be combined with step_in_backward=True."
         )
 
-    from ..kernels.triton_emb_rowv import normalize_emb_state_mode, resolve_preset
+    from ..core.grouping_policy import normalize_emb_state_mode, resolve_preset
     from ..optim import ZipSRAdamW as _ZipSRAdamWCls
+    from .kernels import triton_emb_rowv as _emb_rowv_ops  # noqa: F401
 
     mode_res, use_cautious_res, emb_mode_raw = resolve_preset(
         preset,

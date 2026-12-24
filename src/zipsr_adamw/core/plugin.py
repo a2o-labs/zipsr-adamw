@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -162,6 +163,29 @@ def record_optimizer_step_stats(
         )
 
 
+_EMB_ROWV_OPS: tuple[Callable[..., dict[str, Any]], Callable[..., str]] | None = None
+
+
+def register_emb_rowv_ops(
+    init_fn: Callable[..., dict[str, Any]],
+    launch_fn: Callable[..., str],
+) -> None:
+    """Register `runtime.kernels.triton_emb_rowv` ops without `core -> runtime` imports."""
+    global _EMB_ROWV_OPS
+    _EMB_ROWV_OPS = (init_fn, launch_fn)
+
+
+def get_emb_rowv_ops() -> tuple[Callable[..., dict[str, Any]], Callable[..., str]]:
+    """Return registered `(init_emb_rowv_state, launch_emb_rowv_int8_m_step)` callables."""
+    if _EMB_ROWV_OPS is None:
+        raise RuntimeError(
+            "row_v_int8_m embedding ops are not registered. Import "
+            "`zipsr_adamw.runtime.kernels.triton_emb_rowv` or construct via "
+            "`from zipsr_adamw import ZipSRAdamW` / `build_zipsr_adamw` / `build_zipsr_preset`."
+        )
+    return _EMB_ROWV_OPS
+
+
 __all__ = [
     "MonitorHookProtocol",
     "ParamStepStats",
@@ -172,6 +196,8 @@ __all__ = [
     "begin_opt_monitor",
     "finish_opt_monitor",
     "get_active_monitor_provider",
+    "get_emb_rowv_ops",
     "record_optimizer_step_stats",
+    "register_emb_rowv_ops",
     "set_active_monitor_provider",
 ]

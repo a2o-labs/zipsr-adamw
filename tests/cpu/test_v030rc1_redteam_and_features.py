@@ -513,16 +513,21 @@ def test_rt030_04_unwrap_local_and_lazy_kahan_i8(monkeypatch: pytest.MonkeyPatch
         seen["m_q"] = args[2]
         seen["kahan"] = args[6]
 
+    import zipsr_adamw.kernels._epilogue_launch as epilogue_launch_mod
+
     monkeypatch.setattr(fp8_kern_mod, "TRITON_ZIPSR_AVAILABLE", True)
+    monkeypatch.setattr(epilogue_launch_mod, "TRITON_ZIPSR_AVAILABLE", True)
     monkeypatch.setattr(fp8_kern_mod, "_supports_cuda_fp8_triton", lambda _d: True)
     monkeypatch.setattr(fp8_kern_mod, "validate_triton_kernel_dtypes", lambda *a, **k: True)
     monkeypatch.setattr(
-        fp8_kern_mod, "triton_launch_kwargs", lambda *a, **k: {"num_warps": 1, "num_stages": 1}
+        epilogue_launch_mod,
+        "triton_launch_kwargs",
+        lambda *a, **k: {"num_warps": 1, "num_stages": 1},
     )
     monkeypatch.setattr(
-        fp8_kern_mod,
+        epilogue_launch_mod,
         "build_zipsr_v3_l1_tables",
-        lambda _d: (torch.zeros(1), torch.zeros(1, dtype=torch.int64)),
+        lambda _d, **k: (torch.zeros(1), torch.zeros(1, dtype=torch.int64)),
     )
 
     class _Sub:
@@ -575,7 +580,7 @@ def test_rt030_04_unwrap_local_and_lazy_kahan_i8(monkeypatch: pytest.MonkeyPatch
         ),
     )
     monkeypatch.setattr(
-        fp8_kern_mod,
+        epilogue_launch_mod,
         "resolve_backend_profile",
         lambda _d: types.SimpleNamespace(
             blocks_per_program=1,

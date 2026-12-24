@@ -23,18 +23,18 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW, build_zipsr_adamw
+from zipsr_adamw.core.grouping_policy import normalize_emb_state_mode
 from zipsr_adamw.integrations.trl import ZipSRTRLConfig, _create_zipsr_optimizer_for_trainer
 from zipsr_adamw.integrations.verl import (
     ZipSRVerlAdamW,
     build_verl_tier0_config,
     tag_verl_model_for_zipsr,
 )
-from zipsr_adamw.kernels.triton_emb_rowv import (
+from zipsr_adamw.kernels.triton_fp8_epilogue import step_fp8_epilogue_cpu_ref
+from zipsr_adamw.runtime.kernels.triton_emb_rowv import (
     init_emb_rowv_state,
-    normalize_emb_state_mode,
     step_emb_rowv_int8_m_eager,
 )
-from zipsr_adamw.kernels.triton_fp8_epilogue import step_fp8_epilogue_cpu_ref
 
 
 class _TinyLM(nn.Module):

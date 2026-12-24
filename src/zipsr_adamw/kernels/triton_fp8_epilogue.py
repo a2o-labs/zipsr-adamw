@@ -43,15 +43,10 @@ from ..core.kernels.step_device import (
 from ..core.step_cpu import step_quant_cpu_or_eager
 from ..quant import ADAMW4BIT_BLOCK_SIZE
 from ..seed import to_signed_i64
+from ._epilogue_launch import prepare_epilogue_launch, validate_optional_scalar_on_device
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,
-    advance_step_and_validate_lr,
-    build_zipsr_v3_l1_tables,
-    extract_and_validate_4bit_state,
-    prepare_triton_launch_env,
-    resolve_backend_profile,
     triton,
-    triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
 
@@ -435,9 +430,7 @@ def launch_zipsr_fp8_epilogue_step(
         if mode == "mxfp8_ue8m0_dual":
             _validate_fp8_buffer_dtype("col_data", col_data, fp8_dt)
     dev = p_local.device
-    lr_scale_ok = lr_scale is None or (
-        isinstance(lr_scale, torch.Tensor) and lr_scale.ndim == 0 and lr_scale.device == dev
-    )
+    lr_scale_ok = validate_optional_scalar_on_device(lr_scale, dev)
     can_triton = (
         bool(use_triton)
         and _supports_cuda_fp8_triton(dev)
@@ -476,54 +469,39 @@ def launch_zipsr_fp8_epilogue_step(
         )  # fmt: skip
         return "cpu_ref_fp8_epilogue"
 
-    m_q, m_scale, v_q, v_scale, k_raw = extract_and_validate_4bit_state(
-        st, state_format, p_local, weight_mode=weight_mode, alloc_kahan_shape=tuple(p_local.shape)
-    )
-    kahan_ptr = k_raw if k_raw is not None else p_local
-    has_lr_scale = lr_scale is not None
-    sa = advance_step_and_validate_lr(
-        st, lr=lr, beta1=beta1, beta2=beta2, dev=dev, lr_scale=lr_scale, capturable=False
-    )
-    if not sa.ok:
-        return "skipped_invalid_lr"
-    lr_val_f = sa.lr_f if not sa.use_cap else float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)  # fmt: skip
-    valid_step_dev = sa.valid_step_dev if has_lr_scale else None
-    step_next, inv_bc1, bc1, inv_sqrt_bc2 = (1, 1.0, 1.0, 1.0) if sa.use_cap else (sa.step_int, sa.inv_bc1, sa.bc1, sa.inv_sqrt_bc2)  # fmt: skip
-    is_first_step, step_ptr, captured_step = (False, sa.step_dev, True) if sa.use_cap else (sa.is_first, p_local, False)  # fmt: skip
-    prof, bpp, eff_l1, _cm, tbl_f32, tbl_u64, lk, _cb = prepare_triton_launch_env(
-        dev,
+    ctx = prepare_epilogue_launch(
+        p_local, st, state_format=state_format, weight_mode=weight_mode, lr=lr, beta1=beta1,
+        beta2=beta2, lr_scale=lr_scale, capturable=False, blocks_per_program=blocks_per_program,
+        use_l1_lut=use_l1_lut, num_stages=num_stages, cap_lr_from_item=True,
         kernel_fn=zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel if mode == "mxfp8_ue8m0_dual" else zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
-        blocks_per_program=blocks_per_program, use_l1_lut=use_l1_lut,
         num_warps=(4 if (mode == "mxfp8_ue8m0_dual" and num_warps is None) else num_warps),
-        num_stages=num_stages, available=TRITON_ZIPSR_AVAILABLE,
-        launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
-        profile_fn=resolve_backend_profile,
     )  # fmt: skip
+    if ctx is None:
+        return "skipped_invalid_lr"
     n_rows = int(p_local.shape[0]) if p_local.ndim >= 2 else 1
     n_cols = int(p_local.shape[1]) if p_local.ndim >= 2 else int(p_local.numel())
-    lr_scale_ptr = lr_scale if has_lr_scale else p_local
 
     if mode == "mxfp8_ue8m0_dual":
         zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel[(n_rows // 32, n_cols // 128)](
-            p_local, g_local, m_q, m_scale, v_q, v_scale, kahan_ptr,
-            row_data, row_scale, col_data, col_scale, tbl_f32, tbl_u64,
-            n_rows, n_cols, lr_val_f, step_next, float(beta1), float(beta2),
-            inv_bc1, bc1, inv_sqrt_bc2, float(eps), float(weight_decay),
+            p_local, g_local, ctx.m_q, ctx.m_scale, ctx.v_q, ctx.v_scale, ctx.kahan_ptr,
+            row_data, row_scale, col_data, col_scale, ctx.tbl_f32, ctx.tbl_u64,
+            n_rows, n_cols, ctx.lr_val, ctx.step_next, float(beta1), float(beta2),
+            ctx.inv_bc1, ctx.bc1, ctx.inv_sqrt_bc2, float(eps), float(weight_decay),
             float(eco_ef_gain), float(eco_ef_cap), to_signed_i64(base_seed),
-            IS_FIRST_STEP=is_first_step, WEIGHT_MODE=int(weight_mode),
+            IS_FIRST_STEP=ctx.is_first_step, WEIGHT_MODE=int(weight_mode),
             USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr),
-            USE_L1_LUT=eff_l1, PHILOX_ROUNDS=int(philox_rounds),
-            LUT_CACHE_MOD=prof.lut_cache_mod, lr_scale_ptr=lr_scale_ptr,
-            HAS_LR_SCALE=has_lr_scale, step_ptr=step_ptr, CAPTURED_STEP=captured_step,
+            USE_L1_LUT=ctx.eff_l1, PHILOX_ROUNDS=int(philox_rounds),
+            LUT_CACHE_MOD=ctx.prof.lut_cache_mod, lr_scale_ptr=ctx.lr_scale_ptr,
+            HAS_LR_SCALE=ctx.has_lr_scale, step_ptr=ctx.step_ptr, CAPTURED_STEP=ctx.captured_step,
             COL_TRANSPOSED=bool(col_transposed), SWIZZLE_32_4_4=bool(swizzle_32_4_4),
-            **lk,
+            **ctx.lk,
         )  # fmt: skip
         return "triton_fp8_epilogue"
 
     has_amax = amax_buf is not None and mode in ("fp8_rowwise", "fp8_tensorwise")
     tmp_amax: torch.Tensor | None = None
     if amax_buf is not None and has_amax:
-        if valid_step_dev is not None:
+        if ctx.valid_step_dev is not None:
             tmp_amax = torch.zeros_like(amax_buf)
             amax_i32_view = tmp_amax.view(torch.int32)
         else:
@@ -532,25 +510,25 @@ def launch_zipsr_fp8_epilogue_step(
     else:
         amax_i32_view = p_local
 
-    zipsr_adamw_4bit_fp8_epilogue_v3_kernel[(triton.cdiv(p_local.numel() // 128, bpp),)](
-        p_local, g_local, m_q, m_scale, v_q, v_scale, kahan_ptr,
-        tbl_f32, tbl_u64, p_local.numel(), lr_val_f, p_local, step_ptr, lr_scale_ptr,
-        step_next, float(beta1), float(beta2), inv_bc1, bc1, inv_sqrt_bc2,
-        float(eps), float(weight_decay), float(eco_ef_gain), float(eco_ef_cap),
+    zipsr_adamw_4bit_fp8_epilogue_v3_kernel[(triton.cdiv(p_local.numel() // 128, ctx.bpp),)](
+        p_local, g_local, ctx.m_q, ctx.m_scale, ctx.v_q, ctx.v_scale, ctx.kahan_ptr,
+        ctx.tbl_f32, ctx.tbl_u64, p_local.numel(), ctx.lr_val, p_local, ctx.step_ptr,
+        ctx.lr_scale_ptr, ctx.step_next, float(beta1), float(beta2), ctx.inv_bc1, ctx.bc1,
+        ctx.inv_sqrt_bc2, float(eps), float(weight_decay), float(eco_ef_gain), float(eco_ef_cap),
         to_signed_i64(base_seed),
         fp8_row_data_ptr=row_data, fp8_row_scale_ptr=row_scale, amax_out_ptr=amax_i32_view,
-        n_cols=n_cols, tgt_ptr=p_local, tgt_kahan_ptr=kahan_ptr, tau=0.0, tau_ptr=m_scale,
-        monitor_row_ptr=m_scale, monitor_cnt_ptr=m_scale,
-        BLOCKS_PER_PROGRAM=bpp, IS_FIRST_STEP=is_first_step, WEIGHT_MODE=int(weight_mode),
-        USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr), USE_L1_LUT=eff_l1,
+        n_cols=n_cols, tgt_ptr=p_local, tgt_kahan_ptr=ctx.kahan_ptr, tau=0.0, tau_ptr=ctx.m_scale,
+        monitor_row_ptr=ctx.m_scale, monitor_cnt_ptr=ctx.m_scale,
+        BLOCKS_PER_PROGRAM=ctx.bpp, IS_FIRST_STEP=ctx.is_first_step, WEIGHT_MODE=int(weight_mode),
+        USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr), USE_L1_LUT=ctx.eff_l1,
         PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=False, HAS_LR_PTR=False,
-        HAS_LR_SCALE=has_lr_scale, CAPTURED_STEP=captured_step,
-        LUT_CACHE_MOD=prof.lut_cache_mod, EPILOGUE=EPILOGUE_FP8_MXFP8,
+        HAS_LR_SCALE=ctx.has_lr_scale, CAPTURED_STEP=ctx.captured_step,
+        LUT_CACHE_MOD=ctx.prof.lut_cache_mod, EPILOGUE=EPILOGUE_FP8_MXFP8,
         FP8_SUBMODE=_MODE_TO_EPILOGUE_INT[mode], SCALE_IS_INV=bool(scale_is_inv),
-        HAS_AMAX_OUT=bool(has_amax), SWIZZLE_32_4_4=bool(swizzle_32_4_4), **lk,
+        HAS_AMAX_OUT=bool(has_amax), SWIZZLE_32_4_4=bool(swizzle_32_4_4), **ctx.lk,
     )  # fmt: skip
-    if tmp_amax is not None and amax_buf is not None and valid_step_dev is not None:
-        amax_buf.copy_(torch.where(valid_step_dev, tmp_amax, amax_buf))
+    if tmp_amax is not None and amax_buf is not None and ctx.valid_step_dev is not None:
+        amax_buf.copy_(torch.where(ctx.valid_step_dev, tmp_amax, amax_buf))
     return "triton_fp8_epilogue"
 
 

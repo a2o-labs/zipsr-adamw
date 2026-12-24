@@ -596,8 +596,77 @@ def collect_module_maps(
     return param_module_map, conv_ids, adaln_ids
 
 
+EMB_ROWV_BLOCK_C: int = 128
+
+SUPPORTED_EMB_STATE_MODES: tuple[str, ...] = ("4bit", "fp32", "row_v_int8_m")
+EMB_STATE_MODE_ALIASES: dict[str, str] = {
+    "row_v_fp32_m_int8": "row_v_int8_m",
+    "row_fp32_v_int8_m": "row_v_int8_m",
+}
+SUPPORTED_PRESETS: tuple[str, ...] = ("rlvr",)
+RLVR_PRESET_DEFAULTS: dict[str, Any] = {
+    "mode": "bf16_int8_kahan",
+    "use_cautious": False,
+    "emb_state_mode": "row_v_int8_m",
+}
+
+
+def normalize_emb_state_mode(
+    emb_state_mode: str | None,
+    *,
+    emb_state_fp32: bool = False,
+) -> tuple[str, bool]:
+    """Validate and normalize `(emb_state_mode, emb_state_fp32)` -> `(canonical_mode, is_fp32)`."""
+    if emb_state_mode is None:
+        return ("fp32", True) if emb_state_fp32 else ("4bit", False)
+    raw = str(emb_state_mode).strip().lower()
+    canonical = EMB_STATE_MODE_ALIASES.get(raw, raw)
+    if canonical not in SUPPORTED_EMB_STATE_MODES:
+        raise ValueError(
+            f"Unsupported emb_state_mode={emb_state_mode!r}; expected one of "
+            f"{SUPPORTED_EMB_STATE_MODES} (or alias {tuple(EMB_STATE_MODE_ALIASES)})"
+        )
+    if emb_state_fp32 and canonical in ("4bit", "row_v_int8_m"):
+        raise ValueError(
+            f"Contradictory options: emb_state_fp32=True cannot be combined with "
+            f"emb_state_mode={emb_state_mode!r}"
+        )
+    return canonical, (canonical == "fp32")
+
+
+def resolve_preset(
+    preset: str | None,
+    *,
+    mode: str | None,
+    use_cautious: bool | None,
+    emb_state_mode: str | None,
+    default_mode: str = "bf16_sr_noeco",
+    default_use_cautious: bool = True,
+) -> tuple[str, bool, str | None]:
+    """Resolve optional named `preset` (e.g. `'rlvr'`) while preserving explicit overrides."""
+    if preset is None:
+        return (
+            default_mode if mode is None else mode,
+            default_use_cautious if use_cautious is None else bool(use_cautious),
+            emb_state_mode,
+        )
+    key = str(preset).strip().lower()
+    if key != "rlvr":
+        raise ValueError(f"Unsupported preset={preset!r}; expected one of {SUPPORTED_PRESETS}")
+    return (
+        RLVR_PRESET_DEFAULTS["mode"] if mode is None else mode,
+        RLVR_PRESET_DEFAULTS["use_cautious"] if use_cautious is None else bool(use_cautious),
+        RLVR_PRESET_DEFAULTS["emb_state_mode"] if emb_state_mode is None else emb_state_mode,
+    )
+
+
 __all__ = [
     "CONV_MODULES",
+    "EMB_ROWV_BLOCK_C",
+    "EMB_STATE_MODE_ALIASES",
+    "RLVR_PRESET_DEFAULTS",
+    "SUPPORTED_EMB_STATE_MODES",
+    "SUPPORTED_PRESETS",
     "ArchProfile",
     "GroupingPolicy",
     "collect_module_maps",
@@ -615,5 +684,7 @@ __all__ = [
     "merge_arch_profiles",
     "name_matches_exempt_cautious",
     "name_matches_segments",
+    "normalize_emb_state_mode",
     "register_arch_profile",
+    "resolve_preset",
 ]

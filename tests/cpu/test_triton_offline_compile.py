@@ -46,7 +46,6 @@ from zipsr_adamw.integrations.muon.triton_muon_int8 import (
 )
 from zipsr_adamw.integrations.rlvr_sync import _sr_cast_fp32_to_bf16_triton_kernel
 from zipsr_adamw.kernels.backend import scan_kernel_spills
-from zipsr_adamw.kernels.triton_emb_rowv import _emb_row_v_fp32_m_int8_kernel
 from zipsr_adamw.kernels.triton_fp8_epilogue import (
     zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
     zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
@@ -60,6 +59,7 @@ from zipsr_adamw.kernels.triton_v3 import (
     zipsr_adamw_4bit_multitensor_v3_kernel,
     zipsr_adamw_4bit_single_v3_kernel,
 )
+from zipsr_adamw.runtime.kernels.triton_emb_rowv import _emb_row_v_fp32_m_int8_kernel
 
 
 def _available_offline_targets() -> list[object]:
