@@ -128,6 +128,7 @@ pip install -U "zipsr-adamw[triton]"
           <tr><td>SM120 · Gemma-4-E2B RLVR (40 steps, seed 42)</td><td>89% (34.5 GiB opt)</td><td>85% (6.25 GiB opt)</td><td class="ok">5.52× smaller opt</td></tr>
           <tr><td>SM120 · MegaTrain host streaming (177 GiB RAM)</td><td>15B OOM (12.0 B/p)</td><td>50B fits (143.8 GiB)</td><td class="ok">3.92× denser</td></tr>
           <tr><td>SM120 · 5.93B crossover (no activation ckpt)</td><td>5,578 tok/s</td><td>7,316 tok/s</td><td class="ok">+31.2% · -35.4 GiB</td></tr>
+          <tr><td>A100-80GB (<code>SM80</code>) · GPT2-124M 4k WSD (2.10B tok, seed 42)</td><td>115.23 PPL · 3.5221 FW (29.33 GiB)</td><td>113.94 PPL (0 B EMA) · 3.5151 FW (Kahan) (25.73 GiB)</td><td class="ok">−1.29 PPL (+16 hits) · −3.60 GiB</td></tr>
         </tbody>
       </table>
     </section>
