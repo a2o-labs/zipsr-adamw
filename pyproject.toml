@@ -60,7 +60,7 @@ zipsr-export-delta = "zipsr_adamw.cli.export_delta:main"
 
 [project.urls]
 Homepage = "https://github.com/a2o-labs/zipsr-adamw"
-Paper = "https://arxiv.org/abs/2612.32866"
+Paper = "https://arxiv.org/abs/2612.32866v2"
 Documentation = "https://a2o-labs.github.io/zipsr-adamw/"
 Repository = "https://github.com/a2o-labs/zipsr-adamw"
 Benchmarks = "https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks"

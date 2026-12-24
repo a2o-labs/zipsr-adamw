@@ -7,7 +7,7 @@
   <a href="https://pepy.tech/project/zipsr-adamw"><img alt="Downloads" src="https://img.shields.io/pepy/dt/zipsr-adamw?color=2f855a"></a>
   <a href="https://github.com/a2o-labs/zipsr-adamw/actions/workflows/ci-cpu.yml"><img alt="CI" src="https://github.com/a2o-labs/zipsr-adamw/actions/workflows/ci-cpu.yml/badge.svg"></a>
   <a href="https://github.com/a2o-labs/zipsr-adamw/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
-  <a href="https://arxiv.org/abs/2612.32866"><img alt="arXiv:2612.32866" src="https://img.shields.io/badge/arXiv-2612.32866-b31b1b.svg"></a>
+  <a href="https://arxiv.org/abs/2612.32866v2"><img alt="arXiv:2612.32866v2" src="https://img.shields.io/badge/arXiv-2612.32866v2-b31b1b.svg"></a>
   <a href="https://colab.research.google.com/github/a2o-labs/zipsr-adamw/blob/main/examples/colab_zipsr_3b_16gb_quickstart.ipynb"><img alt="Open In Colab" src="https://colab.research.google.com/assets/colab-badge.svg"></a>
 </p>
 
