@@ -954,6 +954,7 @@ def maybe_dispatch_fp8_epilogue(
         state_format=optimizer.state_format, block_size=optimizer.block_size, m_nf4_sr=optimizer.m_nf4_sr,
         blocks_per_program=optimizer.blocks_per_program,
         col_transposed=bool(getattr(target, "col_transposed", True)),
+        swizzle_32_4_4=bool(getattr(target, "swizzle_32_4_4", False)),
         use_triton=bool(optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"),
         lr_scale=lr_scale, **kkw,
     )  # fmt: skip

@@ -243,6 +243,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "TARGET_MODE": 0,
                 "M_CODEBOOK": 0,
                 "DELTA_MODE": 0,
+                "SWIZZLE_32_4_4": False,
             },
         )
         comp_single = triton.compile(
@@ -498,11 +499,23 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "TARGET_MODE": 0,
                 "M_CODEBOOK": 0,
                 "DELTA_MODE": 0,
+                "SWIZZLE_32_4_4": False,
             },
         )
         comp_ep = triton.compile(src_ep, target=target, options={"num_warps": 2, "num_stages": 1})
         assert comp_ep is not None
         _assert_zero_spills(comp_ep, f"fp8_epilogue@{target}")
+
+        src_ep_sw = ASTSource(
+            fn=zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
+            signature=src_ep.signature,
+            constexprs={**src_ep.constants, "SWIZZLE_32_4_4": True},
+        )
+        comp_ep_sw = triton.compile(
+            src_ep_sw, target=target, options={"num_warps": 2, "num_stages": 1}
+        )
+        assert comp_ep_sw is not None
+        _assert_zero_spills(comp_ep_sw, f"fp8_epilogue_swizzle_32_4_4@{target}")
 
         src_dual = ASTSource(
             fn=zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
@@ -548,6 +561,7 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "HAS_LR_SCALE": True,
                 "CAPTURED_STEP": True,
                 "COL_TRANSPOSED": True,
+                "SWIZZLE_32_4_4": False,
             },
         )
         comp_dual = triton.compile(
@@ -555,6 +569,17 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
         )
         assert comp_dual is not None
         _assert_zero_spills(comp_dual, f"mxfp8_dual_epilogue@{target}")
+
+        src_dual_sw = ASTSource(
+            fn=zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
+            signature=src_dual.signature,
+            constexprs={**src_dual.constants, "COL_TRANSPOSED": True, "SWIZZLE_32_4_4": True},
+        )
+        comp_dual_sw = triton.compile(
+            src_dual_sw, target=target, options={"num_warps": 4, "num_stages": 1}
+        )
+        assert comp_dual_sw is not None
+        _assert_zero_spills(comp_dual_sw, f"mxfp8_dual_epilogue_swizzle_t@{target}")
 
 
 @pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
@@ -610,6 +635,7 @@ def test_offline_compile_mxfp8_dual_col_not_transposed() -> None:
                 "HAS_LR_SCALE": True,
                 "CAPTURED_STEP": True,
                 "COL_TRANSPOSED": False,
+                "SWIZZLE_32_4_4": False,
             },
         )
         comp_dual = triton.compile(
@@ -617,6 +643,17 @@ def test_offline_compile_mxfp8_dual_col_not_transposed() -> None:
         )
         assert comp_dual is not None
         _assert_zero_spills(comp_dual, f"mxfp8_dual_col_not_transposed@{target}")
+
+        src_dual_sw = ASTSource(
+            fn=zipsr_mxfp8_dual_shell_kernel,
+            signature=src_dual.signature,
+            constexprs={**src_dual.constants, "COL_TRANSPOSED": False, "SWIZZLE_32_4_4": True},
+        )
+        comp_dual_sw = triton.compile(
+            src_dual_sw, target=target, options={"num_warps": 4, "num_stages": 1}
+        )
+        assert comp_dual_sw is not None
+        _assert_zero_spills(comp_dual_sw, f"mxfp8_dual_col_not_transposed_swizzle@{target}")
 
 
 @pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
@@ -696,6 +733,7 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
                 "HAS_AMAX_OUT": False,
                 "M_CODEBOOK": 0,
                 "DELTA_MODE": 0,
+                "SWIZZLE_32_4_4": False,
             },
         )
         comp = triton.compile(src_tgt, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -796,6 +834,7 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "TARGET_MODE": 1,
                     "M_CODEBOOK": 0,
                     "DELTA_MODE": 0,
+                    "SWIZZLE_32_4_4": False,
                 },
             )
         elif shell_name == "multitensor":
@@ -1235,6 +1274,7 @@ def test_offline_compile_gfx942_wave64_zero_spills() -> None:
                 "TARGET_MODE": 1,
                 "M_CODEBOOK": 0,
                 "DELTA_MODE": 0,
+                "SWIZZLE_32_4_4": False,
             },
         )
         comp_s = triton.compile(src_s, target=target, options={"num_warps": 2, "num_stages": 1})

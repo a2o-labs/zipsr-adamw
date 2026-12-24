@@ -78,6 +78,13 @@ def _f32_to_e8m0_rceil_triton(amax):
 
 
 @_triton_jit
+def _swizzle_32_4_4_idx(row, col, ncb):
+    r64, c64, n64 = row.to(tl.int64), col.to(tl.int64), ncb.to(tl.int64)
+    r128 = r64 % 128
+    return (((r64 // 128) * n64 + (c64 // 4)) * 32 + (r128 % 32)) * 16 + ((r128 // 32) * 4 + (c64 % 4))  # fmt: skip
+
+
+@_triton_jit
 def _pack_kahan_i8_sr_triton(res_f32, half_ulp, r16_u32):
     """Unbiased stochastic rounding of sub-ULP residual into signed INT8 `[-127, 127]`."""
     valid = half_ulp > 0.0
@@ -134,7 +141,7 @@ def _zipsr_adamw_block_step_device(
     IS_FIRST_STATIC: tl.constexpr = False, CAPTURED_TENSORS: tl.constexpr = False,
     ALWAYS_RT_FIRST: tl.constexpr = False, M_CODEBOOK: tl.constexpr = 0,
     delta_idx_ptr=None, delta_val_ptr=None, delta_cursor_ptr=None, delta_ovf_ptr=None,
-    delta_max_entries=0, DELTA_MODE: tl.constexpr = 0,
+    delta_max_entries=0, DELTA_MODE: tl.constexpr = 0, SWIZZLE_32_4_4: tl.constexpr = False,
 ):  # fmt: skip
     """Single canonical block-128 ZipSR-AdamW step core with composable `tl.constexpr EPILOGUE`.
 
@@ -367,7 +374,16 @@ def _zipsr_adamw_block_step_device(
                 tl.float8e4nv
             )
             tl.store(fp8_row_data_ptr + elem_base + offs_128, tl.reshape(q_4x32, (128,)))
-            tl.store(fp8_row_scale_ptr + blk_id_64 * 4 + offs_4, e8m0_4)
+            if SWIZZLE_32_4_4:
+                ks_64 = n_cols_64 // 32
+                ncb_64 = (ks_64 + 3) // 4
+                c_64 = ((elem_base % n_cols_64) // 32) + offs_4.to(tl.int64)
+                tl.store(
+                    fp8_row_scale_ptr + _swizzle_32_4_4_idx(elem_base // n_cols_64, c_64, ncb_64),
+                    e8m0_4,
+                )
+            else:
+                tl.store(fp8_row_scale_ptr + blk_id_64 * 4 + offs_4, e8m0_4)
         elif FP8_SUBMODE == 1:
             row_id = elem_base // n_cols_64
             r_sc = tl.load(fp8_row_scale_ptr + row_id).to(tl.float32)

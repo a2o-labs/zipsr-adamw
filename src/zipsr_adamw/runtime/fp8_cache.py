@@ -111,6 +111,7 @@ class FP8EpilogueTarget:
     te_workspace_key: str = "weight"
     te_param_attr: str = "weight"
     col_transposed: bool = True
+    swizzle_32_4_4: bool = False
     _on_fresh: list[Callable[[FP8EpilogueTarget, int], None]] = field(
         default_factory=list, repr=False
     )
@@ -788,8 +789,13 @@ def _unbind_target(target: FP8EpilogueTarget) -> None:
     target.row_scale = None
     target.col_data = None
     target.col_scale = None
+    target.swizzle_32_4_4 = False
     target._te_unswizzle_ws = None
     target.invalidate()
+
+
+def _swizzled_numel(rows: int, cols: int) -> int:
+    return ((rows + 127) // 128) * ((cols + 3) // 4) * 512
 
 
 def _unswizzle_te_workspace(t: FP8EpilogueTarget, _step: int) -> None:
@@ -806,7 +812,11 @@ def _bind_te_workspace(
     target: FP8EpilogueTarget,
     *,
     unswizzle_te_scales: bool = False,
+    swizzle_te_scales: bool = False,
+    allow_pad_zero: bool = True,
 ) -> bool:
+    if swizzle_te_scales and unswizzle_te_scales:
+        raise ValueError("Cannot pass both swizzle_te_scales=True and unswizzle_te_scales=True.")
     if getattr(mod, "is_fsdp2", False):
         _unbind_target(target)
         _warn_te_once(
@@ -830,12 +840,13 @@ def _bind_te_workspace(
         )
         return False
     is_swizzled = bool(getattr(ws, "_with_gemm_swizzled_scales", False))
-    if is_swizzled and not unswizzle_te_scales:
+    use_swizzle = is_swizzled and swizzle_te_scales
+    if is_swizzled and not unswizzle_te_scales and not swizzle_te_scales:
         _unbind_target(target)
         _warn_te_once(
             "gemm_swizzled_scales",
             "TransformerEngine workspace has _with_gemm_swizzled_scales=True; refusing to bind linear "
-            "MXFP8 scales (pass unswizzle_te_scales=True to opt in to clearing the preswizzle flag).",
+            "MXFP8 scales (pass unswizzle_te_scales=True or swizzle_te_scales=True).",
         )
         return False
     fp8_dt = _require_fp8_dtype()
@@ -847,6 +858,7 @@ def _bind_te_workspace(
         return False
     rows, cols = shape
     had_bound = target.row_data is not None
+    old_swizzle = target.swizzle_32_4_4
     old_ptrs = (
         target.row_data.data_ptr() if target.row_data is not None else 0,
         target.row_scale.data_ptr() if target.row_scale is not None else 0,
@@ -856,20 +868,28 @@ def _bind_te_workspace(
     if target.mode in ("mxfp8_ue8m0_rowwise", "mxfp8_ue8m0_dual"):
         r_d = _as_fp8_view(getattr(ws, "_rowwise_data", None), fp8_dt)
         r_s = getattr(ws, "_rowwise_scale_inv", None)
+        row_blocks = cols // MXFP8_BLOCK_SIZE
         if (
             r_d is None
             or r_d.ndim != 2
             or tuple(int(d) for d in r_d.shape) != (rows, cols)
             or not isinstance(r_s, torch.Tensor)
             or r_s.dtype != torch.uint8
-            or r_s.ndim != 2
             or not r_s.is_contiguous()
-            or int(r_s.shape[0]) < rows
-            or int(r_s.shape[1]) != cols // MXFP8_BLOCK_SIZE
         ):
             _unbind_target(target)
             return False
-        r_s_view = r_s[:rows, :]
+        if use_swizzle:
+            exp_r_shape = (((rows + 127) // 128) * 128, ((row_blocks + 3) // 4) * 4)
+            if r_s.ndim != 2 or tuple(int(d) for d in r_s.shape) != exp_r_shape:
+                _unbind_target(target)
+                return False
+            r_s_view = r_s
+        elif r_s.ndim != 2 or int(r_s.shape[0]) < rows or int(r_s.shape[1]) != row_blocks:
+            _unbind_target(target)
+            return False
+        else:
+            r_s_view = r_s[:rows, :]
         if target.mode == "mxfp8_ue8m0_rowwise":
             target.row_data = r_d
             target.row_scale = r_s_view
@@ -883,25 +903,42 @@ def _bind_te_workspace(
                 or c_d.ndim != 2
                 or not isinstance(c_s, torch.Tensor)
                 or c_s.dtype != torch.uint8
-                or c_s.ndim != 2
                 or not c_s.is_contiguous()
             ):
                 _unbind_target(target)
                 return False
             c_d_shape = tuple(int(d) for d in c_d.shape)
-            c_s_rows, c_s_cols = int(c_s.shape[0]), int(c_s.shape[1])
             col_blocks = rows // MXFP8_BLOCK_SIZE
-            if c_d_shape == (rows, cols) and c_s_rows >= col_blocks and c_s_cols == cols:
-                target.col_transposed = False
-                target.col_data = c_d
-                target.col_scale = c_s[:col_blocks, :]
-            elif c_d_shape == (cols, rows) and (c_s_rows, c_s_cols) == (cols, col_blocks):
-                target.col_transposed = True
-                target.col_data = c_d
-                target.col_scale = c_s
-            else:
+            if use_swizzle:
+                c_nrb, c_ncb = (cols + 127) // 128, (col_blocks + 3) // 4
+                c_s_shape = tuple(int(d) for d in c_s.shape) if c_s.ndim == 2 else ()
+                if c_d_shape == (rows, cols) and c_s_shape == (c_ncb * 4, c_nrb * 128):
+                    target.col_transposed = False
+                    target.col_data = c_d
+                    target.col_scale = c_s
+                elif c_d_shape == (cols, rows) and c_s_shape == (c_nrb * 128, c_ncb * 4):
+                    target.col_transposed = True
+                    target.col_data = c_d
+                    target.col_scale = c_s
+                else:
+                    _unbind_target(target)
+                    return False
+            elif c_s.ndim != 2:
                 _unbind_target(target)
                 return False
+            else:
+                c_s_rows, c_s_cols = int(c_s.shape[0]), int(c_s.shape[1])
+                if c_d_shape == (rows, cols) and c_s_rows >= col_blocks and c_s_cols == cols:
+                    target.col_transposed = False
+                    target.col_data = c_d
+                    target.col_scale = c_s[:col_blocks, :]
+                elif c_d_shape == (cols, rows) and (c_s_rows, c_s_cols) == (cols, col_blocks):
+                    target.col_transposed = True
+                    target.col_data = c_d
+                    target.col_scale = c_s
+                else:
+                    _unbind_target(target)
+                    return False
             target.row_data = r_d
             target.row_scale = r_s_view
     else:
@@ -918,9 +955,34 @@ def _bind_te_workspace(
         target.col_data.data_ptr() if target.col_data is not None else 0,
         target.col_scale.data_ptr() if target.col_scale is not None else 0,
     )
-    if had_bound and new_ptrs != old_ptrs:
+    target.swizzle_32_4_4 = bool(use_swizzle and target.mode in _TE_SUPPORTED_MODES)
+    if had_bound and (new_ptrs != old_ptrs or old_swizzle != target.swizzle_32_4_4):
         target.invalidate()
-    if unswizzle_te_scales:
+    if target.swizzle_32_4_4:
+        row_blocks = cols // MXFP8_BLOCK_SIZE
+        if (
+            (
+                not had_bound
+                or not old_swizzle
+                or new_ptrs[1] != old_ptrs[1]
+                or (target.fresh_step < 0 and allow_pad_zero)
+            )
+            and target.row_scale is not None
+            and (rows % 128 != 0 or row_blocks % 4 != 0)
+        ):
+            target.row_scale.zero_()
+        if target.mode == "mxfp8_ue8m0_dual" and target.col_scale is not None:
+            col_blocks = rows // MXFP8_BLOCK_SIZE
+            if (
+                not had_bound
+                or not old_swizzle
+                or new_ptrs[3] != old_ptrs[3]
+                or (target.fresh_step < 0 and allow_pad_zero)
+            ) and (cols % 128 != 0 or col_blocks % 4 != 0):
+                target.col_scale.zero_()
+        target._te_unswizzle_ws = None
+        target._on_fresh[:] = [cb for cb in target._on_fresh if cb is not _unswizzle_te_workspace]
+    elif unswizzle_te_scales:
         target._te_unswizzle_ws = _weak_or_ref(ws)
         if _unswizzle_te_workspace not in target._on_fresh:
             target._on_fresh.append(_unswizzle_te_workspace)
@@ -942,6 +1004,7 @@ def attach_te_fp8_epilogue(
     scale_is_inv: bool = True,
     module_predicate: Callable[[nn.Module], bool] | None = None,
     unswizzle_te_scales: bool = False,
+    swizzle_te_scales: bool = False,
 ) -> FP8EpilogueHandle:
     """Attach warmup-aware zero-fork `TransformerEngine` MXFP8 workspace cache hooks.
 
@@ -949,6 +1012,8 @@ def attach_te_fp8_epilogue(
     Delayed-scale `fp8_rowwise` / `fp8_tensorwise` fail closed with `ValueError` so TE's
     `fp8_meta["scaling_fwd"]` `amax_history` / `_scale_inv` are never silently frozen.
     """
+    if swizzle_te_scales and unswizzle_te_scales:
+        raise ValueError("Cannot pass both swizzle_te_scales=True and unswizzle_te_scales=True.")
     if str(getattr(optimizer, "m_codebook", "nf4")) != "nf4":
         raise NotImplementedError("TE MXFP8 epilogue supports m_codebook='nf4' only.")
     if mode not in _TE_SUPPORTED_MODES:
@@ -992,7 +1057,12 @@ def attach_te_fp8_epilogue(
                 te_workspace_key=ws_key,
                 te_param_attr=param_attr,
             )
-            _bind_te_workspace(mod, tgt, unswizzle_te_scales=unswizzle_te_scales)
+            _bind_te_workspace(
+                mod,
+                tgt,
+                unswizzle_te_scales=unswizzle_te_scales,
+                swizzle_te_scales=swizzle_te_scales,
+            )
             reg[id(w)] = tgt
             targets.append(tgt)
             mod_targets.append(tgt)
@@ -1007,6 +1077,7 @@ def attach_te_fp8_epilogue(
             opt: Any = optimizer,
             registry: dict[int, FP8EpilogueTarget] = reg,
             unswizzle: bool = unswizzle_te_scales,
+            swizzle: bool = swizzle_te_scales,
         ) -> tuple[tuple[Any, ...], dict[str, Any]]:
             all_bound = True
             all_fresh = True
@@ -1014,7 +1085,13 @@ def attach_te_fp8_epilogue(
                 _rebind_target_if_assigned(
                     m, t, registry, invalidate_on_change=True, param_attr=t.te_param_attr
                 )
-                ok = _bind_te_workspace(m, t, unswizzle_te_scales=unswizzle)
+                ok = _bind_te_workspace(
+                    m,
+                    t,
+                    unswizzle_te_scales=unswizzle,
+                    swizzle_te_scales=swizzle,
+                    allow_pad_zero=(kwargs.get("is_first_microbatch") is not False),
+                )
                 if not ok:
                     all_bound = False
                     all_fresh = False
@@ -1037,13 +1114,16 @@ def attach_te_fp8_epilogue(
             mod_ts: tuple[FP8EpilogueTarget, ...] = mod_targets_t,
             registry: dict[int, FP8EpilogueTarget] = reg,
             unswizzle: bool = unswizzle_te_scales,
+            swizzle: bool = swizzle_te_scales,
         ) -> None:
             for t in mod_ts:
                 _rebind_target_if_assigned(
                     m, t, registry, invalidate_on_change=False, param_attr=t.te_param_attr
                 )
                 if t.row_data is None:
-                    _bind_te_workspace(m, t, unswizzle_te_scales=unswizzle)
+                    _bind_te_workspace(
+                        m, t, unswizzle_te_scales=unswizzle, swizzle_te_scales=swizzle
+                    )
 
         def _te_load_post(
             m: nn.Module,

@@ -32,6 +32,7 @@ from .step_device import (
     EPILOGUE_NONE,
     EPILOGUE_TARGET_EMA,
     _f32_to_e8m0_rceil_triton,
+    _swizzle_32_4_4_idx,
     _zipsr_adamw_block_step_device,
 )
 
@@ -101,7 +102,7 @@ def zipsr_single_shell_kernel(
     HAS_AMAX_OUT: tl.constexpr = False, TARGET_MODE: tl.constexpr = 0,
     M_CODEBOOK: tl.constexpr = 0, delta_idx_ptr=None, delta_val_ptr=None,
     delta_cursor_ptr=None, delta_ovf_ptr=None, delta_max_entries=0,
-    DELTA_MODE: tl.constexpr = 0,
+    DELTA_MODE: tl.constexpr = 0, SWIZZLE_32_4_4: tl.constexpr = False,
 ):  # fmt: skip
     """1D contiguous addressing shell supporting `EPILOGUE` in `{0: NONE, 1: FP8, 2: TARGET_EMA, 3: MONITOR, 4: DIRTY_XOR_DELTA}`."""
     do_step, eff_lr_f = _validate_lr_and_scale(lr, lr_ptr, lr_scale_ptr, HAS_LR_PTR, HAS_LR_SCALE)
@@ -132,7 +133,7 @@ def zipsr_single_shell_kernel(
 
     blk0_64 = (tl.zeros((), dtype=tl.int64) + tl.program_id(axis=0)) * BLOCKS_PER_PROGRAM
     n_blk_64 = (tl.zeros((), dtype=tl.int64) + n_elements) // 128
-    n_cols_64 = (tl.zeros((), dtype=tl.int64) + n_cols) if (EPILOGUE == 1 and FP8_SUBMODE == 1) else tl.full((), 1, dtype=tl.int64)  # fmt: skip
+    n_cols_64 = (tl.zeros((), dtype=tl.int64) + n_cols) if (EPILOGUE == 1 and (FP8_SUBMODE == 1 or (SWIZZLE_32_4_4 and (FP8_SUBMODE == 0 or FP8_SUBMODE == 3)))) else tl.full((), 1, dtype=tl.int64)  # fmt: skip
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
     seed_u64 = (tl.zeros((), dtype=tl.int64) + base_seed).to(tl.uint64)
@@ -169,6 +170,7 @@ def zipsr_single_shell_kernel(
                 delta_idx_ptr=delta_idx_ptr, delta_val_ptr=delta_val_ptr,
                 delta_cursor_ptr=delta_cursor_ptr, delta_ovf_ptr=delta_ovf_ptr,
                 delta_max_entries=delta_max_entries, DELTA_MODE=DELTA_MODE,
+                SWIZZLE_32_4_4=SWIZZLE_32_4_4,
             )  # fmt: skip
             if EPILOGUE == 3:
                 mon_sub_sum += m_sub
@@ -422,6 +424,7 @@ def zipsr_mxfp8_dual_shell_kernel(
     M_STOCHASTIC: tl.constexpr, USE_L1_LUT: tl.constexpr, PHILOX_ROUNDS: tl.constexpr,
     LUT_CACHE_MOD: tl.constexpr, lr_scale_ptr=None, HAS_LR_SCALE: tl.constexpr = False,
     step_ptr=None, CAPTURED_STEP: tl.constexpr = False, COL_TRANSPOSED: tl.constexpr = True,
+    SWIZZLE_32_4_4: tl.constexpr = False,
 ):  # fmt: skip
     """2D `[32, 128]` dual rowwise & colwise (transposed or non-transposed) MXFP8 shell over the single device core."""
     do_step, lr_f = _validate_lr_and_scale(lr, lr_scale_ptr, lr_scale_ptr, False, HAS_LR_SCALE)
@@ -468,7 +471,7 @@ def zipsr_mxfp8_dual_shell_kernel(
             WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
             USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
             HAS_MASK=False, EPILOGUE=1, FP8_SUBMODE=3, IS_FIRST_STATIC=IS_FIRST_STEP,
-            CAPTURED_TENSORS=CAPTURED_STEP, ALWAYS_RT_FIRST=False,
+            CAPTURED_TENSORS=CAPTURED_STEP, ALWAYS_RT_FIRST=False, SWIZZLE_32_4_4=SWIZZLE_32_4_4,
         )  # fmt: skip
 
     tl.debug_barrier()
@@ -478,9 +481,13 @@ def zipsr_mxfp8_dual_shell_kernel(
     q_c = tl.minimum(tl.maximum(w_t * rcp_c[:, None], -448.0), 448.0).to(tl.float8e4nv)
     if COL_TRANSPOSED:
         tl.store(col_data_ptr + tile_c[:, None] * n_rows_64 + tile_r[None, :], q_c)
-        tl.store(col_scale_ptr + tile_c * (n_rows_64 // 32) + pid_r, e8m0_c)
     else:
         tl.store(col_data_ptr + tile_r[:, None] * n_cols_64 + tile_c[None, :], tl.trans(q_c))
+    if SWIZZLE_32_4_4:
+        tl.store(col_scale_ptr + _swizzle_32_4_4_idx(tile_c, pid_r, ((n_rows_64 // 32) + 3) // 4), e8m0_c)  # fmt: skip
+    elif COL_TRANSPOSED:
+        tl.store(col_scale_ptr + tile_c * (n_rows_64 // 32) + pid_r, e8m0_c)
+    else:
         tl.store(col_scale_ptr + pid_r * n_cols_64 + tile_c, e8m0_c)
 
 

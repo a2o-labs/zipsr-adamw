@@ -208,39 +208,77 @@ def quantize_fp8_tensorwise_ref(
     return q_f32.to(dtype=fp8_dt).contiguous(), w_f32.abs().amax().reshape(1).contiguous()
 
 
+def _mxfp8_swizzled_numel(rows: int, cols: int) -> int:
+    return ((rows + 127) // 128) * ((cols + 3) // 4) * 512
+
+
+def swizzle_mxfp8_scales_32_4_4_ref(scales: torch.Tensor) -> torch.Tensor:
+    """Pack logical 2D `[M, K_s]` UE8M0 scales into cuBLAS/TE `(NRB*128, NCB*4)` `SWIZZLE_32_4_4`."""
+    if scales.ndim != 2 or scales.dtype != torch.uint8 or scales.shape[0] <= 0 or scales.shape[1] <= 0:  # fmt: skip
+        raise ValueError(f"Expected non-empty 2D uint8 scales, got shape={tuple(scales.shape)} dtype={scales.dtype}")  # fmt: skip
+    m, ks = int(scales.shape[0]), int(scales.shape[1])
+    nrb, ncb = (m + 127) // 128, (ks + 3) // 4
+    pad = torch.zeros((nrb * 128, ncb * 4), dtype=torch.uint8, device=scales.device)
+    pad[:m, :ks].copy_(scales)
+    return pad.view(nrb, 4, 32, ncb, 4).permute(0, 3, 2, 1, 4).contiguous().view(nrb * 128, ncb * 4)  # fmt: skip
+
+
+def unswizzle_mxfp8_scales_32_4_4_ref(swizzled: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    """Unpack cuBLAS/TE `SWIZZLE_32_4_4` uint8 buffer back to logical 2D `[rows, cols]` scales."""
+    r, c = int(rows), int(cols)
+    if r <= 0 or c <= 0 or swizzled.dtype != torch.uint8:
+        raise ValueError(f"Invalid unswizzle args: shape=({r}, {c}) dtype={swizzled.dtype}")
+    nrb, ncb = (r + 127) // 128, (c + 3) // 4
+    if swizzled.numel() != nrb * ncb * 512:
+        raise ValueError(f"Expected numel={nrb * ncb * 512} for ({r}, {c}), got {swizzled.numel()}")  # fmt: skip
+    return swizzled.contiguous().view(nrb, ncb, 32, 4, 4).permute(0, 3, 2, 1, 4).contiguous().view(nrb * 128, ncb * 4)[:r, :c].contiguous()  # fmt: skip
+
+
+def _write_mxfp8_scale(dst: torch.Tensor | None, src: torch.Tensor, swizzle: bool) -> None:
+    if dst is not None:
+        dst.fill_(0).view(-1).copy_(swizzle_mxfp8_scales_32_4_4_ref(src).reshape(-1)) if swizzle else dst.copy_(src)  # fmt: skip
+
+
+def _validate_swizzled_scales(
+    mode: str, shape: tuple[int, ...], r_s: torch.Tensor | None, c_s: torch.Tensor | None
+) -> None:  # fmt: skip
+    if mode not in ("mxfp8_ue8m0_rowwise", "mxfp8_ue8m0_dual"):
+        raise ValueError(f"swizzle_32_4_4=True unsupported for mode={mode!r}; requires MXFP8.")
+    r, c = int(shape[0]), int(shape[1])
+    for name, buf, bm, bk in (("row_scale", r_s, r, c // MXFP8_BLOCK_SIZE), ("col_scale", c_s if mode == "mxfp8_ue8m0_dual" else None, c, r // MXFP8_BLOCK_SIZE)):  # fmt: skip
+        if buf is None:
+            continue
+        exp = _mxfp8_swizzled_numel(bm, bk)
+        if buf.dtype != torch.uint8 or not buf.is_contiguous() or buf.numel() != exp:
+            raise ValueError(f"{name} must be contiguous uint8 with numel={exp}, got dtype={buf.dtype} numel={buf.numel()} contig={buf.is_contiguous()}")  # fmt: skip
+
+
 def _emit_fp8_epilogue_from_bf16(
-    p_local: torch.Tensor,
-    *,
-    mode: str,
-    scale_is_inv: bool,
-    row_data: torch.Tensor | None,
-    row_scale: torch.Tensor | None,
-    col_data: torch.Tensor | None = None,
-    col_scale: torch.Tensor | None = None,
-    amax_buf: torch.Tensor | None = None,
-    col_transposed: bool = True,
-) -> None:
+    p_local: torch.Tensor, *, mode: str, scale_is_inv: bool, row_data: torch.Tensor | None,
+    row_scale: torch.Tensor | None, col_data: torch.Tensor | None = None,
+    col_scale: torch.Tensor | None = None, amax_buf: torch.Tensor | None = None,
+    col_transposed: bool = True, swizzle_32_4_4: bool = False,
+) -> None:  # fmt: skip
     if row_data is not None or (mode == "mxfp8_ue8m0_dual" and col_data is not None):
         fp8_dt = _require_fp8_e4m3fn()
         _validate_fp8_buffer_dtype("row_data", row_data, fp8_dt)
         if mode == "mxfp8_ue8m0_dual":
             _validate_fp8_buffer_dtype("col_data", col_data, fp8_dt)
+    if swizzle_32_4_4:
+        _validate_swizzled_scales(mode, tuple(p_local.shape), row_scale, col_scale)
     if mode == "mxfp8_ue8m0_rowwise":
         q_r, s_r = quantize_mxfp8_ue8m0_rowwise_ref(p_local)
         if row_data is not None:
             row_data.copy_(q_r)
-        if row_scale is not None:
-            row_scale.copy_(s_r)
+        _write_mxfp8_scale(row_scale, s_r, swizzle_32_4_4)
     elif mode == "mxfp8_ue8m0_dual":
         q_r, s_r, q_c, s_c = quantize_mxfp8_ue8m0_dual_ref(p_local, col_transposed=col_transposed)
         if row_data is not None:
             row_data.copy_(q_r)
-        if row_scale is not None:
-            row_scale.copy_(s_r)
+        _write_mxfp8_scale(row_scale, s_r, swizzle_32_4_4)
         if col_data is not None:
             col_data.copy_(q_c)
-        if col_scale is not None:
-            col_scale.copy_(s_c)
+        _write_mxfp8_scale(col_scale, s_c if (col_transposed or not swizzle_32_4_4) else s_c.t().contiguous(), swizzle_32_4_4)  # fmt: skip
     elif mode == "fp8_rowwise":
         if row_scale is None:
             raise ValueError("fp8_rowwise requires row_scale buffer")
@@ -290,6 +328,7 @@ def step_fp8_epilogue_cpu_ref(
     eco_ef_cap: float = 0.25,
     lr_scale: torch.Tensor | None = None,
     col_transposed: bool = True,
+    swizzle_32_4_4: bool = False,
 ) -> None:
     """Reference CPU/eager ZipSR step + post-SR FP8/MXFP8 epilogue buffer update.
 
@@ -300,6 +339,8 @@ def step_fp8_epilogue_cpu_ref(
     pre-validate or wrap with `.view(torch.float8_e4m3fn)`).
     """
     validate_fp8_epilogue_shape(mode, tuple(int(d) for d in p_local.shape))
+    if swizzle_32_4_4:
+        _validate_swizzled_scales(mode, tuple(p_local.shape), row_scale, col_scale)
     prev_step_raw = st.get("step", 0)
     prev_step_val = (
         float(prev_step_raw.item())
@@ -326,7 +367,7 @@ def step_fp8_epilogue_cpu_ref(
         p_local, mode=mode, scale_is_inv=bool(scale_is_inv),
         row_data=row_data, row_scale=row_scale,
         col_data=col_data, col_scale=col_scale, amax_buf=amax_buf,
-        col_transposed=bool(col_transposed),
+        col_transposed=bool(col_transposed), swizzle_32_4_4=bool(swizzle_32_4_4),
     )  # fmt: skip
 
 
@@ -376,10 +417,18 @@ def launch_zipsr_fp8_epilogue_step(
     use_triton: bool = True,
     lr_scale: torch.Tensor | None = None,
     col_transposed: bool = True,
+    swizzle_32_4_4: bool = False,
 ) -> str:
-    """Launch fused single-pass FP8/MXFP8 epilogue shell (or CPU/eager fallback)."""
+    """Launch fused single-pass FP8/MXFP8 epilogue shell (or CPU/eager fallback).
+
+    When `swizzle_32_4_4=True`, Triton scatters active `[M, K_s]` scales into cuBLASLt/TE
+    `(NRB*128, NCB*4)` layout; callers/binders must zero-pad unused slots if `M % 128 != 0`
+    or `K_s % 4 != 0`.
+    """
     check_epilogue_supported(EPILOGUE_FP8_MXFP8)
     validate_fp8_epilogue_shape(mode, tuple(int(d) for d in p_local.shape))
+    if swizzle_32_4_4:
+        _validate_swizzled_scales(mode, tuple(p_local.shape), row_scale, col_scale)
     if row_data is not None or (mode == "mxfp8_ue8m0_dual" and col_data is not None):
         fp8_dt = _require_fp8_e4m3fn()
         _validate_fp8_buffer_dtype("row_data", row_data, fp8_dt)
@@ -423,7 +472,7 @@ def launch_zipsr_fp8_epilogue_step(
             use_cautious=use_cautious, weight_mode=weight_mode, state_format=state_format,
             block_size=block_size, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr,
             eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, lr_scale=lr_scale,
-            col_transposed=bool(col_transposed),
+            col_transposed=bool(col_transposed), swizzle_32_4_4=bool(swizzle_32_4_4),
         )  # fmt: skip
         return "cpu_ref_fp8_epilogue"
 
@@ -466,7 +515,7 @@ def launch_zipsr_fp8_epilogue_step(
             USE_L1_LUT=eff_l1, PHILOX_ROUNDS=int(philox_rounds),
             LUT_CACHE_MOD=prof.lut_cache_mod, lr_scale_ptr=lr_scale_ptr,
             HAS_LR_SCALE=has_lr_scale, step_ptr=step_ptr, CAPTURED_STEP=captured_step,
-            COL_TRANSPOSED=bool(col_transposed),
+            COL_TRANSPOSED=bool(col_transposed), SWIZZLE_32_4_4=bool(swizzle_32_4_4),
             **lk,
         )  # fmt: skip
         return "triton_fp8_epilogue"
@@ -498,7 +547,7 @@ def launch_zipsr_fp8_epilogue_step(
         HAS_LR_SCALE=has_lr_scale, CAPTURED_STEP=captured_step,
         LUT_CACHE_MOD=prof.lut_cache_mod, EPILOGUE=EPILOGUE_FP8_MXFP8,
         FP8_SUBMODE=_MODE_TO_EPILOGUE_INT[mode], SCALE_IS_INV=bool(scale_is_inv),
-        HAS_AMAX_OUT=bool(has_amax), **lk,
+        HAS_AMAX_OUT=bool(has_amax), SWIZZLE_32_4_4=bool(swizzle_32_4_4), **lk,
     )  # fmt: skip
     if tmp_amax is not None and amax_buf is not None and valid_step_dev is not None:
         amax_buf.copy_(torch.where(valid_step_dev, tmp_amax, amax_buf))
@@ -519,6 +568,8 @@ __all__ = [
     "quantize_mxfp8_ue8m0_dual_ref",
     "quantize_mxfp8_ue8m0_rowwise_ref",
     "step_fp8_epilogue_cpu_ref",
+    "swizzle_mxfp8_scales_32_4_4_ref",
+    "unswizzle_mxfp8_scales_32_4_4_ref",
     "validate_fp8_epilogue_shape",
     "zipsr_adamw_4bit_fp8_epilogue_v3_kernel",
     "zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel",

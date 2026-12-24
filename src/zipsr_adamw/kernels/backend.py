@@ -213,17 +213,19 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
             allow_maxnreg=False,
         )
     elif dev.type == "cuda":
-        bpp = 8
+        bpp, ns = 8, 2
         try:
             major, _minor = torch.cuda.get_device_capability(dev)
             if major < 8:
                 bpp = 4
+            if major >= 10:
+                ns = 1
         except Exception:
             pass
         prof = BackendProfile(
             family="cuda",
             num_warps=1,
-            num_stages=2,
+            num_stages=ns,
             blocks_per_program=bpp,
             blocks_per_program_mt=bpp,
             use_l1_lut=True,
