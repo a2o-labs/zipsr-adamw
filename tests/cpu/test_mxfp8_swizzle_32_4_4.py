@@ -24,17 +24,17 @@ import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
 from zipsr_adamw.kernels import backend
-from zipsr_adamw.kernels.triton_fp8_epilogue import (
-    launch_zipsr_fp8_epilogue_step,
-    step_fp8_epilogue_cpu_ref,
-    swizzle_mxfp8_scales_32_4_4_ref,
-    unswizzle_mxfp8_scales_32_4_4_ref,
-)
 from zipsr_adamw.runtime.fp8_cache import (
     _bind_te_workspace,
     _unswizzle_te_workspace,
     attach_te_fp8_epilogue,
     invalidate_te_fp8_targets,
+)
+from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import (
+    launch_zipsr_fp8_epilogue_step,
+    step_fp8_epilogue_cpu_ref,
+    swizzle_mxfp8_scales_32_4_4_ref,
+    unswizzle_mxfp8_scales_32_4_4_ref,
 )
 
 
@@ -423,7 +423,7 @@ def test_te_v3_swizzle_bind_preserves_flag_removes_unswizzle_and_dispatches(
     assert ws._with_gemm_swizzled_scales is True
 
     captured: dict[str, Any] = {}
-    import zipsr_adamw.kernels.triton_fp8_epilogue as fp8_mod
+    import zipsr_adamw.runtime.kernels.triton_fp8_epilogue as fp8_mod
 
     orig_launch = fp8_mod.launch_zipsr_fp8_epilogue_step
 

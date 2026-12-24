@@ -53,7 +53,6 @@ from zipsr_adamw.integrations.fp8_cache import (
     attach_torchao_fp8_epilogue,
     make_precomputed_fp8_weight_cls,
 )
-from zipsr_adamw.kernels import triton_fp8_epilogue as fp8_kern_mod
 from zipsr_adamw.kernels.triton_moe3d import (
     WEIGHT_MODE_BF16_INT8_KAHAN,
     init_moe3d_expert_state,
@@ -61,6 +60,7 @@ from zipsr_adamw.kernels.triton_moe3d import (
 )
 from zipsr_adamw.losses import chunked_per_token_logps_and_entropy
 from zipsr_adamw.monitor import CallbackSink
+from zipsr_adamw.runtime.kernels import triton_fp8_epilogue as fp8_kern_mod
 
 _HAS_DIST = dist.is_available() and dist.is_gloo_available()
 
@@ -513,19 +513,16 @@ def test_rt030_04_unwrap_local_and_lazy_kahan_i8(monkeypatch: pytest.MonkeyPatch
         seen["m_q"] = args[2]
         seen["kahan"] = args[6]
 
-    import zipsr_adamw.kernels._epilogue_launch as epilogue_launch_mod
-
     monkeypatch.setattr(fp8_kern_mod, "TRITON_ZIPSR_AVAILABLE", True)
-    monkeypatch.setattr(epilogue_launch_mod, "TRITON_ZIPSR_AVAILABLE", True)
     monkeypatch.setattr(fp8_kern_mod, "_supports_cuda_fp8_triton", lambda _d: True)
     monkeypatch.setattr(fp8_kern_mod, "validate_triton_kernel_dtypes", lambda *a, **k: True)
     monkeypatch.setattr(
-        epilogue_launch_mod,
+        fp8_kern_mod,
         "triton_launch_kwargs",
         lambda *a, **k: {"num_warps": 1, "num_stages": 1},
     )
     monkeypatch.setattr(
-        epilogue_launch_mod,
+        fp8_kern_mod,
         "build_zipsr_v3_l1_tables",
         lambda _d, **k: (torch.zeros(1), torch.zeros(1, dtype=torch.int64)),
     )
@@ -580,7 +577,7 @@ def test_rt030_04_unwrap_local_and_lazy_kahan_i8(monkeypatch: pytest.MonkeyPatch
         ),
     )
     monkeypatch.setattr(
-        epilogue_launch_mod,
+        fp8_kern_mod,
         "resolve_backend_profile",
         lambda _d: types.SimpleNamespace(
             blocks_per_program=1,

@@ -32,16 +32,16 @@ from zipsr_adamw.kernels import (
     launch_zipsr_multitensor_step,
     launch_zipsr_single_step,
 )
-from zipsr_adamw.kernels.triton_fp8_epilogue import (
+from zipsr_adamw.kernels.triton_moe3d import init_moe3d_expert_state
+from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, GUARDED_ABSMAX_EPS
+from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import (
     SUPPORTED_FP8_EPILOGUE_MODES,
     launch_zipsr_fp8_epilogue_step,
 )
-from zipsr_adamw.kernels.triton_moe3d import init_moe3d_expert_state
-from zipsr_adamw.kernels.triton_target_ema_epilogue import (
+from zipsr_adamw.runtime.kernels.triton_target_ema_epilogue import (
     SUPPORTED_TARGET_EMA_MODES,
     launch_zipsr_target_ema_step,
 )
-from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, GUARDED_ABSMAX_EPS
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "kernel_parity"
 

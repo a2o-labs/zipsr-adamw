@@ -186,6 +186,44 @@ def get_emb_rowv_ops() -> tuple[Callable[..., dict[str, Any]], Callable[..., str
     return _EMB_ROWV_OPS
 
 
+_FP8_EPILOGUE_LAUNCHER: Callable[..., str] | None = None
+_TARGET_EMA_LAUNCHER: Callable[..., tuple[str, Any]] | None = None
+
+
+def register_fp8_epilogue_launcher(fn: Callable[..., str]) -> None:
+    """Register `runtime.kernels.triton_fp8_epilogue` launcher without `core -> runtime` imports."""
+    global _FP8_EPILOGUE_LAUNCHER
+    _FP8_EPILOGUE_LAUNCHER = fn
+
+
+def get_fp8_epilogue_launcher() -> Callable[..., str]:
+    """Return registered `launch_zipsr_fp8_epilogue_step` wrapper."""
+    if _FP8_EPILOGUE_LAUNCHER is None:
+        raise RuntimeError(
+            "FP8/MXFP8 epilogue launcher is not registered. Import "
+            "`zipsr_adamw.runtime.kernels.triton_fp8_epilogue` or attach via "
+            "`zipsr_adamw.runtime.fp8_cache`."
+        )
+    return _FP8_EPILOGUE_LAUNCHER
+
+
+def register_target_ema_launcher(fn: Callable[..., tuple[str, Any]]) -> None:
+    """Register `runtime.kernels.triton_target_ema_epilogue` launcher without `core -> runtime` imports."""
+    global _TARGET_EMA_LAUNCHER
+    _TARGET_EMA_LAUNCHER = fn
+
+
+def get_target_ema_launcher() -> Callable[..., tuple[str, Any]]:
+    """Return registered `launch_zipsr_target_ema_step` wrapper."""
+    if _TARGET_EMA_LAUNCHER is None:
+        raise RuntimeError(
+            "Target-EMA epilogue launcher is not registered. Import "
+            "`zipsr_adamw.runtime.kernels.triton_target_ema_epilogue` or attach via "
+            "`zipsr_adamw.runtime.target_ema`."
+        )
+    return _TARGET_EMA_LAUNCHER
+
+
 __all__ = [
     "MonitorHookProtocol",
     "ParamStepStats",
@@ -197,7 +235,11 @@ __all__ = [
     "finish_opt_monitor",
     "get_active_monitor_provider",
     "get_emb_rowv_ops",
+    "get_fp8_epilogue_launcher",
+    "get_target_ema_launcher",
     "record_optimizer_step_stats",
     "register_emb_rowv_ops",
+    "register_fp8_epilogue_launcher",
+    "register_target_ema_launcher",
     "set_active_monitor_provider",
 ]

@@ -95,7 +95,7 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "PinnedSlabArena": (".runtime.host_dma", "PinnedSlabArena"),
     "PrometheusOTelSink": (".monitor", "PrometheusOTelSink"),
     "SUPPORTED_FP8_EPILOGUE_MODES": (
-        ".kernels.triton_fp8_epilogue",
+        ".runtime.kernels.triton_fp8_epilogue",
         "SUPPORTED_FP8_EPILOGUE_MODES",
     ),
     "SUPPORTED_MODES": (".core.schema", "SUPPORTED_MODES"),
@@ -162,11 +162,11 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "newton_schulz_5": (".integrations.muon", "newton_schulz_5"),
     "promote_embeddings_and_norms_to_fp32": (".grouping", "promote_embeddings_and_norms_to_fp32"),
     "quantize_mxfp8_ue8m0_dual_ref": (
-        ".kernels.triton_fp8_epilogue",
+        ".runtime.kernels.triton_fp8_epilogue",
         "quantize_mxfp8_ue8m0_dual_ref",
     ),
     "quantize_mxfp8_ue8m0_rowwise_ref": (
-        ".kernels.triton_fp8_epilogue",
+        ".runtime.kernels.triton_fp8_epilogue",
         "quantize_mxfp8_ue8m0_rowwise_ref",
     ),
     "register_arch_profile": (".core.grouping_policy", "register_arch_profile"),

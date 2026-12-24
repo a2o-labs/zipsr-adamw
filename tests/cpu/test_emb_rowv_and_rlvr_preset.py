@@ -30,11 +30,11 @@ from zipsr_adamw.integrations.verl import (
     build_verl_tier0_config,
     tag_verl_model_for_zipsr,
 )
-from zipsr_adamw.kernels.triton_fp8_epilogue import step_fp8_epilogue_cpu_ref
 from zipsr_adamw.runtime.kernels.triton_emb_rowv import (
     init_emb_rowv_state,
     step_emb_rowv_int8_m_eager,
 )
+from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import step_fp8_epilogue_cpu_ref
 
 
 class _TinyLM(nn.Module):

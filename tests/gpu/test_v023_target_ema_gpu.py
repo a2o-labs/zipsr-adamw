@@ -23,7 +23,7 @@ import pytest
 import torch
 
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
-from zipsr_adamw.kernels.triton_target_ema_epilogue import (
+from zipsr_adamw.runtime.kernels.triton_target_ema_epilogue import (
     launch_zipsr_target_ema_step,
     step_target_ema_eager,
     zipsr_adamw_4bit_target_ema_v3_kernel,

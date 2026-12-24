@@ -536,7 +536,8 @@ def test_rt021_04_delayed_scale_scrub_and_host_step_freshness() -> None:
     o_sib.step_single_param(p, lr_scale=None)
     o_sib.state[p]["step"] = torch.tensor(1.0, device="meta")
     with mock.patch(
-        "zipsr_adamw.kernels.triton_fp8_epilogue.launch_zipsr_fp8_epilogue_step", return_value=None
+        "zipsr_adamw.runtime.kernels.triton_fp8_epilogue.launch_zipsr_fp8_epilogue_step",
+        return_value=None,
     ):
         step_dispatch.maybe_dispatch_fp8_epilogue(
             o_sib,

@@ -35,7 +35,8 @@ from zipsr_adamw.integrations.fp8_cache import (
     make_precomputed_fp8_weight_cls,
 )
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.kernels.triton_fp8_epilogue import (
+from zipsr_adamw.optim import ZipSRAdamW
+from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import (
     SUPPORTED_FP8_EPILOGUE_MODES,
     f32_to_e8m0_rceil_ref,
     launch_zipsr_fp8_epilogue_step,
@@ -45,7 +46,6 @@ from zipsr_adamw.kernels.triton_fp8_epilogue import (
     quantize_mxfp8_ue8m0_rowwise_ref,
     validate_fp8_epilogue_shape,
 )
-from zipsr_adamw.optim import ZipSRAdamW
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "zipsr_adamw"

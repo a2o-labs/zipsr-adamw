@@ -369,7 +369,7 @@ def test_redteam_v025_regressions() -> None:
         assert int(opt.state[w]["step"]) == step_before, f"Step mutated on lr={bad_lr}"
 
     # RT1: step_fp8_epilogue_cpu_ref must NOT overwrite FP8 buffers when lr_scale skips.
-    from zipsr_adamw.kernels.triton_fp8_epilogue import step_fp8_epilogue_cpu_ref
+    from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import step_fp8_epilogue_cpu_ref
 
     p8 = torch.randn(32, 128, dtype=torch.bfloat16)
     g8 = torch.randn_like(p8)

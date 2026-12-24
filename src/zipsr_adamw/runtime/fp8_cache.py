@@ -50,7 +50,7 @@ from ..core.runtime_meta import (
     set_cached_fp8,
     set_step_provider,
 )
-from ..kernels.triton_fp8_epilogue import (
+from .kernels.triton_fp8_epilogue import (
     FP8_E4M3FN_MAX,
     MXFP8_BLOCK_SIZE,
     SUPPORTED_FP8_EPILOGUE_MODES,

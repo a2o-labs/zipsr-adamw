@@ -60,6 +60,16 @@ def _measure_core_loc() -> tuple[int, int]:
             "zipsr_adamw.integrations.muon.triton_muon_int8",
         ),
         (
+            "zipsr_adamw.kernels.triton_fp8_epilogue",
+            "launch_zipsr_fp8_epilogue_step",
+            "zipsr_adamw.runtime.kernels.triton_fp8_epilogue",
+        ),
+        (
+            "zipsr_adamw.kernels.triton_target_ema_epilogue",
+            "launch_zipsr_target_ema_step",
+            "zipsr_adamw.runtime.kernels.triton_target_ema_epilogue",
+        ),
+        (
             "zipsr_adamw.kernels",
             "MUON_INT8_BLOCK_SIZE",
             "zipsr_adamw.integrations.muon.triton_muon_int8",
@@ -140,10 +150,19 @@ sys.path[:0] = [sys.argv[1]]
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
     from zipsr_adamw.ema import HostPolyakEMA
-    from zipsr_adamw.integrations import FP8EpilogueTarget, ZipSRWeightSync
+    from zipsr_adamw.integrations import (
+        FP8EpilogueTarget,
+        SUPPORTED_FP8_EPILOGUE_MODES,
+        SUPPORTED_TARGET_EMA_MODES,
+        ZipSRWeightSync,
+        quantize_mxfp8_ue8m0_dual_ref,
+        quantize_mxfp8_ue8m0_rowwise_ref,
+    )
     from zipsr_adamw.kernels.triton_emb_rowv import normalize_emb_state_mode
     assert HostPolyakEMA is not None
     assert FP8EpilogueTarget is not None and ZipSRWeightSync is not None
+    assert SUPPORTED_FP8_EPILOGUE_MODES and SUPPORTED_TARGET_EMA_MODES
+    assert callable(quantize_mxfp8_ue8m0_dual_ref) and callable(quantize_mxfp8_ue8m0_rowwise_ref)
     assert normalize_emb_state_mode("row_v_int8_m") == ("row_v_int8_m", False)
 fw = [w for w in caught if issubclass(w.category, FutureWarning)]
 assert not fw, f"Unexpected FutureWarning: {[str(w.message) for w in fw]}"
@@ -221,7 +240,10 @@ print("AUTO_REG_OK")
 def test_core_loc_strictly_reduced_and_zero_core_to_runtime_imports() -> None:
     core_non_kernels, core_total = _measure_core_loc()
     assert core_non_kernels < 8000, f"core_non_kernels_loc={core_non_kernels} >= 8000"
-    assert core_total < 12971, f"core_total_loc={core_total} did not decrease from 12971"
+    assert core_total < 12000, f"core_total_loc={core_total} >= 12000"
+    assert not (SRC_ROOT / "kernels" / "_epilogue_launch.py").exists(), (
+        "Removed _epilogue_launch.py must not exist"
+    )
 
     for path in sorted((SRC_ROOT / "core").rglob("*.py")):
         if "__pycache__" in path.parts:
@@ -243,3 +265,63 @@ def test_core_loc_strictly_reduced_and_zero_core_to_runtime_imports() -> None:
                         raise AssertionError(
                             f"core -> runtime import in {path}:{node.lineno}: {alias.name}"
                         )
+
+
+def test_ema_aggregators_decoupled_and_engine_loc_budget() -> None:
+    agg_path = SRC_ROOT / "runtime" / "ema" / "aggregators.py"
+    eng_path = SRC_ROOT / "runtime" / "ema" / "engine.py"
+    agg_src = agg_path.read_text(encoding="utf-8")
+    assert "HostPolyakEMA" not in agg_src, "aggregators.py must have 0 HostPolyakEMA references"
+    agg_tree = ast.parse(agg_src, filename=str(agg_path))
+    for node in ast.walk(agg_tree):
+        if isinstance(node, ast.Name) and node.id == "HostPolyakEMA":
+            raise AssertionError("HostPolyakEMA Name AST node found in aggregators.py")
+        if isinstance(node, ast.Attribute) and node.attr == "HostPolyakEMA":
+            raise AssertionError("HostPolyakEMA Attribute AST node found in aggregators.py")
+    eng_lines = len(eng_path.read_text(encoding="utf-8").splitlines())
+    assert eng_lines <= 650, f"runtime/ema/engine.py must be <= 650 LOC, got {eng_lines}"
+
+
+def test_epilogue_launcher_registration_contract_isolated() -> None:
+    unreg_probe = r"""
+import sys
+sys.path[:0] = [sys.argv[1]]
+from zipsr_adamw.core.plugin import get_fp8_epilogue_launcher, get_target_ema_launcher
+for fn, hint in (
+    (get_fp8_epilogue_launcher, "zipsr_adamw.runtime.kernels.triton_fp8_epilogue"),
+    (get_target_ema_launcher, "zipsr_adamw.runtime.kernels.triton_target_ema_epilogue"),
+):
+    try:
+        fn()
+        raise AssertionError(f"Expected RuntimeError for unregistered {fn.__name__}")
+    except RuntimeError as exc:
+        assert hint in str(exc), str(exc)
+print("EPILOGUE_UNREG_OK")
+"""
+    p1 = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", unreg_probe, str(REPO_ROOT / "src")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p1.returncode == 0, f"stdout={p1.stdout}\nstderr={p1.stderr}"
+    assert "EPILOGUE_UNREG_OK" in p1.stdout
+
+    reg_probe = r"""
+import sys
+sys.path[:0] = [sys.argv[1]]
+import zipsr_adamw.runtime.fp8_cache
+import zipsr_adamw.runtime.target_ema
+from zipsr_adamw.core.plugin import get_fp8_epilogue_launcher, get_target_ema_launcher
+assert callable(get_fp8_epilogue_launcher())
+assert callable(get_target_ema_launcher())
+print("EPILOGUE_REG_OK")
+"""
+    p2 = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", reg_probe, str(REPO_ROOT / "src")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p2.returncode == 0, f"stdout={p2.stdout}\nstderr={p2.stderr}"
+    assert "EPILOGUE_REG_OK" in p2.stdout

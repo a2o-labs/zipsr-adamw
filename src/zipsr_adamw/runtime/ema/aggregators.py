@@ -11,32 +11,48 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shadow aggregators (`ema`, O(N) `polyak_window`, span-merged `swa`, `HostEDM2MultiEMA`)."""
+"""Stateful `ShadowAggregator` hierarchy (`ema`, `O(N)` `polyak_window`, span-merged `swa`)."""
 
 from __future__ import annotations
 
-import contextlib
 import math
 import warnings
 from collections import deque
-from collections.abc import Iterable, Iterator
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import torch
-import torch.nn as nn
 
 from ..._dtensor import unwrap_local as _unwrap_local
-from .schedules import _DEFAULT_UPDATE_EVERY, EMAMode, effective_ema_decay, swa_effective_weight
-
-if TYPE_CHECKING:
-    from .engine import HostPolyakEMA
+from ..host_dma import safe_pin_memory
+from .schedules import (
+    DecaySchedule,
+    EMAMode,
+    SWAWeightMode,
+    effective_ema_decay,
+    swa_effective_weight,
+)
 
 _MAX_SCRATCH_F32_ELEMS: int = 16 * 1024 * 1024  # 64 MiB max reusable CPU FP32 scratch
 
 
 @runtime_checkable
 class ShadowAggregator(Protocol):
-    """Chunked host-FP32 shadow update protocol shared by EMA/Polyak/SWA aggregators."""
+    """Chunked host-FP32 shadow state owner shared by EMA, Polyak-window, and SWA engines."""
+
+    mode: EMAMode
+    shadows: dict[str, torch.Tensor]
+    cpu_f32_scratch: torch.Tensor | None
+    max_param_numel: int
+    needs_f32_scratch: bool
+    pin_shadow: bool
+    restore_row_rms: bool
+    emb_param_names: set[str]
+
+    def register_shadow(self, name: str, loc: torch.Tensor, *, is_acc: bool) -> torch.Tensor: ...
+
+    def ensure_cpu_scratch(self) -> None: ...
+
+    def to_f32_chunk(self, src_1d: torch.Tensor) -> torch.Tensor: ...
 
     def apply_chunk(
         self,
@@ -52,6 +68,12 @@ class ShadowAggregator(Protocol):
         sample_weight: float | None = None,
     ) -> None: ...
 
+    def eval_tensor(self, name: str, p_loc: torch.Tensor) -> torch.Tensor: ...
+
+    def memory_bytes(self) -> dict[str, int]: ...
+
+    def clear(self) -> None: ...
+
 
 def _align_up(val: int, align: int = 16) -> int:
     return ((val + align - 1) // align) * align
@@ -65,18 +87,6 @@ def _merge_weight_spans(spans: list[tuple[int, float]]) -> list[tuple[int, float
         else:
             out.append((end_idx, w))
     return out
-
-
-def to_f32_chunk(ema: HostPolyakEMA, src_1d: torch.Tensor) -> torch.Tensor:
-    if src_1d.dtype is torch.float32:
-        return src_1d
-    n = int(src_1d.numel())
-    if ema._cpu_f32_scratch is None or ema._cpu_f32_scratch.numel() < n:
-        cap = max(n, min(ema._max_param_numel, _MAX_SCRATCH_F32_ELEMS))
-        ema._cpu_f32_scratch = torch.empty(cap, dtype=torch.float32, device="cpu")
-    x_f32 = ema._cpu_f32_scratch[:n]
-    x_f32.copy_(src_1d)
-    return x_f32
 
 
 def build_validated_window_bufs(
@@ -127,37 +137,6 @@ def build_validated_window_bufs(
             raise TypeError(f"Unsupported window_bufs entry type for {k!r}: {type(entry).__name__}")
         out[k] = dq
     return out
-
-
-def rebuild_window_sums(ema: HostPolyakEMA) -> None:
-    ema._window_sums.clear()
-    ema._window_inc_steps.clear()
-    if ema.mode != "polyak_window" or ema.window_size == 1:
-        return
-    for name, dq in ema._window_bufs.items():
-        if len(dq) == 0 or name not in ema._shadows:
-            continue
-        shadow_flat = ema._shadows[name].reshape(-1)
-        full_numel = int(shadow_flat.numel())
-        wsum = torch.zeros_like(shadow_flat, dtype=torch.float32)
-        for item in dq:
-            item_flat = item.reshape(-1)
-            for start in range(0, full_numel, _MAX_SCRATCH_F32_ELEMS):
-                end = min(start + _MAX_SCRATCH_F32_ELEMS, full_numel)
-                wsum[start:end].add_(to_f32_chunk(ema, item_flat[start:end]))
-        ema._window_sums[name] = wsum
-        ema._window_inc_steps[name] = 0
-
-
-def ensure_swa_weight_spans(
-    ema: HostPolyakEMA, name: str, full_numel: int
-) -> list[tuple[int, float]]:
-    spans = ema._swa_weight_spans.get(name)
-    if not spans or spans[-1][0] != full_numel:
-        init_w = float(ema._swa_weight_sums.get(name, 0.0))
-        spans = [(full_numel, init_w)]
-        ema._swa_weight_spans[name] = spans
-    return spans
 
 
 def parse_swa_weight_sums(
@@ -249,121 +228,186 @@ def parse_swa_weight_spans(
     return out
 
 
-def apply_chunk_to_shadow(
-    ema: HostPolyakEMA,
-    name: str,
-    elem_offset: int,
-    sample_1d: torch.Tensor,
-    *,
-    update_idx: int,
-    step_count: int | None = None,
-    is_final_chunk: bool,
-    full_shape: tuple[int, ...],
-    full_numel: int,
-    sample_weight: float | None = None,
-) -> None:
-    """Apply one staged chunk into `ema._shadows[name]` (`ema`, `polyak_window`, or `swa`)."""
-    shadow_flat = ema._shadows[name].view(-1)
-    total_n = int(sample_1d.numel())
-    if ema.mode == "polyak_window":
-        chunk_finite = bool(torch.isfinite(sample_1d).all().item())
-        if not chunk_finite:
-            ema._window_nonfinite.add(name)
-            warnings.warn(
-                f"HostPolyakEMA skipped non-finite chunk for {name!r} at update={update_idx}.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-        if elem_offset == 0 and is_final_chunk:
-            if name in ema._window_nonfinite:
-                ema._window_nonfinite.discard(name)
-                return
-            snap = (
-                sample_1d.detach().to(device="cpu", dtype=sample_1d.dtype).view(full_shape).clone()
-            )
-        else:
-            partial = ema._window_partials.get(name)
-            if partial is None or partial.numel() != full_numel or partial.dtype != sample_1d.dtype:
-                partial = torch.empty(full_numel, dtype=sample_1d.dtype, device="cpu")
-                ema._window_partials[name] = partial
-            if chunk_finite:
-                partial[elem_offset : elem_offset + total_n].copy_(sample_1d.detach())
-            if not is_final_chunk:
-                return
-            snap = ema._window_partials.pop(name).view(full_shape)
-            if name in ema._window_nonfinite:
-                ema._window_nonfinite.discard(name)
-                return
-        buf = ema._window_bufs.setdefault(name, deque(maxlen=ema.window_size))
-        evicted = buf.popleft() if len(buf) >= ema.window_size else None
-        buf.append(snap)
-        if ema.window_size == 1:
-            ema._window_sums.pop(name, None)
-            ema._window_inc_steps.pop(name, None)
-            shadow_flat.copy_(snap.reshape(-1))
-            return
-        wsum = ema._window_sums.get(name)
-        inc = ema._window_inc_steps.get(name, 0)
-        need_recompute = (
-            wsum is None
-            or wsum.shape != shadow_flat.shape
-            or wsum.dtype != torch.float32
-            or inc >= ema.window_size
-        )
-        if not need_recompute:
-            assert wsum is not None
-            snap_flat = snap.reshape(-1)
-            evicted_flat = evicted.reshape(-1) if evicted is not None else None
-            for start in range(0, full_numel, _MAX_SCRATCH_F32_ELEMS):
-                end = min(start + _MAX_SCRATCH_F32_ELEMS, full_numel)
-                sl = wsum[start:end]
-                if evicted_flat is not None:
-                    sl.sub_(to_f32_chunk(ema, evicted_flat[start:end]))
-                sl.add_(to_f32_chunk(ema, snap_flat[start:end]))
-                if not bool(torch.isfinite(sl).all().item()):
-                    need_recompute = True
-                    break
-            if not need_recompute:
-                ema._window_inc_steps[name] = inc + 1
-        if need_recompute:
-            if wsum is None or wsum.shape != shadow_flat.shape or wsum.dtype != torch.float32:
-                wsum = torch.empty_like(shadow_flat, dtype=torch.float32)
-                ema._window_sums[name] = wsum
-            wsum.zero_()
-            for item in buf:
-                item_flat = item.reshape(-1)
-                for start in range(0, full_numel, _MAX_SCRATCH_F32_ELEMS):
-                    end = min(start + _MAX_SCRATCH_F32_ELEMS, full_numel)
-                    wsum[start:end].add_(to_f32_chunk(ema, item_flat[start:end]))
-            ema._window_inc_steps[name] = 0
-        assert wsum is not None
-        torch.div(wsum, float(len(buf)), out=shadow_flat)
-        return
+class _BaseShadowAggregator:
+    """Owns persistent host-FP32 shadow tensors, reusable CPU FP32 scratch, and row-RMS scaling."""
 
-    step_elems = _MAX_SCRATCH_F32_ELEMS
-    if ema.mode in ("ema", "edm2_power"):
-        s_cnt = int(ema.call_count if step_count is None else step_count)
-        d = effective_ema_decay(
-            mode=ema.mode,
-            decay_schedule=ema.decay_schedule,
-            decay=ema.decay,
-            min_decay=ema.min_decay,
-            warmup_steps=ema.warmup_steps,
-            update_every=ema.update_every,
-            update_after_step=ema.update_after_step,
-            inv_gamma=ema.inv_gamma,
-            power=ema.power,
-            gamma=ema.gamma,
-            update_idx=update_idx,
-            step_count=s_cnt,
+    def __init__(
+        self,
+        *,
+        mode: EMAMode,
+        pin_shadow: bool = False,
+        restore_row_rms: bool = False,
+        shadows: dict[str, torch.Tensor] | None = None,
+        cpu_f32_scratch: torch.Tensor | None = None,
+        max_param_numel: int = 0,
+        needs_f32_scratch: bool = False,
+        emb_param_names: set[str] | None = None,
+    ) -> None:
+        self.mode: EMAMode = mode
+        self.pin_shadow = bool(pin_shadow)
+        self.restore_row_rms = bool(restore_row_rms)
+        self.shadows: dict[str, torch.Tensor] = {} if shadows is None else shadows
+        self.cpu_f32_scratch: torch.Tensor | None = cpu_f32_scratch
+        self.max_param_numel: int = int(max_param_numel)
+        self.needs_f32_scratch: bool = bool(needs_f32_scratch)
+        self.emb_param_names: set[str] = set() if emb_param_names is None else emb_param_names
+
+    def register_shadow(self, name: str, loc: torch.Tensor, *, is_acc: bool) -> torch.Tensor:
+        """Register one host-FP32 shadow copy (strictly pinned via `runtime/host_dma.py`)."""
+        self.max_param_numel = max(self.max_param_numel, int(loc.numel()))
+        if loc.dtype is not torch.float32:
+            self.needs_f32_scratch = True
+        shadow = loc.detach().to(device="cpu", dtype=torch.float32).clone()
+        shadow = safe_pin_memory(
+            shadow,
+            device=loc.device if is_acc else None,
+            enabled=self.pin_shadow and is_acc,
         )
+        self.shadows[name] = shadow
+        return shadow
+
+    def ensure_cpu_scratch(self) -> None:
+        """Allocate or grow the reusable CPU FP32 scratch buffer up to `_MAX_SCRATCH_F32_ELEMS`."""
+        if not self.needs_f32_scratch:
+            return
+        scratch_elems = min(self.max_param_numel, _MAX_SCRATCH_F32_ELEMS)
+        cur_elems = int(self.cpu_f32_scratch.numel()) if self.cpu_f32_scratch is not None else 0
+        if scratch_elems > cur_elems:
+            self.cpu_f32_scratch = torch.empty(scratch_elems, dtype=torch.float32, device="cpu")
+
+    def to_f32_chunk(self, src_1d: torch.Tensor) -> torch.Tensor:
+        if src_1d.dtype is torch.float32:
+            return src_1d
+        n = int(src_1d.numel())
+        if self.cpu_f32_scratch is None or self.cpu_f32_scratch.numel() < n:
+            cap = max(n, min(self.max_param_numel, _MAX_SCRATCH_F32_ELEMS))
+            self.cpu_f32_scratch = torch.empty(cap, dtype=torch.float32, device="cpu")
+        x_f32 = self.cpu_f32_scratch[:n]
+        x_f32.copy_(src_1d)
+        return x_f32
+
+    def eval_tensor(self, name: str, p_loc: torch.Tensor) -> torch.Tensor:
+        """Return CPU FP32 shadow, optionally restoring live `theta_T` row L2 norms."""
+        shadow = self.shadows[name]
+        if (
+            not self.restore_row_rms
+            or p_loc.ndim != 2
+            or name in self.emb_param_names
+            or name.startswith("__buffer__.")
+        ):
+            return shadow
+        live_norm = p_loc.detach().to(device="cpu", dtype=torch.float32).norm(dim=-1, keepdim=True)
+        avg_norm = shadow.norm(dim=-1, keepdim=True)
+        scale = torch.where(
+            torch.isfinite(live_norm) & (avg_norm > 1e-12),
+            live_norm / avg_norm.clamp_min(1e-12),
+            torch.ones_like(avg_norm),
+        )
+        return shadow * scale
+
+    def apply_chunk(
+        self,
+        name: str,
+        elem_offset: int,
+        sample_1d: torch.Tensor,
+        *,
+        update_idx: int,
+        step_count: int | None = None,
+        is_final_chunk: bool,
+        full_shape: tuple[int, ...],
+        full_numel: int,
+        sample_weight: float | None = None,
+    ) -> None:
+        raise NotImplementedError
+
+    def memory_bytes(self) -> dict[str, int]:
+        shadow_bytes = sum(t.numel() * t.element_size() for t in self.shadows.values())
+        scratch_bytes = (
+            int(self.cpu_f32_scratch.numel() * self.cpu_f32_scratch.element_size())
+            if self.cpu_f32_scratch is not None
+            else 0
+        )
+        return {
+            "host_shadow_bytes": int(shadow_bytes),
+            "host_scratch_bytes": int(scratch_bytes),
+            "host_window_bytes": 0,
+        }
+
+    def clear(self) -> None:
+        self.shadows.clear()
+        self.cpu_f32_scratch = None
+
+
+class ExponentialMovingAggregator(_BaseShadowAggregator):
+    """Stateful exponential moving average aggregator (`mode='ema'` or `'edm2_power'`)."""
+
+    def __init__(
+        self,
+        *,
+        mode: EMAMode = "ema",
+        decay: float = 0.999,
+        decay_schedule: DecaySchedule = "linear_warmup",
+        min_decay: float = 0.0,
+        warmup_steps: int = 0,
+        update_every: int = 10,
+        update_after_step: int = 0,
+        inv_gamma: float = 1.0,
+        power: float = 0.75,
+        gamma: float | None = None,
+        **base_kw: Any,
+    ) -> None:
+        super().__init__(mode=mode, **base_kw)
+        self.decay = float(decay)
+        self.decay_schedule: DecaySchedule = decay_schedule
+        self.min_decay = float(min_decay)
+        self.warmup_steps = int(warmup_steps)
+        self.update_every = int(update_every)
+        self.update_after_step = int(update_after_step)
+        self.inv_gamma = float(inv_gamma)
+        self.power = float(power)
+        self.gamma: float | None = gamma
+
+    def effective_decay(self, update_idx: int, step_count: int) -> float:
+        return effective_ema_decay(
+            mode=self.mode,
+            decay_schedule=self.decay_schedule,
+            decay=self.decay,
+            min_decay=self.min_decay,
+            warmup_steps=self.warmup_steps,
+            update_every=self.update_every,
+            update_after_step=self.update_after_step,
+            inv_gamma=self.inv_gamma,
+            power=self.power,
+            gamma=self.gamma,
+            update_idx=update_idx,
+            step_count=step_count,
+        )
+
+    def apply_chunk(
+        self,
+        name: str,
+        elem_offset: int,
+        sample_1d: torch.Tensor,
+        *,
+        update_idx: int,
+        step_count: int | None = None,
+        is_final_chunk: bool,
+        full_shape: tuple[int, ...],
+        full_numel: int,
+        sample_weight: float | None = None,
+    ) -> None:
+        del is_final_chunk, full_shape, full_numel, sample_weight
+        shadow_flat = self.shadows[name].view(-1)
+        total_n = int(sample_1d.numel())
+        step_elems = _MAX_SCRATCH_F32_ELEMS
+        d = self.effective_decay(update_idx, int(update_idx if step_count is None else step_count))
         one_m_d = 1.0 - d
         for start in range(0, total_n, step_elems):
             end = min(start + step_elems, total_n)
-            x_sl = to_f32_chunk(ema, sample_1d[start:end])
+            x_sl = self.to_f32_chunk(sample_1d[start:end])
             if not bool(torch.isfinite(x_sl).all().item()):
                 warnings.warn(
-                    f"HostPolyakEMA skipped non-finite chunk for {name!r} at update={update_idx}.",
+                    f"ExponentialMovingAggregator skipped non-finite chunk for {name!r} at update={update_idx}.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -373,22 +417,254 @@ def apply_chunk_to_shadow(
                 s_sl.copy_(x_sl)
             else:
                 s_sl.mul_(d).add_(x_sl, alpha=one_m_d)
-    else:  # swa
-        eff_w = swa_effective_weight(ema.swa_weight_mode, update_idx, sample_weight)
-        spans = ensure_swa_weight_spans(ema, name, full_numel)
+
+
+class PolyakWindowAggregator(_BaseShadowAggregator):
+    """Stateful `O(N)` incremental rolling-window Polyak aggregator (`mode='polyak_window'`)."""
+
+    def __init__(
+        self,
+        *,
+        window_size: int = 16,
+        window_bufs: dict[str, deque[torch.Tensor]] | None = None,
+        **base_kw: Any,
+    ) -> None:
+        super().__init__(mode="polyak_window", **base_kw)
+        self.window_size = int(window_size)
+        self.window_bufs: dict[str, deque[torch.Tensor]] = (
+            {} if window_bufs is None else window_bufs
+        )
+        self.window_sums: dict[str, torch.Tensor] = {}
+        self.window_inc_steps: dict[str, int] = {}
+        self.window_partials: dict[str, torch.Tensor] = {}
+        self.window_nonfinite: set[str] = set()
+        if self.window_bufs:
+            self.rebuild_window_sums()
+
+    def register_shadow(self, name: str, loc: torch.Tensor, *, is_acc: bool) -> torch.Tensor:
+        shadow = super().register_shadow(name, loc, is_acc=is_acc)
+        self.window_bufs[name] = deque(maxlen=self.window_size)
+        return shadow
+
+    def rebuild_window_sums(self) -> None:
+        self.window_sums.clear()
+        self.window_inc_steps.clear()
+        if self.window_size == 1:
+            return
+        for name, dq in self.window_bufs.items():
+            if len(dq) == 0 or name not in self.shadows:
+                continue
+            shadow_flat = self.shadows[name].reshape(-1)
+            full_numel = int(shadow_flat.numel())
+            wsum = torch.zeros_like(shadow_flat, dtype=torch.float32)
+            for item in dq:
+                item_flat = item.reshape(-1)
+                for start in range(0, full_numel, _MAX_SCRATCH_F32_ELEMS):
+                    end = min(start + _MAX_SCRATCH_F32_ELEMS, full_numel)
+                    wsum[start:end].add_(self.to_f32_chunk(item_flat[start:end]))
+            self.window_sums[name] = wsum
+            self.window_inc_steps[name] = 0
+
+    def rebuild_window_bufs(self, raw_wb: Any = None, window_valid_len: Any = None) -> None:
+        self.window_partials.clear()
+        self.window_nonfinite.clear()
+        self.window_bufs = build_validated_window_bufs(
+            raw_wb,
+            window_valid_len=window_valid_len,
+            target_mode="polyak_window",
+            target_window_size=self.window_size,
+            expected_shadows=self.shadows,
+        )
+        self.rebuild_window_sums()
+
+    def apply_chunk(
+        self,
+        name: str,
+        elem_offset: int,
+        sample_1d: torch.Tensor,
+        *,
+        update_idx: int,
+        step_count: int | None = None,
+        is_final_chunk: bool,
+        full_shape: tuple[int, ...],
+        full_numel: int,
+        sample_weight: float | None = None,
+    ) -> None:
+        del step_count, sample_weight
+        shadow_flat = self.shadows[name].view(-1)
+        total_n = int(sample_1d.numel())
+        chunk_finite = bool(torch.isfinite(sample_1d).all().item())
+        if not chunk_finite:
+            self.window_nonfinite.add(name)
+            warnings.warn(
+                f"PolyakWindowAggregator skipped non-finite chunk for {name!r} at update={update_idx}.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if elem_offset == 0 and is_final_chunk:
+            if name in self.window_nonfinite:
+                self.window_nonfinite.discard(name)
+                return
+            snap = (
+                sample_1d.detach().to(device="cpu", dtype=sample_1d.dtype).view(full_shape).clone()
+            )
+        else:
+            partial = self.window_partials.get(name)
+            if partial is None or partial.numel() != full_numel or partial.dtype != sample_1d.dtype:
+                partial = torch.empty(full_numel, dtype=sample_1d.dtype, device="cpu")
+                self.window_partials[name] = partial
+            if chunk_finite:
+                partial[elem_offset : elem_offset + total_n].copy_(sample_1d.detach())
+            if not is_final_chunk:
+                return
+            snap = self.window_partials.pop(name).view(full_shape)
+            if name in self.window_nonfinite:
+                self.window_nonfinite.discard(name)
+                return
+        buf = self.window_bufs.setdefault(name, deque(maxlen=self.window_size))
+        evicted = buf.popleft() if len(buf) >= self.window_size else None
+        buf.append(snap)
+        if self.window_size == 1:
+            self.window_sums.pop(name, None)
+            self.window_inc_steps.pop(name, None)
+            shadow_flat.copy_(snap.reshape(-1))
+            return
+        wsum = self.window_sums.get(name)
+        inc = self.window_inc_steps.get(name, 0)
+        need_recompute = (
+            wsum is None
+            or wsum.shape != shadow_flat.shape
+            or wsum.dtype != torch.float32
+            or inc >= self.window_size
+        )
+        if not need_recompute:
+            assert wsum is not None
+            snap_flat = snap.reshape(-1)
+            evicted_flat = evicted.reshape(-1) if evicted is not None else None
+            for start in range(0, full_numel, _MAX_SCRATCH_F32_ELEMS):
+                end = min(start + _MAX_SCRATCH_F32_ELEMS, full_numel)
+                sl = wsum[start:end]
+                if evicted_flat is not None:
+                    sl.sub_(self.to_f32_chunk(evicted_flat[start:end]))
+                sl.add_(self.to_f32_chunk(snap_flat[start:end]))
+                if not bool(torch.isfinite(sl).all().item()):
+                    need_recompute = True
+                    break
+            if not need_recompute:
+                self.window_inc_steps[name] = inc + 1
+        if need_recompute:
+            if wsum is None or wsum.shape != shadow_flat.shape or wsum.dtype != torch.float32:
+                wsum = torch.empty_like(shadow_flat, dtype=torch.float32)
+                self.window_sums[name] = wsum
+            wsum.zero_()
+            for item in buf:
+                item_flat = item.reshape(-1)
+                for start in range(0, full_numel, _MAX_SCRATCH_F32_ELEMS):
+                    end = min(start + _MAX_SCRATCH_F32_ELEMS, full_numel)
+                    wsum[start:end].add_(self.to_f32_chunk(item_flat[start:end]))
+            self.window_inc_steps[name] = 0
+        assert wsum is not None
+        torch.div(wsum, float(len(buf)), out=shadow_flat)
+
+    def memory_bytes(self) -> dict[str, int]:
+        rep = super().memory_bytes()
+        rep["host_window_bytes"] = int(
+            sum(
+                item.numel() * item.element_size()
+                for dq in self.window_bufs.values()
+                for item in dq
+            )
+            + sum(t.numel() * t.element_size() for t in self.window_sums.values())
+        )
+        return rep
+
+    def clear(self) -> None:
+        super().clear()
+        self.window_bufs.clear()
+        self.window_sums.clear()
+        self.window_inc_steps.clear()
+        self.window_partials.clear()
+        self.window_nonfinite.clear()
+
+
+class WeightedSWAAggregator(_BaseShadowAggregator):
+    """Stateful span-merged weighted Stochastic Weight Averaging aggregator (`mode='swa'`)."""
+
+    def __init__(
+        self,
+        *,
+        swa_weight_mode: SWAWeightMode = "uniform",
+        swa_start_step: int = 0,
+        swa_weight_sums: dict[str, float] | None = None,
+        swa_weight_spans: dict[str, list[tuple[int, float]]] | None = None,
+        **base_kw: Any,
+    ) -> None:
+        super().__init__(mode="swa", **base_kw)
+        self.swa_weight_mode: SWAWeightMode = swa_weight_mode
+        self.swa_start_step = int(swa_start_step)
+        self.swa_weight_sums: dict[str, float] = {} if swa_weight_sums is None else swa_weight_sums
+        self.swa_weight_spans: dict[str, list[tuple[int, float]]] = (
+            {} if swa_weight_spans is None else swa_weight_spans
+        )
+
+    def effective_weight(self, update_idx: int, sample_weight: float | None) -> float:
+        return swa_effective_weight(self.swa_weight_mode, update_idx, sample_weight)
+
+    def ensure_spans(self, name: str, full_numel: int) -> list[tuple[int, float]]:
+        spans = self.swa_weight_spans.get(name)
+        if not spans or spans[-1][0] != full_numel:
+            init_w = float(self.swa_weight_sums.get(name, 0.0))
+            spans = [(full_numel, init_w)]
+            self.swa_weight_spans[name] = spans
+        return spans
+
+    def check_overflow(self, next_update_idx: int, sample_weight: float | None) -> None:
+        chk_w = self.effective_weight(next_update_idx, sample_weight)
+        for pname in self.shadows:
+            sp = self.swa_weight_spans.get(pname)
+            max_w = (
+                max((w for _, w in sp), default=0.0)
+                if sp
+                else float(self.swa_weight_sums.get(pname, 0.0))
+            )
+            if not math.isfinite(max_w + chk_w):
+                raise OverflowError(
+                    f"WeightedSWAAggregator SWA weight sum overflowed for {pname!r}: "
+                    f"prev={max_w!r} + weight={chk_w!r}"
+                )
+
+    def apply_chunk(
+        self,
+        name: str,
+        elem_offset: int,
+        sample_1d: torch.Tensor,
+        *,
+        update_idx: int,
+        step_count: int | None = None,
+        is_final_chunk: bool,
+        full_shape: tuple[int, ...],
+        full_numel: int,
+        sample_weight: float | None = None,
+    ) -> None:
+        del step_count, full_shape
+        shadow_flat = self.shadows[name].view(-1)
+        total_n = int(sample_1d.numel())
+        eff_w = self.effective_weight(update_idx, sample_weight)
+        spans = self.ensure_spans(name, full_numel)
         for _end_idx, cw_v in spans:
             if not math.isfinite(cw_v + eff_w):
                 raise OverflowError(
-                    f"HostPolyakEMA SWA weight sum overflowed for {name!r}: "
+                    f"WeightedSWAAggregator SWA weight sum overflowed for {name!r}: "
                     f"prev={cw_v!r} + weight={eff_w!r}"
                 )
+        step_elems = _MAX_SCRATCH_F32_ELEMS
         for start in range(0, total_n, step_elems):
             end = min(start + step_elems, total_n)
             abs_pos, abs_end = elem_offset + start, elem_offset + end
-            x_sl = to_f32_chunk(ema, sample_1d[start:end])
+            x_sl = self.to_f32_chunk(sample_1d[start:end])
             if not bool(torch.isfinite(x_sl).all().item()):
                 warnings.warn(
-                    f"HostPolyakEMA skipped non-finite chunk for {name!r} at update={update_idx}.",
+                    f"WeightedSWAAggregator skipped non-finite chunk for {name!r} at update={update_idx}.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -414,237 +690,87 @@ def apply_chunk_to_shadow(
                         new_spans.append((span_end, prev_cw))
                 seg_start = span_end
             spans = _merge_weight_spans(new_spans)
-            ema._swa_weight_spans[name] = spans
+            self.swa_weight_spans[name] = spans
         if is_final_chunk:
-            ema._swa_weight_sums[name] = max((w for _, w in spans), default=0.0)
+            self.swa_weight_sums[name] = max((w for _, w in spans), default=0.0)
+
+    def clear(self) -> None:
+        super().clear()
+        self.swa_weight_sums.clear()
+        self.swa_weight_spans.clear()
 
 
-def eval_shadow_tensor(ema: HostPolyakEMA, name: str, p_loc: torch.Tensor) -> torch.Tensor:
-    """Return CPU FP32 shadow, optionally restoring live `theta_T` row L2 norms (zero-v RMS-T)."""
-    shadow = ema._shadows[name]
-    if (
-        not ema.restore_row_rms
-        or p_loc.ndim != 2
-        or name in ema._emb_param_names
-        or name.startswith("__buffer__.")
-    ):
-        return shadow
-    live_norm = p_loc.detach().to(device="cpu", dtype=torch.float32).norm(dim=-1, keepdim=True)
-    avg_norm = shadow.norm(dim=-1, keepdim=True)
-    scale = torch.where(
-        torch.isfinite(live_norm) & (avg_norm > 1e-12),
-        live_norm / avg_norm.clamp_min(1e-12),
-        torch.ones_like(avg_norm),
+def create_shadow_aggregator(
+    mode: EMAMode,
+    *,
+    decay: float = 0.999,
+    decay_schedule: DecaySchedule = "linear_warmup",
+    min_decay: float = 0.0,
+    warmup_steps: int = 0,
+    update_every: int = 10,
+    update_after_step: int = 0,
+    inv_gamma: float = 1.0,
+    power: float = 0.75,
+    gamma: float | None = None,
+    window_size: int = 16,
+    swa_weight_mode: SWAWeightMode = "uniform",
+    pin_shadow: bool = False,
+    restore_row_rms: bool = False,
+    shadows: dict[str, torch.Tensor] | None = None,
+    cpu_f32_scratch: torch.Tensor | None = None,
+    max_param_numel: int = 0,
+    needs_f32_scratch: bool = False,
+    emb_param_names: set[str] | None = None,
+    window_bufs: dict[str, deque[torch.Tensor]] | None = None,
+    swa_weight_sums: dict[str, float] | None = None,
+    swa_weight_spans: dict[str, list[tuple[int, float]]] | None = None,
+) -> _BaseShadowAggregator:
+    """Instantiate the concrete stateful `ShadowAggregator` matching `mode`."""
+    base_kw: dict[str, Any] = {
+        "pin_shadow": pin_shadow,
+        "restore_row_rms": restore_row_rms,
+        "shadows": shadows,
+        "cpu_f32_scratch": cpu_f32_scratch,
+        "max_param_numel": max_param_numel,
+        "needs_f32_scratch": needs_f32_scratch,
+        "emb_param_names": emb_param_names,
+    }
+    if mode == "polyak_window":
+        return PolyakWindowAggregator(window_size=window_size, window_bufs=window_bufs, **base_kw)
+    if mode == "swa":
+        return WeightedSWAAggregator(
+            swa_weight_mode=swa_weight_mode,
+            swa_start_step=update_after_step,
+            swa_weight_sums=swa_weight_sums,
+            swa_weight_spans=swa_weight_spans,
+            **base_kw,
+        )
+    return ExponentialMovingAggregator(
+        mode=mode,
+        decay=decay,
+        decay_schedule=decay_schedule,
+        min_decay=min_decay,
+        warmup_steps=warmup_steps,
+        update_every=update_every,
+        update_after_step=update_after_step,
+        inv_gamma=inv_gamma,
+        power=power,
+        gamma=gamma,
+        **base_kw,
     )
-    return shadow * scale
-
-
-class HostEDM2MultiEMA:
-    """Clean-room `0 B` GPU VRAM multi-profile EDM2 Power-Function EMA wrapper.
-
-    Manages multiple `sigma_rel` profiles (default `(0.05, 0.10)`) while sharing the primary
-    profile's pinned D2H staging slabs on accelerators so only one D2H copy runs per update.
-    Apache-2.0 clean-room utility (no `numpy`, no code copied from `CC-BY-NC-SA-4.0` sources).
-    """
-
-    def __init__(
-        self,
-        model: nn.Module,
-        *,
-        stds: Iterable[float] = (0.05, 0.10),
-        update_every: int = _DEFAULT_UPDATE_EVERY,
-        update_after_step: int = 0,
-        pin_shadow: bool = False,
-        staging_chunk_mb: int = 64,
-        async_cpu_thread: bool = True,
-        include_buffers: bool = False,
-        trainable_only: bool = True,
-        restore_row_rms: bool = False,
-    ) -> None:
-        from .engine import HostPolyakEMA as _HostPolyakEMA
-
-        parsed: list[float] = [float(s) for s in stds]
-        if not parsed:
-            raise ValueError("HostEDM2MultiEMA requires at least one sigma_rel in `stds`.")
-        if len(set(parsed)) != len(parsed):
-            raise ValueError(f"HostEDM2MultiEMA `stds` must be unique, got {parsed!r}.")
-        self.profiles: tuple[float, ...] = tuple(parsed)
-        self.emas: dict[float, HostPolyakEMA] = {}
-        self._ema_list: list[HostPolyakEMA] = []
-        for idx, s_rel in enumerate(self.profiles):
-            ema = _HostPolyakEMA(
-                model,
-                mode="edm2_power",
-                sigma_rel=s_rel,
-                update_every=update_every,
-                update_after_step=update_after_step,
-                pin_shadow=pin_shadow,
-                staging_chunk_mb=staging_chunk_mb,
-                async_cpu_thread=async_cpu_thread if idx == 0 else False,
-                include_buffers=include_buffers,
-                trainable_only=trainable_only,
-                restore_row_rms=restore_row_rms,
-            )
-            if idx > 0:
-                ema._staging_slabs.clear()
-                ema._staging_slab_bytes = 0
-            self.emas[s_rel] = ema
-            self._ema_list.append(ema)
-        self._primary: HostPolyakEMA = self._ema_list[0]
-        self._secondaries: list[HostPolyakEMA] = self._ema_list[1:]
-        self._orig_process_slab = self._primary._process_packed_slab_cpu
-        if self._secondaries:
-
-            def _fanout_process_slab(
-                entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]],
-                *,
-                update_idx: int,
-                step_count: int | None = None,
-                ev_read: Any | None = None,
-                slot_idx: int | None = None,
-                sample_weight: float | None = None,
-            ) -> None:
-                try:
-                    if ev_read is not None:
-                        ev_read.synchronize()
-                    for name, elem_offset, sample_1d, is_final, full_shape, full_numel in entries:
-                        for ema_i in self._ema_list:
-                            ema_i._apply_chunk_to_shadow(
-                                name,
-                                elem_offset,
-                                sample_1d,
-                                update_idx=update_idx,
-                                step_count=step_count,
-                                is_final_chunk=is_final,
-                                full_shape=full_shape,
-                                full_numel=full_numel,
-                                sample_weight=sample_weight,
-                            )
-                finally:
-                    if slot_idx is not None:
-                        self._primary._slot_free[slot_idx].set()
-
-            self._primary._process_packed_slab_cpu = _fanout_process_slab  # type: ignore[method-assign]
-
-    def get_ema(self, sigma_rel: float) -> HostPolyakEMA:
-        return self.emas[float(sigma_rel)]
-
-    def update(self, step: int | None = None) -> bool:
-        """Advance all EDM2 profiles using a single D2H pass on accelerators."""
-        prev_updates = self._primary.num_updates
-        did_update = self._primary.update(step=step)
-        if did_update:
-            for sec in self._secondaries:
-                sec.call_count = self._primary.call_count
-                sec._last_step = self._primary._last_step
-                sec.num_updates = self._primary.num_updates
-        elif self._primary.num_updates == prev_updates:
-            for sec in self._secondaries:
-                sec.call_count = self._primary.call_count
-                sec._last_step = self._primary._last_step
-        return did_update
-
-    def wait(self) -> None:
-        for ema in self._ema_list:
-            ema.wait()
-
-    def register_module(
-        self,
-        module_or_named_params: nn.Module | Iterable[tuple[str, torch.Tensor]],
-        *,
-        prefix: str = "",
-    ) -> list[str]:
-        added = self._primary.register_module(module_or_named_params, prefix=prefix)
-        for sec in self._secondaries:
-            sec.register_module(module_or_named_params, prefix=prefix)
-            sec._staging_slabs.clear()
-            sec._staging_slab_bytes = 0
-        return added
-
-    def refresh_trainable_params(self) -> list[str]:
-        added = self._primary.refresh_trainable_params()
-        for sec in self._secondaries:
-            sec.refresh_trainable_params()
-            sec._staging_slabs.clear()
-            sec._staging_slab_bytes = 0
-        return added
-
-    @contextlib.contextmanager
-    def swap_for_eval(self, sigma_rel: float | None = None) -> Iterator[None]:
-        key = self.profiles[0] if sigma_rel is None else float(sigma_rel)
-        self.wait()
-        with self.emas[key].swap_for_eval():
-            yield
-
-    def copy_to_model(self, sigma_rel: float | None = None) -> None:
-        key = self.profiles[0] if sigma_rel is None else float(sigma_rel)
-        self.wait()
-        self.emas[key].copy_to_model()
-
-    def export_state_dict(self, sigma_rel: float | None = None) -> dict[str, torch.Tensor]:
-        key = self.profiles[0] if sigma_rel is None else float(sigma_rel)
-        self.wait()
-        return self.emas[key].export_state_dict()
-
-    def report_memory_bytes(self) -> dict[str, int]:
-        self.wait()
-        reps = [ema.report_memory_bytes() for ema in self._ema_list]
-        return {
-            "gpu_persistent_bytes": 0,
-            "gpu_scratch_bytes": 0,
-            "host_shadow_bytes": sum(r["host_shadow_bytes"] for r in reps),
-            "host_staging_bytes": sum(r["host_staging_bytes"] for r in reps),
-            "host_scratch_bytes": sum(r["host_scratch_bytes"] for r in reps),
-            "host_window_bytes": sum(r["host_window_bytes"] for r in reps),
-            "host_total_bytes": sum(r["host_total_bytes"] for r in reps),
-            "num_profiles": len(self._ema_list),
-            "num_tracked_tensors": reps[0]["num_tracked_tensors"] if reps else 0,
-        }
-
-    def state_dict(self) -> dict[str, Any]:
-        self.wait()
-        return {
-            "profiles": [float(s) for s in self.profiles],
-            "emas": {f"{s:.12g}": self.emas[s].state_dict() for s in self.profiles},
-        }
-
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        self.wait()
-        if "profiles" not in state_dict or "emas" not in state_dict:
-            raise ValueError("HostEDM2MultiEMA state_dict missing 'profiles' or 'emas' key.")
-        in_profiles = [float(s) for s in state_dict["profiles"]]
-        if len(in_profiles) != len(self.profiles) or not all(
-            math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
-            for a, b in zip(in_profiles, self.profiles, strict=True)
-        ):
-            raise ValueError(
-                f"HostEDM2MultiEMA profiles mismatch: got {in_profiles}, expected {list(self.profiles)}"
-            )
-        in_emas = state_dict["emas"]
-        for s in self.profiles:
-            k = f"{s:.12g}"
-            if k not in in_emas:
-                raise ValueError(f"HostEDM2MultiEMA state_dict missing profile {k!r}.")
-            self.emas[s].load_state_dict(in_emas[k])
-
-    def close(self) -> None:
-        self.wait()
-        for ema in self._ema_list:
-            ema.close()
 
 
 __all__ = [
-    "HostEDM2MultiEMA",
+    "ExponentialMovingAggregator",
+    "PolyakWindowAggregator",
     "ShadowAggregator",
+    "WeightedSWAAggregator",
+    "_BaseShadowAggregator",
     "_MAX_SCRATCH_F32_ELEMS",
     "_align_up",
     "_merge_weight_spans",
-    "apply_chunk_to_shadow",
     "build_validated_window_bufs",
-    "ensure_swa_weight_spans",
-    "eval_shadow_tensor",
+    "create_shadow_aggregator",
     "parse_swa_weight_spans",
     "parse_swa_weight_sums",
-    "rebuild_window_sums",
-    "to_f32_chunk",
 ]

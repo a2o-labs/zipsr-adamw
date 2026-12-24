@@ -55,7 +55,13 @@ from ..kernels.plugin_api import (
 from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
 from ..seed import to_signed_i64
 from .kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
-from .plugin import active_monitor_step, get_emb_rowv_ops, record_optimizer_step_stats
+from .plugin import (
+    active_monitor_step,
+    get_emb_rowv_ops,
+    get_fp8_epilogue_launcher,
+    get_target_ema_launcher,
+    record_optimizer_step_stats,
+)
 from .runtime_meta import get_param_name
 from .state_subclass import ZipSRState4Bit, is_zipsr_state_4bit, wrap_local_state_for_dtensor
 from .step_cpu import detect_active_expert_mask, init_moe3d_expert_state
@@ -959,7 +965,7 @@ def maybe_dispatch_fp8_epilogue(
         return False
     if optimizer.m_codebook != "nf4":
         raise NotImplementedError("FP8/MXFP8 epilogue currently supports m_codebook='nf4' only.")
-    from ..kernels.triton_fp8_epilogue import launch_zipsr_fp8_epilogue_step
+    launch_zipsr_fp8_epilogue_step = get_fp8_epilogue_launcher()
 
     kkw = _opt_kernel_kw(optimizer)
     kkw.pop("m_codebook")
@@ -1042,7 +1048,7 @@ def maybe_dispatch_target_ema_epilogue(
         return False
     if optimizer.m_codebook != "nf4":
         raise NotImplementedError("Target-EMA epilogue currently supports m_codebook='nf4' only.")
-    from ..kernels.triton_target_ema_epilogue import launch_zipsr_target_ema_step
+    launch_zipsr_target_ema_step = get_target_ema_launcher()
 
     kkw = _opt_kernel_kw(optimizer)
     kkw.pop("m_codebook")
