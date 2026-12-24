@@ -33,7 +33,7 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 
 ## Benchmarks
 
-Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1–v0.2.8.3`; defaults unchanged from `v0.2.8.2`):
+Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1–v0.2.8.4`; defaults unchanged from `v0.2.8.2` except `cold_wd_policy="lazy_exact"`):
 
 | Optimizer | 2D Persistent `B/p` | A100 1.5B (VRAM / Step) | A100 3.5B (VRAM / Step) | OLMoE 6.92B (A100) | RX 7800 XT ROCm 6.4 (`124M`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -55,11 +55,11 @@ On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K d
 
 </details>
 
-## Latest Release (`v0.2.8.3`)
+## Latest Release (`v0.2.8.4`)
 
-`v0.2.8.3` ships `HostPolyakEMA` `O(N)` incremental `polyak_window`, `1×` Host RAM span-safe weighted `mode="swa"`, dense `EPILOGUE_MONITOR = 3` telemetry wiring in `core/step_dispatch.py`, `ZipSRAdamW.switch_mode()` for in-place WSD cooldown transitions (`bf16_sr_noeco <-> bf16_int8_kahan`), Refactor v2 Phase 1 (`core_total_loc` `12,971 → 12,657 / 13,000`, `ema.py` `2,064 → 51` LOC facade over `runtime/ema/`, `triton_emb_rowv` relocated behind `core/plugin.py`, shared `kernels/_epilogue_launch.py`, and PEP 562 `FutureWarning` shim governance), the standalone `benchmarks/bench_gpt2_124m_wsd_4k.py` script, and `arXiv:2612.32866v2` links. Verified on CPU (`527 passed, 3 skipped`), dual offline `mypy 2.5.0`, `ruff`, and AMD RX 7800 XT ROCm `6.4` live smoke (`0` spills); live `SM100`/`SM120`/`CDNA3` silicon validation for `v0.2.8.2` kernels and multi-node / enterprise NVMe FDP WAF remain reserved for `v0.3.0`.
+`v0.2.8.4` bundles the surgical core/EMA refactor (`394a440`: removed `_epilogue_launch.py`, relocated FP8/Target-EMA epilogue launchers to `runtime/kernels/`, stateful `ShadowAggregator` ownership shrinking `engine.py` `975 → 648` LOC, `core_total_loc = 12,134 / 13,000`), Four-Pillar features **F1–F4** (`bd1dfb3`: fail-closed MoE expert layout signature guard against `NeMo-RL #5846/#5885`, SSM/GDN/Mamba2/MoE router precision islands + `looped_tied` VLA preset, zero-scan `active_expert_mask` + `cold_wd_policy="lazy_exact"` with overflow-skip guard, and v2 `ZipSRFlatArenaKernelBackend` / safe `is_triton_pdl_safe()` ABI), and immutable `tla2tools.jar v1.7.4` CI pinning (`9/9` TLC checks). Verified on CPU (`537 passed, 3 skipped`), dual offline `mypy 2.5.0` (`101` source files), `ruff` (`189` files), and AMD RX 7800 XT ROCm `6.4` live smoke (`0` spills); live SM90+/SM100/SM120/CDNA3 silicon validation, multi-node IB/RoCE, and enterprise NVMe FDP WAF remain reserved for `v0.3.0`.
 
-See [`RELEASE_NOTES_v0.2.8.3.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/RELEASE_NOTES_v0.2.8.3.md) and [`CHANGELOG.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md).
+See [`RELEASE_NOTES_v0.2.8.4.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/RELEASE_NOTES_v0.2.8.4.md) and [`CHANGELOG.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md).
 
 ## Documentation & Integrations
 

@@ -20,7 +20,7 @@ import subprocess
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_EXPECTED_TLA_SHA256 = "146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89"
+_EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 _CFG_SPECS = {
     "AsyncDCP_safe.cfg": "SPECIFICATION SpecSafe",

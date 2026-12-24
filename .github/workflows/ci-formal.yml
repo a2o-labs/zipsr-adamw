@@ -34,5 +34,5 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Run TLA+ / TLC checks (SHA-256 verified tla2tools.jar v1.8.0)
+      - name: Run TLA+ / TLC checks (SHA-256 verified tla2tools.jar v1.7.4)
         run: bash formal/check_tla.sh --download

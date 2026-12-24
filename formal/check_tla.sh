@@ -4,9 +4,9 @@
 # Runs 2 positive proofs + 7 unshadowed paired negative-control mutants (9/9 checks).
 set -euo pipefail
 
-TLA_VERSION="v1.8.0"
+TLA_VERSION="v1.7.4"
 TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
-TLA_SHA256="146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89"
+TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 DOWNLOAD=0
 
 if [ $# -gt 0 ]; then

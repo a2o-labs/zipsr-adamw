@@ -1,6 +1,6 @@
 # Formal TLA+ Concurrency Safety Specs
 
-Lightweight [TLA+ / TLC](https://github.com/tlaplus/tlaplus) model-checking gates wired into GitHub Actions (`.github/workflows/ci-formal.yml`) using SHA-256-verified `tla2tools.jar v1.8.0` copied/downloaded into a private `0700` temp directory before execution.
+Lightweight [TLA+ / TLC](https://github.com/tlaplus/tlaplus) model-checking gates wired into GitHub Actions (`.github/workflows/ci-formal.yml`) using SHA-256-verified `tla2tools.jar v1.7.4` (immutable release since 2024-08-08) copied/downloaded into a private `0700` temp directory before execution.
 
 Every invariant is paired with an **independent, unshadowed negative-control mutant** verified to exit with TLC safety code `12` and its exact invariant name:
 

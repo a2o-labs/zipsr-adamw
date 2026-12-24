@@ -3,6 +3,21 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.8.4] - 2026-12-25
+
+### Added
+- **F1 — Fail-closed MoE expert layout signature guard (`bd1dfb3`, `0` core LOC)**: deterministic FNV-1a-64 `compute_layout_signature`, `_UNSAFE_REPACKED_MOE_BACKENDS` (`FLASHINFER_CUTEDSL`, `FLASHINFER_CUTLASS`, `FLASHINFER_TRTLLM`, `AITER`), and `validate_sparse_delta_layout` (`NeMo-RL #5846/#5885` `4.6%` silent `w13` risk), wired into `VersionedDeltaRing`, `apply_vllm_sparse_patch`, `sglang_zipsr_sparse_weight_loader`, and `ZipSRWeightSync`.
+- **F2 — SSM/GDN/Mamba2/MoE router precision islands & VLA continuous presets (`bd1dfb3`)**: `o_norm`/`g_norm`, context-scoped `.d`, `is_ssm_fp32_param_name`, `is_moe_router_param_name`, `is_ssm_tier2_param_name` + `promote_ssm_conv_fp32` (synced to `integrations/verl.py`), `VLA_CONTINUOUS_TOKENS`, and `looped_tied` (`bf16_int8_kahan`) preset.
+- **F3 — Zero-scan `active_expert_mask` & `cold_wd_policy="lazy_exact"` (`bd1dfb3`)**: `set_active_expert_mask(p, mask)`, `group["active_expert_mask"]` / `group["tokens_per_expert"]`, closed-form cold-expert weight decay catch-up (`flush_lazy_expert_decay()`, `_apply_lazy_wd_catchup_kernel` `0` spills), and `cold_wd_policy="skip"` opt-in.
+- **F4 — Thin v2 static flat-arena & safe-PDL contract (`bd1dfb3`)**: `@runtime_checkable ZipSRFlatArenaKernelBackend`, `SUPPORTED_SCALAR_ABIS`, `get_backend_v2_capabilities`, and `is_triton_pdl_safe()` (non-HIP CUDA `>= (9, 0)`, Triton `>= 3.8`, `warp_specialize=False`; zero inline PTX in `kernels/`).
+
+### Changed
+- **Surgical core/EMA refactor (`394a440`)**: deleted `kernels/_epilogue_launch.py` (`-115`), relocated `triton_fp8_epilogue.py` & `triton_target_ema_epilogue.py` to `runtime/kernels/` behind monkeypatch-safe `core/plugin.py` registries + PEP 562 `FutureWarning` shims (`core_total_loc`: `12,657 -> 11,749`, `12,134 / 13,000` with F1–F4; `core_non_kernels_loc`: `7,870 / 8,000`); real stateful `ShadowAggregator` ownership (`0` `HostPolyakEMA` refs in `aggregators.py`, `runtime/ema/multi_ema.py`, `engine.py`: `975 -> 648` LOC).
+- **Permanent TLA+ CI pin**: switched `formal/check_tla.sh`, `tests/cpu/test_formal_tla_specs.py`, `.github/workflows/ci-formal.yml`, and `formal/README.md` from mutable `v1.8.0` to immutable `tla2tools.jar v1.7.4` (`936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`, `9/9` TLC checks PASS).
+
+### Fixed
+- **MoE3D `lazy_exact` overflow-skip double decay (`bd1dfb3`)**: guarded `catchup_t` in `kernels/triton_moe3d.py` with `eff_sc_ok` / `lr_ok_f` so skipped overflow steps (`lr_scale <= 0` / `inf` / `NaN` or non-finite `lr`) leave weights and `expert_log_decay_acc` untouched.
+
 ## [0.2.8.3] - 2026-12-25
 
 ### Added
