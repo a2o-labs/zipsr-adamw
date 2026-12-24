@@ -121,23 +121,23 @@
       "zipsr_norm": false
     },
     {
-      "cast_to_bf16_candidate": true,
+      "cast_to_bf16_candidate": false,
       "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
-      "fp32_state": false,
-      "group_kind": "quant",
+      "fp32_state": true,
+      "group_kind": "fp32",
       "is_moe_grouped": false,
       "name": "layers.0.mlp.gate.weight",
       "orig_dtype": "torch.bfloat16",
-      "post_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
       "shape": [
         4,
         64
       ],
-      "weight_decay": 0.1,
+      "weight_decay": 0.0,
       "zipsr_emb": false,
-      "zipsr_norm": false
+      "zipsr_norm": true
     },
     {
       "cast_to_bf16_candidate": true,
@@ -320,12 +320,12 @@
       "zipsr_norm": false
     },
     {
-      "cast_to_bf16_candidate": true,
+      "cast_to_bf16_candidate": false,
       "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
-      "fp32_state": false,
-      "group_kind": "quant",
+      "fp32_state": true,
+      "group_kind": "fp32",
       "is_moe_grouped": false,
       "name": "layers.0.mlp.gate.weight",
       "orig_dtype": "torch.bfloat16",
@@ -334,9 +334,9 @@
         4,
         64
       ],
-      "weight_decay": 0.1,
+      "weight_decay": 0.0,
       "zipsr_emb": false,
-      "zipsr_norm": false
+      "zipsr_norm": true
     },
     {
       "cast_to_bf16_candidate": true,
@@ -519,23 +519,23 @@
       "zipsr_norm": false
     },
     {
-      "cast_to_bf16_candidate": true,
+      "cast_to_bf16_candidate": false,
       "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
-      "fp32_state": false,
-      "group_kind": "quant",
+      "fp32_state": true,
+      "group_kind": "fp32",
       "is_moe_grouped": false,
       "name": "layers.0.mlp.gate.weight",
       "orig_dtype": "torch.bfloat16",
-      "post_dtype": "torch.bfloat16",
+      "post_dtype": "torch.float32",
       "shape": [
         4,
         64
       ],
-      "weight_decay": 0.1,
+      "weight_decay": 0.0,
       "zipsr_emb": false,
-      "zipsr_norm": false
+      "zipsr_norm": true
     },
     {
       "cast_to_bf16_candidate": true,

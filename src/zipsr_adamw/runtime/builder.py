@@ -226,6 +226,7 @@ def build_zipsr_adamw(
     monitor: Any | None = None,
     conv_fp32_max_numel: int | None = 65536,
     adaln_fp32_max_numel: int | None = 1_048_576,
+    promote_ssm_conv_fp32: bool = False,
     lr_rules: (
         Sequence[ParamOverrideRule | Mapping[str, Any]]
         | Mapping[str, float | ParamOverrideRule | Mapping[str, Any]]
@@ -276,6 +277,7 @@ def build_zipsr_adamw(
         exempt_cautious_patterns=pats,
         conv_fp32_max_numel=conv_fp32_max_numel,
         adaln_fp32_max_numel=adaln_fp32_max_numel,
+        promote_ssm_conv_fp32=promote_ssm_conv_fp32,
         lr_rules=lr_rules,
         param_overrides=param_overrides,
     )

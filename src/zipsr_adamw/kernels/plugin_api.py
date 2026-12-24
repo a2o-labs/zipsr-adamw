@@ -42,6 +42,7 @@ from .backend import (
 ENTRY_POINT_GROUP: str = "zipsr_adamw.kernel_backends"
 ENV_KERNEL_BACKEND: str = "ZIPSR_KERNEL_BACKEND"
 STATE_LAYOUT_CONTRACT: dict[str, Any] = {"block_size": 128, "nibble_order": "lo_even_hi_odd", "v_scale_domain": "v"}  # fmt: skip
+SUPPORTED_SCALAR_ABIS: frozenset[str] = frozenset({"plugin_0d", "sleek"})
 _VALID_WM = (WEIGHT_MODE_FP32_MASTER, WEIGHT_MODE_BF16_SR_NOECO, WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_BF16_RTN_ECO050)  # fmt: skip
 
 
@@ -78,11 +79,37 @@ class ZipSRMultiTensorKernelBackend(ZipSRKernelBackend, Protocol):
     def step_multi(self, handle: Any, grads: list[torch.Tensor], *, lr_t: torch.Tensor, inv_bc1_t: torch.Tensor, inv_bc2_t: torch.Tensor, step_t: torch.Tensor, weight_mode: int, beta1: float, beta2: float, eps: float, wds: list[float], seeds_u64: list[int], use_cautious: bool = True, m_nf4_sr: bool = False, stream: Any | None = None) -> None: ...  # fmt: skip
 
 
+@runtime_checkable
+class ZipSRFlatArenaKernelBackend(ZipSRKernelBackend, Protocol):
+    """Optional v2 static flat-arena & safe-PDL backend protocol (v1 plugins remain compatible)."""
+
+    supports_pdl: bool
+    scalar_abi: str
+
+    def step_flat_arena(
+        self, descriptor_buf: torch.Tensor, scalar_arena_buf: torch.Tensor, n_tensors: int, *,
+        seed_ptr_0d: torch.Tensor | None = None, active_mask_buf: torch.Tensor | None = None,
+        launch_pdl: bool = False, fused_epilogue_spec: Any | None = None,
+    ) -> None: ...  # fmt: skip
+
+
+def get_backend_v2_capabilities(bk: Any) -> dict[str, Any]:
+    """Inspect optional v2 capabilities on any v1 or v2 `ZipSRKernelBackend` instance."""
+    abi = str(getattr(bk, "scalar_abi", None) or "plugin_0d")
+    return {
+        "supports_pdl": bool(getattr(bk, "supports_pdl", False)),
+        "scalar_abi": abi, "scalar_abi_known": abi in SUPPORTED_SCALAR_ABIS,
+        "supports_flat_arena": isinstance(bk, ZipSRFlatArenaKernelBackend),
+    }  # fmt: skip
+
+
 class TritonZipSRKernelBackend:
     """Built-in Triton backend wrapper conforming to `ZipSRKernelBackend`."""
 
     name: str = "triton"
     priority: int = 0
+    supports_pdl: bool = False
+    scalar_abi: str = "plugin_0d"
 
     def supports(
         self, *, device: torch.device | str, cc: tuple[int, int] | None, weight_mode: int,
@@ -483,9 +510,10 @@ def make_step_scalars_0d(
 
 
 __all__ = [
-    "ENTRY_POINT_GROUP", "ENV_KERNEL_BACKEND", "STATE_LAYOUT_CONTRACT", "TritonZipSRKernelBackend",
-    "ZipSRKernelBackend", "ZipSRMultiTensorKernelBackend", "adapt_kw_multitensor_backend",
-    "discover_kernel_backends", "filter_opt_kwargs", "has_external_kernel_backends",
+    "ENTRY_POINT_GROUP", "ENV_KERNEL_BACKEND", "STATE_LAYOUT_CONTRACT", "SUPPORTED_SCALAR_ABIS",
+    "TritonZipSRKernelBackend", "ZipSRFlatArenaKernelBackend", "ZipSRKernelBackend",
+    "ZipSRMultiTensorKernelBackend", "adapt_kw_multitensor_backend", "discover_kernel_backends",
+    "filter_opt_kwargs", "get_backend_v2_capabilities", "has_external_kernel_backends",
     "make_step_scalars_0d", "register_kernel_backend", "reset_kernel_backend_discovery",
     "resolve_kernel_backend", "unregister_kernel_backend",
 ]  # fmt: skip

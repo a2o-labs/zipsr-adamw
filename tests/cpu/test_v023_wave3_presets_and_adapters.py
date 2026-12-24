@@ -68,6 +68,7 @@ def test_wave3_exports_and_all_five_presets_plus_rlvr_champion() -> None:
     assert set(PRESET_CONFIGS.keys()) == {
         "vla_finetune",
         "diffusion_flow",
+        "looped_tied",
         "world_model_jepa",
         "vlm_multistage",
         "llm_rlvr",

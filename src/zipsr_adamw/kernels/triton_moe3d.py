@@ -37,11 +37,14 @@ from ..core.kernels.shells import (
 from ..core.kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
 from ..core.step_cpu import (
     _step_moe3d_cpu_ref_capturable,
+    compute_step_log_decay,
     derive_expert_seed,
     detect_active_expert_mask,
     init_moe3d_expert_state,
     moe_expert_state_geometry,
+    normalize_active_expert_mask,
     step_moe3d_cpu_ref,
+    validate_cold_wd_policy,
     view_moe_experts_2d,
 )
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS, FP32_MAX
@@ -51,14 +54,55 @@ from .backend import (
     TRITON_ZIPSR_AVAILABLE,
     WEIGHT_MODE_BF16_INT8_KAHAN,
     WEIGHT_MODE_BF16_SR_NOECO,
+    _triton_jit,
     build_zipsr_v3_l1_tables,
     prepare_triton_launch_env,
     resolve_backend_profile,
+    tl,
     triton,
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )  # fmt: skip
-from .philox_sr import _philox4x32_scalar_hi
+from .philox_sr import (
+    _bf16_half_ulp_f32,
+    _pack_kahan_i8_rtn_triton,
+    _philox4x32_scalar_hi,
+)
+
+
+@_triton_jit
+def _apply_lazy_wd_catchup_kernel(
+    p_ptr,
+    kahan_ptr,
+    mask_ptr,
+    catchup_ptr,
+    expert_numel,
+    HAS_KAHAN: tl.constexpr,
+    BLOCK: tl.constexpr = 256,
+):
+    """Apply closed-form cold-expert weight decay catch-up only on active lagging experts."""
+    e_id = tl.program_id(axis=0).to(tl.int64)
+    if tl.load(mask_ptr + e_id) == 0:
+        return
+    c = tl.load(catchup_ptr + e_id).to(tl.float32)
+    if c == 1.0:
+        return
+    e_numel = expert_numel.to(tl.int64)
+    offs = tl.program_id(axis=1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    m = offs < e_numel
+    base = e_id * e_numel + offs
+    w = tl.load(p_ptr + base, mask=m, other=0.0).to(tl.float32)
+    if HAS_KAHAN:
+        k = tl.load(kahan_ptr + base, mask=m, other=0).to(tl.float32)
+        w_eff = (w + (k * 0.007874015718698502) * _bf16_half_ulp_f32(w)) * c
+        w_bf = w_eff.to(tl.bfloat16)
+        w_bf_f = w_bf.to(tl.float32)
+        k_new = _pack_kahan_i8_rtn_triton(w_eff - w_bf_f, _bf16_half_ulp_f32(w_bf_f))
+        tl.store(p_ptr + base, w_bf.to(p_ptr.dtype.element_ty), mask=m)
+        tl.store(kahan_ptr + base, k_new, mask=m)
+    else:
+        tl.store(p_ptr + base, (w * c).to(p_ptr.dtype.element_ty), mask=m)
+
 
 _WARNED_MOE3D_CPU_FALLBACK: bool = False
 _MOE3D_DUMMY_CACHE: dict[tuple[str, int | None], dict[str, torch.Tensor]] = {}
@@ -137,8 +181,10 @@ def launch_zipsr_moe3d_step(
     monitor_cnt: torch.Tensor | None = None,
     epilogue: int = EPILOGUE_NONE,
     m_codebook: str = "nf4",
+    cold_wd_policy: str = "lazy_exact",
 ) -> None:
     """Dispatch grouped-expert MoE 3D/4D update to `zipsr_moe3d_shell_kernel` or CPU reference."""
+    eff_policy = validate_cold_wd_policy(cold_wd_policy)
     check_epilogue_supported(epilogue)
     if int(epilogue) == 4:
         raise NotImplementedError(
@@ -201,7 +247,7 @@ def launch_zipsr_moe3d_step(
             lazy_expert_step=lazy_expert_step, active_expert_mask=active_expert_mask,
             expert_id_map=expert_id_map, lr_scale=lr_scale,
             sparse_pg_indexing=sparse_pg_indexing, philox_rounds=philox_rounds,
-            capturable=use_captured, m_codebook=m_codebook,
+            capturable=use_captured, m_codebook=m_codebook, cold_wd_policy=eff_policy,
         )  # fmt: skip
         return
 
@@ -232,7 +278,7 @@ def launch_zipsr_moe3d_step(
             else torch.ones(n_slots, dtype=torch.uint8, device=dev)
         )
         if active_expert_mask is None
-        else active_expert_mask.to(device=dev, dtype=torch.uint8).reshape(n_slots)
+        else normalize_active_expert_mask(active_expert_mask, n_slots, dev)
     )
 
     has_lr_scale = (lr_scale is not None) or use_captured
@@ -265,6 +311,44 @@ def launch_zipsr_moe3d_step(
     kahan_arg = (
         kahan_buf if kahan_buf is not None else dummies["dummy_i8"] if use_captured else p_2d
     )
+
+    use_lazy_wd = (
+        eff_policy == "lazy_exact"
+        and not sparse_pg_indexing
+        and float(weight_decay) != 0.0
+        and (lazy_expert_step or active_expert_mask is not None)
+    )
+    if use_lazy_wd:
+        e_acc = state.get("expert_log_decay_acc")
+        if not isinstance(e_acc, torch.Tensor):
+            e_acc = torch.zeros(n_slots, dtype=torch.float32, device=dev)
+            state["expert_log_decay_acc"] = e_acc
+        l_raw = state.get("log_decay_acc", 0.0)
+        if use_captured or has_lr_scale or isinstance(l_raw, torch.Tensor):
+            l_acc_t = l_raw if isinstance(l_raw, torch.Tensor) else torch.tensor(float(l_raw or 0.0), dtype=torch.float32, device=dev)  # fmt: skip
+            state["log_decay_acc"] = l_acc_t
+            eff_lr_t = lr_t if lr_t is not None else torch.full((), float(lr), dtype=torch.float32, device=dev)  # fmt: skip
+            eff_sc_ok = (lr_sc_t.abs() < FP32_MAX) & (lr_sc_t > 0.0) & torch.isfinite(eff_lr_t)
+            prod_t = eff_lr_t * torch.where(eff_sc_ok, lr_sc_t, torch.zeros_like(lr_sc_t)) * float(weight_decay)  # fmt: skip
+            step_ld_t = torch.where(eff_sc_ok & (prod_t > 0.0), torch.log1p(-torch.clamp(prod_t, min=0.0, max=1.0 - 1e-7)), torch.zeros_like(prod_t))  # fmt: skip
+            l_prev_t, l_next_t = l_acc_t.clone(), l_acc_t + step_ld_t
+            catchup_t = torch.where(
+                eff_sc_ok,
+                torch.exp(torch.clamp(l_prev_t - e_acc, max=0.0)),
+                torch.ones_like(e_acc),
+            )
+            l_acc_t.copy_(l_next_t)
+            e_acc.copy_(torch.where((eff_mask > 0) & eff_sc_ok, l_next_t, e_acc))
+        else:
+            l_prev_f = float(l_raw or 0.0)
+            lr_ok_f = math.isfinite(float(lr))
+            l_next_f = l_prev_f + (compute_step_log_decay(float(lr), float(weight_decay)) if lr_ok_f else 0.0)  # fmt: skip
+            catchup_t = torch.exp(torch.clamp(l_prev_f - e_acc, max=0.0)) if lr_ok_f else torch.ones_like(e_acc)  # fmt: skip
+            state["log_decay_acc"] = l_next_f
+            if lr_ok_f:
+                e_acc.copy_(torch.where(eff_mask > 0, torch.full_like(e_acc, l_next_f), e_acc))
+        has_kahan_cu = kahan_buf is not None and p_2d.dtype == torch.bfloat16
+        _apply_lazy_wd_catchup_kernel[(n_slots, triton.cdiv(expert_numel, 256))](p_2d, kahan_arg, eff_mask, catchup_t, expert_numel, HAS_KAHAN=has_kahan_cu, BLOCK=256)  # fmt: skip
     has_id_map = expert_id_map is not None
     id_map_arg = (
         expert_id_map.to(device=dev, dtype=torch.int64).contiguous()

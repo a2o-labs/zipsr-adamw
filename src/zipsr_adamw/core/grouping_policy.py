@@ -162,7 +162,7 @@ _NORM_CORE = (
     "post_feedforward_layernorm_2", "pre_norm", "post_norm", "hc_norm",
     "norm_conv", "norm_key", "norm_query", "operator_norm", "post_operator_norm",
     "post_ffn_norm", "embedding_norm", "q_layernorm", "k_layernorm", "q_a_layernorm",
-    "kv_a_layernorm", "norm_f", "enorm", "hnorm", "q_norm", "k_norm", "qk_norm",
+    "kv_a_layernorm", "norm_f", "enorm", "hnorm", "q_norm", "k_norm", "qk_norm", "o_norm", "g_norm",
     "attn_norm", "ffn_norm", "vlln", "per_layer_projection_norm",
     "pre_fc_norm_embedding", "pre_fc_norm_hidden",
 )  # fmt: skip
@@ -205,6 +205,8 @@ _LLM_DENSE_PROFILE = ArchProfile(
         "input_mix_weight_down",
         "input_mix_weight_up",
         "index_qk_proj",
+        "o_norm",
+        "g_norm",
     ),  # fmt: skip
 )
 _VLM_PROFILE = ArchProfile(
@@ -317,6 +319,9 @@ _SSM_PROFILE = ArchProfile(
     cautious_exempt_tokens=(
         "conv",
         "conv1d",
+        "q_conv1d",
+        "k_conv1d",
+        "v_conv1d",
         "short_conv",
         "dconv",
         "causal_conv",
@@ -324,6 +329,8 @@ _SSM_PROFILE = ArchProfile(
         "dt_bias",
         "in_proj_a",
         "in_proj_b",
+        "a_proj",
+        "b_proj",
     ),  # fmt: skip
 )
 
@@ -381,6 +388,7 @@ class GroupingPolicy:
     emb_state_fp32: bool = False
     emb_state_mode: str | None = None
     no_decay_1d: bool = True
+    promote_ssm_conv_fp32: bool = False
     exempt_cautious_patterns: tuple[str, ...] | None = None
 
     def resolve_profile(self) -> ArchProfile:
@@ -426,10 +434,39 @@ class GroupingPolicy:
             block_size=self.block_size,
             conv_fp32_max_numel=self.conv_fp32_max_numel,
             adaln_fp32_max_numel=self.adaln_fp32_max_numel,
+            promote_ssm_conv_fp32=self.promote_ssm_conv_fp32,
             lr_rules=lr_rules,
             param_overrides=param_overrides,
             profile=prof,
         )
+
+
+_SSM_CONTEXT_TOKENS: frozenset[str] = frozenset({"mamba", "ssm", "mixer", "deltanet", "gdn", "linear_attn"})  # fmt: skip
+_MOE_ROUTER_CONTEXT_TOKENS: frozenset[str] = frozenset({"moe", "experts", "routed_experts", "block_sparse_moe", "sparse_moe", "feed_forward", "mlp"})  # fmt: skip
+_SSM_TIER2_TOKENS: tuple[str, ...] = ("conv1d", "q_conv1d", "k_conv1d", "v_conv1d", "in_proj_a", "in_proj_b", "a_proj", "b_proj")  # fmt: skip
+
+
+def is_ssm_fp32_param_name(name: str, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
+    """Match Tier-1 SSM/GDN/Mamba2 scalars (`a_log`, `dt_bias`, and context-scoped `.d`)."""
+    if name_matches_segments(name, profile.ssm_fp32_tokens):
+        return True
+    segs = tuple(s for s in str(name).lower().split(".") if s)
+    return bool(segs and segs[-1] == "d" and any(s in _SSM_CONTEXT_TOKENS for s in segs[:-1]))
+
+
+def is_moe_router_param_name(name: str) -> bool:
+    """Match Tier-1 MoE router params without catching dense MLP `gate_proj` weights."""
+    segs = tuple(s for s in str(name).lower().split(".") if s)
+    if "e_score_correction_bias" in segs:
+        return True
+    if len(segs) >= 2 and segs[-2] == "router" and segs[-1] in ("weight", "bias"):
+        return True
+    return bool(len(segs) >= 3 and segs[-2] == "gate" and segs[-1] in ("weight", "bias") and any(s in _MOE_ROUTER_CONTEXT_TOKENS for s in segs[:-2]))  # fmt: skip
+
+
+def is_ssm_tier2_param_name(name: str) -> bool:
+    """Match Tier-2 SSM conv1d / narrow gating projections (default FP32 state, opt-in FP32 weight)."""
+    return name_matches_segments(name, _SSM_TIER2_TOKENS)
 
 
 def name_matches_segments(name: str, patterns: Sequence[str]) -> bool:
@@ -679,7 +716,10 @@ __all__ = [
     "is_inside_repeating_block",
     "is_modality_fp32_param_name",
     "is_moe_grouped_tensor",
+    "is_moe_router_param_name",
     "is_norm_param_name",
+    "is_ssm_fp32_param_name",
+    "is_ssm_tier2_param_name",
     "list_arch_profiles",
     "merge_arch_profiles",
     "name_matches_exempt_cautious",

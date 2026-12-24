@@ -26,6 +26,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from ..core.grouping_policy import is_moe_router_param_name, is_ssm_fp32_param_name
 from ..core.runtime_meta import StagedParamTags, get_staged_param_tags, stage_param_tags
 from ..grouping import (
     _CONV_MODULES,
@@ -102,8 +103,11 @@ def tag_verl_model_for_zipsr(module: nn.Module) -> int:
         is_emb = (
             parent_mod is not None and is_embedding_module(parent_mod, parent_name)
         ) or _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS)
-        is_norm = (parent_mod is not None and is_1d_norm_module(parent_mod)) or (
-            p.ndim <= 1 and _is_norm_param_name(name)
+        is_norm = (
+            (parent_mod is not None and is_1d_norm_module(parent_mod))
+            or (p.ndim <= 1 and _is_norm_param_name(name))
+            or is_ssm_fp32_param_name(name)
+            or is_moe_router_param_name(name)
         )
         is_conv = (
             parent_mod is not None and isinstance(parent_mod, _CONV_MODULES)

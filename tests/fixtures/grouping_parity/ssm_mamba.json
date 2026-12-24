@@ -153,11 +153,11 @@
       "zipsr_norm": true
     },
     {
-      "cast_to_bf16_candidate": true,
+      "cast_to_bf16_candidate": false,
       "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
-      "fp32_state": false,
+      "fp32_state": true,
       "group_kind": "quant",
       "is_moe_grouped": false,
       "name": "in_proj_a.weight",
@@ -172,11 +172,11 @@
       "zipsr_norm": false
     },
     {
-      "cast_to_bf16_candidate": true,
+      "cast_to_bf16_candidate": false,
       "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
-      "fp32_state": false,
+      "fp32_state": true,
       "group_kind": "quant",
       "is_moe_grouped": false,
       "name": "in_proj_b.weight",
@@ -438,11 +438,11 @@
       "zipsr_norm": true
     },
     {
-      "cast_to_bf16_candidate": true,
+      "cast_to_bf16_candidate": false,
       "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
-      "fp32_state": false,
+      "fp32_state": true,
       "group_kind": "quant",
       "is_moe_grouped": false,
       "name": "in_proj_a.weight",
@@ -457,11 +457,11 @@
       "zipsr_norm": false
     },
     {
-      "cast_to_bf16_candidate": true,
+      "cast_to_bf16_candidate": false,
       "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
-      "fp32_state": false,
+      "fp32_state": true,
       "group_kind": "quant",
       "is_moe_grouped": false,
       "name": "in_proj_b.weight",
@@ -723,11 +723,11 @@
       "zipsr_norm": true
     },
     {
-      "cast_to_bf16_candidate": true,
+      "cast_to_bf16_candidate": false,
       "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
-      "fp32_state": false,
+      "fp32_state": true,
       "group_kind": "quant",
       "is_moe_grouped": false,
       "name": "in_proj_a.weight",
@@ -742,11 +742,11 @@
       "zipsr_norm": false
     },
     {
-      "cast_to_bf16_candidate": true,
+      "cast_to_bf16_candidate": false,
       "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
-      "fp32_state": false,
+      "fp32_state": true,
       "group_kind": "quant",
       "is_moe_grouped": false,
       "name": "in_proj_b.weight",

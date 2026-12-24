@@ -79,6 +79,7 @@ STATE_KEY_EXPECTED_DTYPES: dict[str, torch.dtype] = {
     "ema_grad_norm": torch.float32,
     "ema_norm_step": torch.int64,
     "expert_steps": torch.int64,
+    "expert_log_decay_acc": torch.float32,
 }
 
 

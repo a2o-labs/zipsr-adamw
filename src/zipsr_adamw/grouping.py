@@ -37,6 +37,9 @@ from .core.grouping_policy import (
     is_embedding_module,
     is_modality_fp32_param_name,
     is_moe_grouped_tensor,
+    is_moe_router_param_name,
+    is_ssm_fp32_param_name,
+    is_ssm_tier2_param_name,
     list_arch_profiles,
     register_arch_profile,
 )
@@ -230,6 +233,7 @@ def promote_embeddings_and_norms_to_fp32(
     promote_norms: bool = True,
     promote_dtypes: bool = True,
     adaln_fp32_max_numel: int | None = 1_048_576,
+    promote_ssm_conv_fp32: bool = False,
     profile: ArchProfile | None = None,
 ) -> tuple[set[int], set[int]]:
     """Identify (and optionally cast in-place to FP32) embedding, positional/cls, and norm params."""
@@ -288,10 +292,15 @@ def promote_embeddings_and_norms_to_fp32(
                 seen.add(pid)
                 _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
                 norm_ids.add(pid)
-            elif promote_norms and _name_matches_patterns(param_name, prof.ssm_fp32_tokens):
+            elif promote_norms and (
+                is_ssm_fp32_param_name(param_name, prof) or is_moe_router_param_name(param_name)
+            ):
                 seen.add(pid)
                 _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
                 norm_ids.add(pid)
+            elif promote_norms and promote_ssm_conv_fp32 and is_ssm_tier2_param_name(param_name):
+                seen.add(pid)
+                _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
             elif promote_norms and is_modality_fp32_param_name(param_name, prof):
                 seen.add(pid)
                 _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
@@ -374,6 +383,7 @@ def _build_groups_from_named_params(
     adaln_fp32_max_numel: int | None = 1_048_576,
     extra_group_meta: Mapping[str, Any] | None = None,
     preserve_user_decay_1d: bool = False,
+    promote_ssm_conv_fp32: bool = False,
     profile: ArchProfile | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     from .core.grouping_policy import normalize_emb_state_mode
@@ -395,7 +405,8 @@ def _build_groups_from_named_params(
         seen_ids.add(pid)
         mod = param_module_map.get(pid) if param_module_map is not None else None
         is_emb = pid in emb_ids
-        is_ssm = _name_matches_patterns(name, prof.ssm_fp32_tokens)
+        is_ssm = is_ssm_fp32_param_name(name, prof) or is_moe_router_param_name(name)
+        is_ssm_tier2 = is_ssm_tier2_param_name(name)
         is_adaln = adaln_ids is not None and pid in adaln_ids
         is_large_block_adaln_2d = bool(
             is_adaln
@@ -431,6 +442,7 @@ def _build_groups_from_named_params(
             is_emb
             or is_conv
             or is_ssm
+            or is_ssm_tier2
             or is_adaln
             or is_modality_fp32
             or (pid in exempt_ids)
@@ -447,6 +459,7 @@ def _build_groups_from_named_params(
             is_norm
             or is_conv_always_fp32
             or is_ssm
+            or is_ssm_tier2
             or is_modality_fp32
             or p.ndim < 2
             or (is_emb and eff_emb_fp32)
@@ -479,6 +492,7 @@ def _build_groups_from_named_params(
             is_emb
             or is_norm
             or is_ssm
+            or (is_ssm_tier2 and promote_ssm_conv_fp32)
             or is_modality_fp32
             or (is_conv_always_fp32 and is_fp32_state)
         )
@@ -558,6 +572,7 @@ def split_zipsr_named_params(
     param_module_map: dict[int, nn.Module] | None = None,
     conv_ids: set[int] | None = None,
     adaln_ids: set[int] | None = None,
+    promote_ssm_conv_fp32: bool = False,
     profile: ArchProfile | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
     """Split a `(name, param)` iterable into ZipSR param groups without mutating dtypes."""
@@ -573,8 +588,10 @@ def split_zipsr_named_params(
     exempt_ids: set[int] = set()
     for name, p in items:
         pid = id(p)
-        if _name_matches_exempt_cautious(name, pats, prof) or is_modality_fp32_param_name(
-            name, prof
+        if (
+            _name_matches_exempt_cautious(name, pats, prof)
+            or is_modality_fp32_param_name(name, prof)
+            or is_ssm_tier2_param_name(name)
         ):
             exempt_ids.add(pid)
         if promote_embeddings and _name_matches_patterns(name, prof.direct_embed_param_tokens):
@@ -582,7 +599,9 @@ def split_zipsr_named_params(
             exempt_ids.add(pid)
         elif promote_norms and p.ndim <= 1 and _is_norm_param_name(name, prof):
             norm_ids.add(pid)
-        elif promote_norms and _name_matches_patterns(name, prof.ssm_fp32_tokens):
+        elif promote_norms and (
+            is_ssm_fp32_param_name(name, prof) or is_moe_router_param_name(name)
+        ):
             norm_ids.add(pid)
             exempt_ids.add(pid)
     q_grps, f_grps = _build_groups_from_named_params(
@@ -592,7 +611,7 @@ def split_zipsr_named_params(
         conv_fp32_max_numel=conv_fp32_max_numel, adaln_ids=adaln_ids,
         adaln_fp32_max_numel=adaln_fp32_max_numel, param_module_map=param_module_map,
         conv_ids=conv_ids, override_rules=_coerce_override_rules(lr_rules, param_overrides),
-        profile=prof,
+        promote_ssm_conv_fp32=promote_ssm_conv_fp32, profile=prof,
     )  # fmt: skip
     return q_grps, f_grps, emb_ids, norm_ids
 
@@ -620,6 +639,7 @@ def split_zipsr_param_groups(
         | None
     ) = None,
     param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    promote_ssm_conv_fp32: bool = False,
     profile: ArchProfile | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
     """Split model parameters into serializable ZipSR parameter groups."""
@@ -631,7 +651,8 @@ def split_zipsr_param_groups(
     )
     emb_ids, norm_ids = promote_embeddings_and_norms_to_fp32(
         model, promote_embeddings=promote_embeddings, promote_norms=promote_norms,
-        promote_dtypes=promote_dtypes, adaln_fp32_max_numel=adaln_fp32_max_numel, profile=prof,
+        promote_dtypes=promote_dtypes, adaln_fp32_max_numel=adaln_fp32_max_numel,
+        promote_ssm_conv_fp32=promote_ssm_conv_fp32, profile=prof,
     )  # fmt: skip
     param_module_map, conv_ids, adaln_ids = _collect_module_maps(model, prof)
     exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats) | adaln_ids
@@ -642,7 +663,8 @@ def split_zipsr_param_groups(
         param_module_map=param_module_map, conv_ids=conv_ids, block_size=block_size,
         conv_fp32_max_numel=conv_fp32_max_numel,
         override_rules=_coerce_override_rules(lr_rules, param_overrides),
-        adaln_ids=adaln_ids, adaln_fp32_max_numel=adaln_fp32_max_numel, profile=prof,
+        adaln_ids=adaln_ids, adaln_fp32_max_numel=adaln_fp32_max_numel,
+        promote_ssm_conv_fp32=promote_ssm_conv_fp32, profile=prof,
     )  # fmt: skip
     return q_grps, f_grps, emb_ids, norm_ids
 
@@ -658,6 +680,7 @@ def tag_zipsr_param_groups(
     adaln_fp32_max_numel: int | None = 1_048_576,
     exempt_cautious_patterns: Sequence[str] | None = None,
     block_size: int = 128,
+    promote_ssm_conv_fp32: bool = False,
     profile: ArchProfile | None = None,
 ) -> list[dict[str, Any]]:
     """Tag user-supplied raw param groups with ZipSR safety metadata while preserving user keys."""
@@ -671,7 +694,8 @@ def tag_zipsr_param_groups(
     )
     emb_ids, norm_ids = promote_embeddings_and_norms_to_fp32(
         model, promote_embeddings=True, promote_norms=True, promote_dtypes=promote_dtypes,
-        adaln_fp32_max_numel=adaln_fp32_max_numel, profile=prof,
+        adaln_fp32_max_numel=adaln_fp32_max_numel, promote_ssm_conv_fp32=promote_ssm_conv_fp32,
+        profile=prof,
     )  # fmt: skip
     param_module_map, conv_ids, adaln_ids = _collect_module_maps(model, prof)
     exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats) | adaln_ids
@@ -694,7 +718,8 @@ def tag_zipsr_param_groups(
             param_module_map=param_module_map, conv_ids=conv_ids, block_size=block_size,
             conv_fp32_max_numel=conv_fp32_max_numel, adaln_ids=adaln_ids,
             adaln_fp32_max_numel=adaln_fp32_max_numel, extra_group_meta=extra_meta,
-            preserve_user_decay_1d=True, profile=prof,
+            preserve_user_decay_1d=True, promote_ssm_conv_fp32=promote_ssm_conv_fp32,
+            profile=prof,
         )  # fmt: skip
         tagged.extend(q_grps)
         tagged.extend(f_grps)

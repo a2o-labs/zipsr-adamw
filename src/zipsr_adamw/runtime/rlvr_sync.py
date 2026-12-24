@@ -54,6 +54,11 @@ from ..kernels.philox_sr import (
 )
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from ..seed import derive_hsdp_sr_seed, to_signed_i64
+from .delta_sync import (
+    _UNSAFE_REPACKED_MOE_BACKENDS,
+    compute_layout_signature,
+    validate_sparse_delta_layout,
+)
 from .tensor_bucket import (
     FlattenedTensorMetadata,
     ZipSRFlattenedTensorBucket,
@@ -330,6 +335,9 @@ class ZipSRWeightSync:
         use_fused_triton: bool = True,
         strict_engine: bool = False,
         use_flattened_bucket: bool = True,
+        moe_backend: str | None = None,
+        w13_layout_tag: str = "canonical_gate_up",
+        process_weights_applied: bool = False,
     ) -> None:
         if backend not in _VALID_BACKENDS:
             raise ValueError(f"Unsupported backend={backend!r}; expected one of {_VALID_BACKENDS}")
@@ -359,6 +367,11 @@ class ZipSRWeightSync:
         self.use_fused_triton = bool(use_fused_triton)
         self.strict_engine = bool(strict_engine)
         self.use_flattened_bucket = bool(use_flattened_bucket)
+        self.moe_backend: str | None = (
+            None if moe_backend is None else (str(moe_backend).strip().upper() or None)
+        )
+        self.w13_layout_tag: str = str(w13_layout_tag).strip() or "canonical_gate_up"
+        self.process_weights_applied: bool = bool(process_weights_applied)
         self._sync_step: int = 0
         self._group: Any | None = None
         self._group_name: str = "zipsr_sync"
@@ -983,6 +996,12 @@ class ZipSRWeightSync:
             "use_flattened_bucket": bool(self.use_flattened_bucket),
             "n_flattened_buckets": int(n_flattened_buckets),
             "used_sglang_flattened_bucket": bool(used_sglang_flattened_bucket),
+            "layout_signature": compute_layout_signature(
+                seen_param_names,
+                moe_backend=self.moe_backend,
+                w13_layout_tag=self.w13_layout_tag,
+                process_weights_applied=self.process_weights_applied,
+            ),
         }
 
 
@@ -990,6 +1009,9 @@ __all__ = [
     "FlattenedTensorMetadata",
     "ZipSRFlattenedTensorBucket",
     "ZipSRWeightSync",
+    "_UNSAFE_REPACKED_MOE_BACKENDS",
+    "compute_layout_signature",
     "default_moe_weight_mapper",
     "sr_cast_fp32_to_bf16",
+    "validate_sparse_delta_layout",
 ]

@@ -216,6 +216,7 @@ def test_triton_moe3d_3d_4d_tail_mask_scale_isolation_and_lazy_step() -> None:
         use_triton=False,
         expert_chunked_3d=True,
         lazy_expert_step=True,
+        cold_wd_policy="skip",
         warn_untagged_params=False,
     )
     opt_ref = ZipSRAdamW(
@@ -225,6 +226,7 @@ def test_triton_moe3d_3d_4d_tail_mask_scale_isolation_and_lazy_step() -> None:
         use_triton=False,
         expert_chunked_3d=True,
         lazy_expert_step=True,
+        cold_wd_policy="skip",
         warn_untagged_params=False,
     )
     g_ref_last: torch.Tensor | None = None

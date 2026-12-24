@@ -68,8 +68,10 @@ from .core.step_cpu import (
 )
 from .core.step_cpu import (
     flush_fp32_foreach_bucket,
+    flush_lazy_expert_decay_state,
     step_fp32_state_param,
     step_quant_cpu_or_eager,
+    validate_cold_wd_policy,
     writeback_bf16_policy,
 )
 from .core.step_cpu import (
@@ -164,6 +166,7 @@ class ZipSRAdamW(Optimizer):
         warn_non_multiple: str = "summary",
         expert_chunked_3d: bool = False,
         lazy_expert_step: bool = False,
+        cold_wd_policy: str = "lazy_exact",
         kernel_backend: str | ZipSRKernelBackend | None = None,
     ) -> None:  # fmt: skip
         if warn_non_multiple not in ("summary", "once", "per_param", "silent"):
@@ -214,6 +217,8 @@ class ZipSRAdamW(Optimizer):
         self._fp8_epilogue_targets: dict[int, Any] = {}
         self._target_ema_targets: dict[int, Any] = {}
         self.expert_chunked_3d, self.lazy_expert_step = bool(expert_chunked_3d), bool(lazy_expert_step)  # fmt: skip
+        self.cold_wd_policy: str = validate_cold_wd_policy(cold_wd_policy)
+        self._active_expert_masks: dict[int, torch.Tensor] = {}
 
         self._warned_non_multiple_ids: set[int] = set()
         self.warn_non_multiple = str(warn_non_multiple)
@@ -392,6 +397,26 @@ class ZipSRAdamW(Optimizer):
 
     def get_plugin(self, name: str) -> ZipSRPlugin | None:
         return self._plugins.get(str(name))
+
+    def set_active_expert_mask(self, param: torch.Tensor, mask: torch.Tensor | None) -> None:
+        """Supply per-expert bool/uint8 mask or `tokens_per_expert` counts to skip grad scans."""
+        if mask is None:
+            self._active_expert_masks.pop(id(param), None)
+            return
+        if not isinstance(mask, torch.Tensor):
+            raise TypeError(f"active_expert_mask must be a torch.Tensor or None, got {type(mask).__name__}")  # fmt: skip
+        self._active_expert_masks[id(param)] = mask
+
+    def flush_lazy_expert_decay(self) -> int:
+        """Flush closed-form cold-expert weight decay catch-up before eval or checkpoint save."""
+        total = 0
+        with torch.no_grad():
+            for group in self.param_groups:
+                for p in group["params"]:
+                    st = self.state.get(p)
+                    if st is not None:
+                        total += flush_lazy_expert_decay_state(p, st)
+        return total
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         """Clear native gradients and release controller transient FP32 buffers."""

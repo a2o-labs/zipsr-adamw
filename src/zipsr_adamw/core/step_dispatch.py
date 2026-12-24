@@ -519,7 +519,15 @@ def init_param_state(
             if has_non_dim0_shard(getattr(p, "placements", ())):
                 raise ValueError(f"FSDP2 MoE3D state requires Shard(0) along expert dim 0, got {p.placements!r}")  # type: ignore[attr-defined]  # fmt: skip
             ge = int(p.shape[0])
-            for mk in ("m_q", "m_scale", "v_q", "v_scale", "expert_steps", "kahan_i8"):
+            for mk in (
+                "m_q",
+                "m_scale",
+                "v_q",
+                "v_scale",
+                "expert_steps",
+                "expert_log_decay_acc",
+                "kahan_i8",
+            ):
                 mt = moe_st.get(mk)
                 if isinstance(mt, torch.Tensor):
                     moe_st[mk] = wrap_like_dtensor(mt, p, shape=(ge,) + tuple(mt.shape[1:]))
@@ -548,10 +556,23 @@ def run_moe3d_step(
 ) -> torch.Tensor | None:  # fmt: skip
     """Dispatch a grouped 3D/4D MoE parameter update and re-wrap lazy `kahan_i8` DTensors."""
     use_cap = bool(capturable or isinstance(lr, torch.Tensor) or isinstance(st.get("step"), torch.Tensor))  # fmt: skip
-    moe_step_st = {mk: (unwrap_local(mv) if isinstance(mv, torch.Tensor) else mv) for mk, mv in st.items() if mk in ("m_q", "m_scale", "v_q", "v_scale", "expert_steps", "kahan_i8", "step")}  # fmt: skip
+    moe_step_st = {mk: (unwrap_local(mv) if isinstance(mv, torch.Tensor) else mv) for mk, mv in st.items() if mk in ("m_q", "m_scale", "v_q", "v_scale", "expert_steps", "expert_log_decay_acc", "log_decay_acc", "kahan_i8", "step")}  # fmt: skip
     mon = getattr(optimizer, "monitor", None)
     mon_on = mon is not None and getattr(mon, "enabled", True)
-    active_mask = detect_active_expert_mask(g_local) if (mon_on and optimizer.lazy_expert_step) else None  # fmt: skip
+    ext_masks = getattr(optimizer, "_active_expert_masks", None)
+    raw_ext_mask = ext_masks.get(id(p)) if isinstance(ext_masks, dict) else None
+    if raw_ext_mask is None:
+        raw_ext_mask = group.get("active_expert_mask")
+    if raw_ext_mask is None:
+        raw_ext_mask = group.get("tokens_per_expert")
+    if raw_ext_mask is not None:
+        from .step_cpu import normalize_active_expert_mask
+
+        active_mask: torch.Tensor | None = normalize_active_expert_mask(
+            raw_ext_mask, int(p_local.shape[0]), p_local.device
+        )
+    else:
+        active_mask = detect_active_expert_mask(g_local) if (mon_on and optimizer.lazy_expert_step) else None  # fmt: skip
     _, mon_row, mon_cnt = _active_monitor_buffers(optimizer, p_local.device, is_cap=use_cap)
     from ..kernels.triton_moe3d import launch_zipsr_moe3d_step
 
@@ -568,9 +589,15 @@ def run_moe3d_step(
         blocks_per_program=optimizer.blocks_per_program, maxnreg=optimizer.triton_maxnreg,
         waves_per_eu=optimizer.triton_waves_per_eu,
         use_triton=bool(optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"),
-        capturable=use_cap, monitor_row=mon_row, monitor_cnt=mon_cnt, **kkw,
+        capturable=use_cap, monitor_row=mon_row, monitor_cnt=mon_cnt,
+        cold_wd_policy=getattr(optimizer, "cold_wd_policy", "lazy_exact"), **kkw,
     )  # fmt: skip
     st["step"] = moe_step_st["step"]
+    if "log_decay_acc" in moe_step_st:
+        st["log_decay_acc"] = moe_step_st["log_decay_acc"]
+    if "expert_log_decay_acc" in moe_step_st and "expert_log_decay_acc" not in st:
+        ea_new = moe_step_st["expert_log_decay_acc"]
+        st["expert_log_decay_acc"] = wrap_like_dtensor(ea_new, p, shape=(int(p.shape[0]),)) if is_dtensor(p) else ea_new  # fmt: skip
     if "kahan_i8" in moe_step_st and "kahan_i8" not in st:
         k_new = moe_step_st["kahan_i8"]
         st["kahan_i8"] = wrap_like_dtensor(k_new, p, shape=(int(p.shape[0]),) + tuple(k_new.shape[1:])) if is_dtensor(p) else k_new  # fmt: skip

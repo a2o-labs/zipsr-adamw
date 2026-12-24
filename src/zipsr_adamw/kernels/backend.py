@@ -411,6 +411,37 @@ def triton_launch_kwargs(
     return kwargs
 
 
+def is_triton_pdl_safe(
+    device: torch.device | str,
+    *,
+    warp_specialize: bool = False,
+    triton_version: str | None = None,
+    capability: tuple[int, int] | None = None,
+) -> bool:
+    """Return True iff Triton PDL is safe (CUDA SM90+, Triton >= 3.8, `warp_specialize=False`)."""
+    dev = torch.device(device)
+    if warp_specialize or dev.type != "cuda" or getattr(torch.version, "hip", None) is not None:
+        return False
+    if capability is None:
+        if not torch.cuda.is_available():
+            return False
+        try:
+            cap = tuple(int(x) for x in torch.cuda.get_device_capability(dev)[:2])
+        except Exception:
+            return False
+    else:
+        cap = (int(capability[0]), int(capability[1]))
+    if cap < (9, 0):
+        return False
+    ver_str = triton_version if triton_version is not None else (str(getattr(triton, "__version__", "")) if TRITON_ZIPSR_AVAILABLE else "")  # fmt: skip
+    try:
+        parts = str(ver_str).strip().split("+")[0].split(".")
+        t_maj, t_min = int(parts[0]), int("".join(c for c in parts[1][:3] if c.isdigit()) or "")
+    except Exception:
+        return False
+    return (t_maj, t_min) >= (3, 8)
+
+
 def _is_compiling() -> bool:
     return bool(
         hasattr(torch, "compiler")

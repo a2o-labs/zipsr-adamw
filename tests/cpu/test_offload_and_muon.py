@@ -139,7 +139,11 @@ class _MiniTransformerMoE(nn.Module):
 
     def forward(self, idx: torch.Tensor) -> torch.Tensor:
         h = self.norm(self.embed_tokens(idx)).to(dtype=self.mlp.gate_proj.weight.dtype)
-        gate_w = self.mlp.gate(h).mean(dim=-1, keepdim=True)
+        gate_w = (
+            self.mlp.gate(h.to(dtype=self.mlp.gate.weight.dtype))
+            .mean(dim=-1, keepdim=True)
+            .to(dtype=h.dtype)
+        )
         h_ff = torch.nn.functional.silu(self.mlp.gate_proj(h)) * self.mlp.up_proj(h)
         out = self.mlp.down_proj(h_ff) + gate_w * 0.0 + self.experts_w1.sum() * 0.0
         return self.lm_head(out.to(dtype=self.lm_head.weight.dtype)).float()

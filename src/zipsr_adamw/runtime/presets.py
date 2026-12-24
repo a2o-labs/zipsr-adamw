@@ -25,6 +25,20 @@ from ..ema import HostPolyakEMA
 from .builder import ZipSRBundle, build_zipsr_adamw
 from .target_ema import attach_target_encoder_ema_epilogue
 
+VLA_CONTINUOUS_TOKENS: tuple[str, ...] = (
+    "action_head",
+    "action_in_proj",
+    "action_out_proj",
+    "state_proj",
+    "time_mlp_in",
+    "time_mlp_out",
+    "action_time_mlp_in",
+    "action_time_mlp_out",
+    "unet",
+    "diffusion",
+    "conv1d",
+)
+
 PRESET_ALIASES: dict[str, str] = {
     "rlvr": "llm_rlvr",
     "low_forget": "sft_low_forget",
@@ -38,6 +52,7 @@ PRESET_CONFIGS: dict[str, dict[str, Any]] = {
         "cautious_2d_only": True,
         "emb_state_mode": "4bit",
         "conv_fp32_max_numel": 65536,
+        "continuous_tokens": VLA_CONTINUOUS_TOKENS,
         "enable_ema_default": True,
         "ema_config": {
             "mode": "ema",
@@ -59,12 +74,25 @@ PRESET_CONFIGS: dict[str, dict[str, Any]] = {
         "cautious_2d_only": True,
         "emb_state_mode": "4bit",
         "conv_fp32_max_numel": 65536,
+        "continuous_tokens": VLA_CONTINUOUS_TOKENS,
         "enable_ema_default": True,
         "ema_config": {
             "mode": "edm2_power",
             "sigma_rel": 0.10,
             "update_every": 10,
         },
+        "target_ema_config": None,
+        "lr_rules": None,
+    },
+    "looped_tied": {
+        "mode": "bf16_int8_kahan",
+        "use_cautious": False,
+        "cautious_2d_only": True,
+        "emb_state_mode": "row_v_int8_m",
+        "conv_fp32_max_numel": 65536,
+        "continuous_tokens": VLA_CONTINUOUS_TOKENS,
+        "enable_ema_default": False,
+        "ema_config": None,
         "target_ema_config": None,
         "lr_rules": None,
     },
@@ -202,6 +230,7 @@ def build_zipsr_preset(
     enable_ema_default = bool(cfg.pop("enable_ema_default"))
     anchor_cfg_base = cfg.pop("anchor_config", None)
     enable_anchor_default = bool(cfg.pop("enable_anchor_default", False))
+    cfg.pop("continuous_tokens", None)
 
     build_kwargs: dict[str, Any] = {
         "mode": cfg["mode"],
@@ -288,6 +317,7 @@ def build_zipsr_preset(
 __all__ = [
     "PRESET_ALIASES",
     "PRESET_CONFIGS",
+    "VLA_CONTINUOUS_TOKENS",
     "build_zipsr_preset",
     "resolve_domain_preset",
 ]

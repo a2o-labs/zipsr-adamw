@@ -70,7 +70,99 @@ REPACKED_MOE_BACKENDS: frozenset[str] = frozenset(
         "HOPPER_CUTEDSL",
     }
 )
+_UNSAFE_REPACKED_MOE_BACKENDS: frozenset[str] = frozenset(
+    {
+        "FLASHINFER_CUTEDSL",
+        "FLASHINFER_CUTLASS",
+        "FLASHINFER_TRTLLM",
+        "AITER",
+    }
+)
 _VALID_DELTA_MODES: frozenset[int] = frozenset({DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16})
+
+
+def _fnv1a64_hex(items: Iterable[str]) -> str:
+    """Pure-Python deterministic FNV-1a-64 hex digest over sorted unique layer names."""
+    h = 0xCBF29CE484222325
+    payload = "\n".join(sorted({str(x) for x in items})).encode("utf-8")
+    for b in payload:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+def compute_layout_signature(
+    layer_names: Iterable[str],
+    *,
+    moe_backend: str | None = None,
+    w13_layout_tag: str = "canonical_gate_up",
+    process_weights_applied: bool = False,
+) -> dict[str, Any]:
+    """Compute a JSON-safe MoE weight-layout signature for sparse delta headers (F1)."""
+    norm_be = None if moe_backend is None else (str(moe_backend).strip().upper() or None)
+    norm_tag = str(w13_layout_tag).strip() or "canonical_gate_up"
+    return {
+        "layer_set_hash": _fnv1a64_hex(layer_names),
+        "moe_backend": norm_be,
+        "w13_layout_tag": norm_tag,
+        "process_weights_applied": bool(process_weights_applied),
+    }
+
+
+def validate_sparse_delta_layout(
+    header_sig: Mapping[str, Any] | None,
+    *,
+    target_moe_backend: str | None = None,
+    target_w13_layout_tag: str = "canonical_gate_up",
+    allow_repack_reload: bool = False,
+    expected_layer_set_hash: str | None = None,
+    target_layer_names: Iterable[str] | None = None,
+) -> bool:
+    """Fail-closed MoE expert layout guard against silent `w13` corruption (NeMo-RL #5846/#5885).
+
+    Rejects unsafe repacked backends (`_UNSAFE_REPACKED_MOE_BACKENDS`) unless
+    `allow_repack_reload=True`, and rejects `layer_set_hash` / `w13_layout_tag` mismatches.
+    Legacy payloads with `header_sig=None` remain accepted when the target backend is safe.
+    """
+    tgt_be = "" if target_moe_backend is None else str(target_moe_backend).strip().upper()
+    if tgt_be in _UNSAFE_REPACKED_MOE_BACKENDS and not allow_repack_reload:
+        raise ValueError(
+            f"Unsafe repacked MoE backend {tgt_be!r} for sparse delta sync "
+            "(NeMo-RL #5846/#5885: ~4.6% silent w13 expert layout corruption risk). "
+            "Use 'TRITON'/'BATCHED_TRITON' or enable canonical reload (allow_repack_reload=True)."
+        )
+    if header_sig is None:
+        return True
+    if not isinstance(header_sig, Mapping):
+        raise ValueError(
+            f"Invalid sparse delta layout header_sig type: {type(header_sig).__name__}; expected Mapping or None."
+        )
+    hdr_be_raw = header_sig.get("moe_backend")
+    hdr_be = "" if hdr_be_raw is None else str(hdr_be_raw).strip().upper()
+    if hdr_be in _UNSAFE_REPACKED_MOE_BACKENDS and not allow_repack_reload:
+        raise ValueError(
+            f"Sparse delta header references unsafe repacked MoE backend {hdr_be!r} "
+            "(NeMo-RL #5846/#5885: ~4.6% silent w13 expert layout corruption risk). "
+            "Use 'TRITON'/'BATCHED_TRITON' or enable canonical reload (allow_repack_reload=True)."
+        )
+    exp_hash = expected_layer_set_hash
+    if exp_hash is None and target_layer_names is not None:
+        exp_hash = _fnv1a64_hex(target_layer_names)
+    if exp_hash is not None:
+        hdr_hash = header_sig.get("layer_set_hash")
+        if hdr_hash != exp_hash:
+            raise ValueError(
+                f"Sparse delta layer_set_hash mismatch: header={hdr_hash!r} vs target={exp_hash!r} "
+                "(NeMo-RL #5846/#5885: refusing misaligned update)."
+            )
+    tgt_tag = str(target_w13_layout_tag).strip() or "canonical_gate_up"
+    hdr_tag = header_sig.get("w13_layout_tag")
+    if hdr_tag is not None and str(hdr_tag) != tgt_tag:
+        raise ValueError(
+            f"Sparse delta w13_layout_tag mismatch: header={hdr_tag!r} vs target={tgt_tag!r} "
+            "(NeMo-RL #5846/#5885: use 'TRITON'/'BATCHED_TRITON' or canonical reload)."
+        )
+    return True
 
 
 class AnchorFullSyncRequired(RuntimeError):
@@ -103,6 +195,7 @@ class DeltaRecord:
     to_ver: int
     patches: tuple[SparseTensorDelta, ...]
     overflow: bool = False
+    layout_signature: dict[str, Any] | None = None
     dirty_names: frozenset[str] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -208,6 +301,7 @@ class VersionedDeltaRing:
         from_ver: int | None = None,
         to_ver: int | None = None,
         clone: bool = True,
+        layout_signature: Mapping[str, Any] | None = None,
     ) -> DeltaRecord:
         """Append `[train_ver -> train_ver + 1]` and evict records outside `capacity`."""
         fv = self.train_ver if from_ver is None else int(from_ver)
@@ -226,11 +320,13 @@ class VersionedDeltaRing:
             idx_s = p.indices_i32.detach().clone() if clone else p.indices_i32.detach()
             val_s = p.values_u16.detach().clone() if clone else p.values_u16.detach()
             stored.append(SparseTensorDelta(p.name, idx_s, val_s, int(p.delta_mode)))
+        sig_copy = dict(layout_signature) if layout_signature is not None else None
         rec = DeltaRecord(
             from_ver=fv,
             to_ver=tv,
             patches=tuple(stored),
             overflow=bool(overflow),
+            layout_signature=sig_copy,
         )
         self.train_ver = tv
         self._ring.append(rec)
@@ -457,6 +553,9 @@ def apply_vllm_sparse_patch(
     layout: str = CHECKPOINT_LAYOUT,
     use_load_plan: bool = True,
     model: Any | None = None,
+    header_sig: Mapping[str, Any] | None = None,
+    target_w13_layout_tag: str = "canonical_gate_up",
+    allow_repack_reload: bool = False,
 ) -> int:
     """Single-GPU / test helper applying `(indices_i32, values_bf16)` OVERWRITE patches.
 
@@ -464,6 +563,14 @@ def apply_vllm_sparse_patch(
     `build_vllm_sparse_weight_patches(...)` and send through
     `SparseNCCLTrainerWeightTransferEngine` with `use_load_plan=True`.
     """
+    if header_sig is not None:
+        validate_sparse_delta_layout(
+            header_sig,
+            target_moe_backend=moe_backend,
+            target_w13_layout_tag=target_w13_layout_tag,
+            allow_repack_reload=allow_repack_reload,
+            target_layer_names=target_params.keys(),
+        )
     ok, reason = check_sparse_plannable(
         moe_backend,
         is_moe=is_moe,
@@ -552,8 +659,19 @@ def sglang_zipsr_sparse_weight_loader(
     is_moe: bool = False,
     layout: str = CHECKPOINT_LAYOUT,
     use_load_plan: bool = True,
+    header_sig: Mapping[str, Any] | None = None,
+    target_w13_layout_tag: str = "canonical_gate_up",
+    allow_repack_reload: bool = False,
 ) -> int:
     """Zero-fork SGLang `--custom-weight-loader` accepting tensor pairs, dense tensors, or deltas."""
+    if header_sig is not None:
+        validate_sparse_delta_layout(
+            header_sig,
+            target_moe_backend=moe_backend,
+            target_w13_layout_tag=target_w13_layout_tag,
+            allow_repack_reload=allow_repack_reload,
+            target_layer_names=(n for n, _p in model.named_parameters()),
+        )
     ok, reason = check_sparse_plannable(
         moe_backend,
         is_moe=is_moe,
@@ -781,13 +899,16 @@ __all__ = [
     "SparseTensorDelta",
     "VersionedDeltaRing",
     "ZipSRSparseWeightPatch",
+    "_UNSAFE_REPACKED_MOE_BACKENDS",
     "apply_vllm_sparse_patch",
     "apply_xor_delta_inplace",
     "build_vllm_sparse_patch_payload",
     "build_vllm_sparse_weight_patches",
     "check_sparse_plannable",
     "compress_delta_zstd1",
+    "compute_layout_signature",
     "decompress_delta_zstd1",
     "encode_sglang_sparse_named_tensors",
     "sglang_zipsr_sparse_weight_loader",
+    "validate_sparse_delta_layout",
 ]
