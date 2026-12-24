@@ -171,10 +171,14 @@ def launch_zipsr_single_step(
     waves_per_eu: int | None = None,
     lr_scale: torch.Tensor | None = None,
     epilogue: int = EPILOGUE_NONE,
+    monitor_row: torch.Tensor | None = None,
+    monitor_cnt: torch.Tensor | None = None,
     m_codebook: str = "nf4",
 ) -> None:
     """Launch the single-tensor Triton shell with strict validation and backend guards."""
     check_epilogue_supported(epilogue)
+    if int(epilogue) == EPILOGUE_MONITOR and _is_compiling():
+        epilogue = EPILOGUE_NONE
     if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
         raise NotImplementedError(
             "Use kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
@@ -232,6 +236,15 @@ def launch_zipsr_single_step(
     eff_maxnreg = int(lkwargs["maxnreg"]) if "maxnreg" in lkwargs else -1
     eff_wpe = int(lkwargs["waves_per_eu"]) if "waves_per_eu" in lkwargs else -1
     is_captured = any(isinstance(x, torch.Tensor) for x in (lr, step_t, inv_bc1, bc1, inv_sqrt_bc2))
+    if int(epilogue) == EPILOGUE_MONITOR:
+        if monitor_row is None or monitor_cnt is None:
+            raise ValueError("EPILOGUE_MONITOR requires non-None monitor_row and monitor_cnt buffers.")  # fmt: skip
+        if is_captured:
+            raise ValueError("EPILOGUE_MONITOR is not supported with capturable/Tensor-lr launch.")
+        m_row, m_cnt = _unwrap_plain_tensor(monitor_row), _unwrap_plain_tensor(monitor_cnt)
+        if any(t.dtype is not torch.float32 or t.device != p_plain.device or not t.is_contiguous() or t.numel() < 9 for t in (m_row, m_cnt)):  # fmt: skip
+            raise ValueError("EPILOGUE_MONITOR requires contiguous float32 monitor_row/monitor_cnt with numel >= 9 on param device.")  # fmt: skip
+        monitor_row, monitor_cnt = m_row, m_cnt
     if is_captured:
         if step_t is None:
             raise ValueError(
@@ -261,6 +274,21 @@ def launch_zipsr_single_step(
         )  # fmt: skip
         return
 
+    if int(epilogue) == EPILOGUE_MONITOR:
+        grid = (triton.cdiv(n_el // ADAMW4BIT_BLOCK_SIZE, eff_bpp),)
+        zipsr_adamw_4bit_single_v3_kernel[grid](
+            p_plain, g_plain, m_q_plain, m_sc_plain, v_q_plain, v_sc_plain, k_plain, packed_tbl,
+            sqrt_pair_u64, n_el, float(lr), p_plain, p_plain, lr_scale_t, int(step_counter),
+            float(beta1), float(beta2), float(inv_bc1), float(bc1), float(inv_sqrt_bc2),
+            float(eps), float(weight_decay), float(eco_ef_gain), float(eco_ef_cap),
+            to_signed_i64(int(base_seed)), monitor_row_ptr=monitor_row, monitor_cnt_ptr=monitor_cnt,
+            BLOCKS_PER_PROGRAM=eff_bpp, IS_FIRST_STEP=bool(is_first_step),
+            WEIGHT_MODE=int(weight_mode), USE_CAUTIOUS=bool(use_cautious),
+            M_STOCHASTIC=bool(m_stochastic), USE_L1_LUT=bool(eff_lut),
+            PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale,
+            LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=EPILOGUE_MONITOR, M_CODEBOOK=m_cb_id, **lkwargs,
+        )  # fmt: skip
+        return
     run_fn = (
         torch.ops.zipsr_adamw.step_single
         if _TRITON_OP_MODE in ("triton_op", "custom_op")
@@ -311,6 +339,8 @@ def launch_zipsr_multitensor_step(
 ) -> None:
     """Launch batched multi-tensor shell in eager mode, or single-tensor `triton_op` if compiling."""
     check_epilogue_supported(epilogue)
+    if int(epilogue) == EPILOGUE_MONITOR and _is_compiling():
+        epilogue = EPILOGUE_NONE
     if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
         raise NotImplementedError(
             "Use kernels.triton_delta_epilogue.launch_zipsr_multitensor_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
@@ -328,7 +358,7 @@ def launch_zipsr_multitensor_step(
                 use_cautious=use_cautious, m_stochastic=m_stochastic,
                 use_l1_lut=use_l1_lut, philox_rounds=philox_rounds,
                 num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg,
-                waves_per_eu=waves_per_eu, epilogue=epilogue, m_codebook=m_codebook,
+                waves_per_eu=waves_per_eu, epilogue=EPILOGUE_NONE, m_codebook=m_codebook,
             )  # fmt: skip
         return
 

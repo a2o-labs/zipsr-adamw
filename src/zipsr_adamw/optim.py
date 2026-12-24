@@ -26,7 +26,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from ._device import get_device_module, is_accelerator_tensor, is_triton_device
-from ._dtensor import has_non_dim0_shard
+from ._dtensor import has_non_dim0_shard, wrap_like_dtensor
 from ._dtensor import is_dtensor as _is_dtensor
 from ._dtensor import unwrap_local as _unwrap_local
 from .core.plugin import (
@@ -75,6 +75,7 @@ from .core.step_cpu import (
     is_zero_lr as _is_zero_lr,
 )
 from .core.step_dispatch import (
+    _is_cuda_capturing,
     apply_target_ema_fp32_param,
     build_or_get_mt_bucket,
     check_dtensor_block_aligned,
@@ -322,6 +323,54 @@ class ZipSRAdamW(Optimizer):
         )
         self._plugin_mt_handles.clear()
         self._plugin_scalar_bufs.clear()
+
+    def switch_mode(self, mode: str) -> dict[str, Any]:
+        """Hot-switch quantized BF16 mode between `'bf16_sr_noeco'` and `'bf16_int8_kahan'`."""
+        allowed = ("bf16_sr_noeco", "bf16_int8_kahan")
+        if mode not in allowed or self.mode not in allowed:
+            raise ValueError(f"switch_mode supports {allowed} only (from={self.mode!r}, to={mode!r})")  # fmt: skip
+        if self.eco_ef_gain != 0.0:
+            raise ValueError(f"switch_mode requires eco_ef_gain == 0.0, got {self.eco_ef_gain!r}")
+        for dev in {_unwrap_local(p).device for g in self.param_groups for p in g["params"]}:
+            if _is_cuda_capturing(dev):
+                raise RuntimeError("Cannot call switch_mode() during active CUDA Graph capture.")
+        from_mode, k_alloc, k_freed, skipped_fp32, skipped_ovr = self.mode, 0, 0, 0, 0
+        self.mode, self.weight_mode = mode, _MODE_TO_INT[mode]
+        sw_ints = (_MODE_TO_INT["bf16_sr_noeco"], _MODE_TO_INT["bf16_int8_kahan"])
+        for g in self.param_groups:
+            g_ovr = g.get("mode")
+            is_ext_ovr = g_ovr is not None and g_ovr not in allowed
+            if g_ovr in allowed:
+                g["mode"] = mode
+            if not is_ext_ovr and g.get("weight_mode") in sw_ints:
+                g["weight_mode"] = self.weight_mode
+            for p in g["params"]:
+                st = self.state.get(p)
+                if st is None or "step" not in st:
+                    continue
+                p_loc = _unwrap_local(p)
+                if is_ext_ovr:
+                    skipped_ovr += 1
+                    continue
+                if should_use_emb_rowv(self, p, g) or p_loc.dtype != torch.bfloat16 or p_loc.numel() == 0:  # fmt: skip
+                    skipped_fp32 += 1
+                    continue
+                if mode == "bf16_int8_kahan" and st.get("kahan_i8") is None:
+                    if "expert_steps" in st:
+                        k_loc = torch.zeros((int(p_loc.shape[0]), math.prod(p_loc.shape[1:])), dtype=torch.int8, device=p_loc.device)  # fmt: skip
+                        st["kahan_i8"] = wrap_like_dtensor(k_loc, p, shape=(int(p.shape[0]),) + tuple(k_loc.shape[1:])) if _is_dtensor(p) else k_loc  # fmt: skip
+                    elif _is_dtensor(p):
+                        st["kahan_i8"] = wrap_like_dtensor(torch.zeros(p_loc.shape, dtype=torch.int8, device=p_loc.device), p)  # fmt: skip
+                    else:
+                        st["kahan_i8"] = torch.zeros(p_loc.numel(), dtype=torch.int8, device=p_loc.device)  # fmt: skip
+                    k_alloc += 1
+                elif mode == "bf16_sr_noeco" and "kahan_i8" in st:
+                    st.pop("kahan_i8", None)
+                    k_freed += 1
+        self._mt_cache.clear()
+        self._plugin_mt_handles.clear()
+        self._fp32_state_decision_cache.clear()
+        return {"from_mode": from_mode, "to_mode": mode, "kahan_allocated": k_alloc, "kahan_freed": k_freed, "skipped_fp32": skipped_fp32, "skipped_override": skipped_ovr}  # fmt: skip
 
     def register_plugin(self, plugin: ZipSRPlugin) -> None:
         if not isinstance(plugin, ZipSRPlugin):

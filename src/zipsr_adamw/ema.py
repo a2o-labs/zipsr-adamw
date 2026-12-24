@@ -68,6 +68,7 @@ def _unwrap_live_local(t: torch.Tensor) -> torch.Tensor:
 
 EMAMode = Literal["ema", "polyak_window", "swa", "edm2_power"]
 DecaySchedule = Literal["fixed", "linear_warmup", "diffusers_power", "edm2_power"]
+SWAWeightMode = Literal["uniform", "linear", "quadratic"]
 
 EDM2_MAX_SIGMA_REL: float = 12.0**-0.5
 _MAX_SCRATCH_F32_ELEMS: int = 16 * 1024 * 1024  # 64 MiB max reusable CPU FP32 scratch
@@ -80,6 +81,7 @@ _VALID_DECAY_SCHEDULES: tuple[str, ...] = (
     "diffusers_power",
     "edm2_power",
 )
+_VALID_SWA_WEIGHT_MODES: tuple[str, ...] = ("uniform", "linear", "quadratic")
 
 
 def edm2_exp_to_std(gamma: float) -> float:
@@ -156,6 +158,16 @@ def _align_up(val: int, align: int = 16) -> int:
     return ((val + align - 1) // align) * align
 
 
+def _merge_weight_spans(spans: list[tuple[int, float]]) -> list[tuple[int, float]]:
+    out: list[tuple[int, float]] = []
+    for end_idx, w in spans:
+        if out and out[-1][1] == w:
+            out[-1] = (end_idx, w)
+        else:
+            out.append((end_idx, w))
+    return out
+
+
 def _shutdown_executor_box(exec_box: list[ThreadPoolExecutor | None]) -> None:
     ex = exec_box[0]
     exec_box[0] = None
@@ -209,6 +221,7 @@ def _validate_hparams(
     power: float = 0.75,
     min_decay: float = 0.0,
     update_after_step: int = 0,
+    swa_weight_mode: Any = "uniform",
 ) -> tuple[
     EMAMode,
     float,
@@ -222,6 +235,7 @@ def _validate_hparams(
     float,
     float,
     int,
+    SWAWeightMode,
 ]:
     if mode not in _VALID_EMA_MODES:
         raise ValueError(
@@ -265,6 +279,11 @@ def _validate_hparams(
     ua_i = int(update_after_step)
     if ua_i < 0:
         raise ValueError(f"update_after_step must be >= 0, got {update_after_step!r}")
+    swa_wm_s = str(swa_weight_mode)
+    if swa_wm_s not in _VALID_SWA_WEIGHT_MODES:
+        raise ValueError(
+            f"Unsupported swa_weight_mode={swa_weight_mode!r}; expected one of {_VALID_SWA_WEIGHT_MODES}."
+        )
     need_edm2 = mode == "edm2_power" or eff_sched == "edm2_power"
     s_rel_v, gamma_v = _validate_edm2_pair(
         sigma_rel=sigma_rel, gamma=gamma, require_for_edm2=need_edm2
@@ -282,6 +301,7 @@ def _validate_hparams(
         pow_f,
         min_dec_f,
         ua_i,
+        swa_wm_s,
     )
 
 
@@ -403,6 +423,12 @@ class _HostEMADCPStateful(_DCPStatefulBase):
             "power": self._ema.power,
             "min_decay": self._ema.min_decay,
             "update_after_step": self._ema.update_after_step,
+            "swa_weight_mode": self._ema.swa_weight_mode,
+            "swa_weight_sums": {k: float(v) for k, v in self._ema._swa_weight_sums.items()},
+            "swa_weight_spans": {
+                k: [[int(e), float(w)] for e, w in sp]
+                for k, sp in self._ema._swa_weight_spans.items()
+            },
             "shadows": shadows_out,
             "window_bufs": window_bufs_out,
             "window_valid_len": window_valid_len,
@@ -429,6 +455,7 @@ class _HostEMADCPStateful(_DCPStatefulBase):
             power,
             min_decay,
             update_after_step,
+            swa_weight_mode,
         ) = _validate_hparams(
             mode=in_mode,
             decay=state_dict.get("decay", self._ema.decay),
@@ -442,6 +469,7 @@ class _HostEMADCPStateful(_DCPStatefulBase):
             power=state_dict.get("power", 0.75),
             min_decay=state_dict.get("min_decay", 0.0),
             update_after_step=state_dict.get("update_after_step", 0),
+            swa_weight_mode=state_dict.get("swa_weight_mode", "uniform"),
         )
         incoming = state_dict["shadows"]
         if set(incoming.keys()) != set(self._ema._shadows.keys()):
@@ -477,6 +505,19 @@ class _HostEMADCPStateful(_DCPStatefulBase):
             target_window_size=window_size,
             expected_shadows=new_shadows,
         )
+        new_num_updates = int(state_dict.get("num_updates", self._ema.num_updates))
+        rebuilt_swa_ws = self._ema._parse_swa_weight_sums(
+            state_dict.get("swa_weight_sums"),
+            target_mode=mode,
+            num_updates=new_num_updates,
+            expected_shadows=new_shadows,
+        )
+        rebuilt_swa_sp = self._ema._parse_swa_weight_spans(
+            state_dict.get("swa_weight_spans"),
+            target_mode=mode,
+            swa_weight_sums=rebuilt_swa_ws,
+            expected_shadows=new_shadows,
+        )
         self._ema._shadows = new_shadows
         self._ema.mode = mode
         self._ema.decay = decay
@@ -490,7 +531,8 @@ class _HostEMADCPStateful(_DCPStatefulBase):
         self._ema.power = power
         self._ema.min_decay = min_decay
         self._ema.update_after_step = update_after_step
-        self._ema.num_updates = int(state_dict.get("num_updates", self._ema.num_updates))
+        self._ema.swa_weight_mode = swa_weight_mode
+        self._ema.num_updates = new_num_updates
         self._ema.call_count = int(state_dict.get("call_count", self._ema.call_count))
         self._ema._last_step = int(state_dict.get("last_step", 0))
         if "restore_row_rms" in state_dict:
@@ -498,6 +540,9 @@ class _HostEMADCPStateful(_DCPStatefulBase):
         self._ema._window_partials.clear()
         self._ema._window_nonfinite.clear()
         self._ema._window_bufs = rebuilt_wb
+        self._ema._rebuild_window_sums()
+        self._ema._swa_weight_sums = rebuilt_swa_ws
+        self._ema._swa_weight_spans = rebuilt_swa_sp
 
 
 class HostPolyakEMA:
@@ -545,6 +590,7 @@ class HostPolyakEMA:
         power: float = 0.75,
         min_decay: float = 0.0,
         update_after_step: int = 0,
+        swa_weight_mode: SWAWeightMode = "uniform",
     ) -> None:
         if update_every is not None and update_interval is not None:
             if int(update_every) != int(update_interval):
@@ -570,6 +616,7 @@ class HostPolyakEMA:
             power_v,
             min_decay_v,
             ua_v,
+            swa_mode_v,
         ) = _validate_hparams(
             mode=mode,
             decay=decay,
@@ -584,6 +631,7 @@ class HostPolyakEMA:
             power=power,
             min_decay=min_decay,
             update_after_step=update_after_step,
+            swa_weight_mode=swa_weight_mode,
         )
 
         self.model: nn.Module | None = model
@@ -599,6 +647,7 @@ class HostPolyakEMA:
         self.power: float = power_v
         self.min_decay: float = min_decay_v
         self.update_after_step: int = ua_v
+        self.swa_weight_mode: SWAWeightMode = swa_mode_v
         self.pin_shadow = bool(pin_shadow)
         self.staging_chunk_mb = int(staging_chunk_mb)
         self.async_cpu_thread = bool(async_cpu_thread)
@@ -619,8 +668,12 @@ class HostPolyakEMA:
         self._params_by_name: dict[str, torch.Tensor] = {}
         self._shadows: dict[str, torch.Tensor] = {}
         self._window_bufs: dict[str, deque[torch.Tensor]] = {}
+        self._window_sums: dict[str, torch.Tensor] = {}
+        self._window_inc_steps: dict[str, int] = {}
         self._window_partials: dict[str, torch.Tensor] = {}
         self._window_nonfinite: set[str] = set()
+        self._swa_weight_sums: dict[str, float] = {}
+        self._swa_weight_spans: dict[str, list[tuple[int, float]]] = {}
         self._has_accelerator: bool = False
         self._max_param_bytes: int = 0
         self._total_acc_bytes: int = 0
@@ -849,7 +902,7 @@ class HostPolyakEMA:
                 n_valid_raw = wl_map.get(k, int(loc.shape[0]))
                 n_valid = max(0, min(int(n_valid_raw), int(loc.shape[0]), target_window_size))
                 for i in range(n_valid):
-                    dq.append(loc[i].clone())
+                    dq.append(loc[i].contiguous().clone())
             elif isinstance(entry, (list, tuple, deque)):
                 for item in entry:
                     if not isinstance(item, torch.Tensor):
@@ -862,12 +915,141 @@ class HostPolyakEMA:
                             f"EMA window_bufs shape mismatch for {k!r}: "
                             f"got {tuple(loc.shape)}, expected {tuple(exp_sh.shape)}"
                         )
-                    dq.append(loc.clone())
+                    dq.append(loc.contiguous().clone())
             else:
                 raise TypeError(
                     f"Unsupported window_bufs entry type for {k!r}: {type(entry).__name__}"
                 )
             out[k] = dq
+        return out
+
+    def _rebuild_window_sums(self) -> None:
+        self._window_sums.clear()
+        self._window_inc_steps.clear()
+        if self.mode != "polyak_window" or self.window_size == 1:
+            return
+        for name, dq in self._window_bufs.items():
+            if len(dq) == 0 or name not in self._shadows:
+                continue
+            shadow_flat = self._shadows[name].reshape(-1)
+            full_numel = int(shadow_flat.numel())
+            wsum = torch.zeros_like(shadow_flat, dtype=torch.float32)
+            for item in dq:
+                item_flat = item.reshape(-1)
+                for start in range(0, full_numel, _MAX_SCRATCH_F32_ELEMS):
+                    end = min(start + _MAX_SCRATCH_F32_ELEMS, full_numel)
+                    wsum[start:end].add_(self._to_f32_chunk(item_flat[start:end]))
+            self._window_sums[name] = wsum
+            self._window_inc_steps[name] = 0
+
+    def _swa_effective_weight(self, update_idx: int, sample_weight: float | None) -> float:
+        if sample_weight is not None:
+            return float(sample_weight)
+        if self.swa_weight_mode == "linear":
+            return float(update_idx)
+        if self.swa_weight_mode == "quadratic":
+            return float(update_idx * update_idx)
+        return 1.0
+
+    def _ensure_swa_weight_spans(self, name: str, full_numel: int) -> list[tuple[int, float]]:
+        spans = self._swa_weight_spans.get(name)
+        if not spans or spans[-1][0] != full_numel:
+            init_w = float(self._swa_weight_sums.get(name, 0.0))
+            spans = [(full_numel, init_w)]
+            self._swa_weight_spans[name] = spans
+        return spans
+
+    def _parse_swa_weight_sums(
+        self,
+        raw_ws: Any,
+        *,
+        target_mode: EMAMode,
+        num_updates: int,
+        expected_shadows: dict[str, torch.Tensor],
+    ) -> dict[str, float]:
+        if target_mode != "swa":
+            return {}
+        if raw_ws is None:
+            return {k: float(num_updates) for k in expected_shadows} if num_updates > 0 else {}
+        if not isinstance(raw_ws, dict):
+            raise TypeError(
+                f"EMA swa_weight_sums must be a dict or None, got {type(raw_ws).__name__}"
+            )
+        out: dict[str, float] = {}
+        for k, v in raw_ws.items():
+            if k not in expected_shadows:
+                continue
+            if isinstance(v, bool):
+                raise TypeError(f"EMA swa_weight_sums[{k!r}] must be float, got bool {v!r}")
+            vf = float(v)
+            if not math.isfinite(vf) or vf < 0.0:
+                raise ValueError(f"EMA swa_weight_sums[{k!r}] must be finite and >= 0.0, got {v!r}")
+            if vf > 0.0:
+                out[k] = vf
+        return out
+
+    def _parse_swa_weight_spans(
+        self,
+        raw_sp: Any,
+        *,
+        target_mode: EMAMode,
+        swa_weight_sums: dict[str, float],
+        expected_shadows: dict[str, torch.Tensor],
+    ) -> dict[str, list[tuple[int, float]]]:
+        if target_mode != "swa" or raw_sp is None:
+            return {}
+        if not isinstance(raw_sp, dict):
+            raise TypeError(
+                f"EMA swa_weight_spans must be a dict or None, got {type(raw_sp).__name__}"
+            )
+        out: dict[str, list[tuple[int, float]]] = {}
+        for k, vals in raw_sp.items():
+            if k not in expected_shadows:
+                continue
+            full_numel = int(expected_shadows[k].numel())
+            if full_numel == 0:
+                continue
+            if not isinstance(vals, (list, tuple)) or len(vals) == 0:
+                raise TypeError(
+                    f"EMA swa_weight_spans[{k!r}] must be a non-empty list/tuple of (end_idx, weight)"
+                )
+            parsed: list[tuple[int, float]] = []
+            prev_end = 0
+            for item in vals:
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    raise TypeError(
+                        f"EMA swa_weight_spans[{k!r}] entries must be 2-element (end_idx, weight)"
+                    )
+                end_idx, w = item
+                if isinstance(end_idx, bool) or not isinstance(end_idx, int):
+                    raise TypeError(
+                        f"EMA swa_weight_spans[{k!r}] endpoint must be int, got {end_idx!r}"
+                    )
+                if not (prev_end < end_idx <= full_numel):
+                    raise ValueError(
+                        f"EMA swa_weight_spans[{k!r}] endpoints must be strictly increasing in "
+                        f"(0, {full_numel}], got {end_idx} after {prev_end}"
+                    )
+                if isinstance(w, bool):
+                    raise TypeError(f"EMA swa_weight_spans[{k!r}] weight must be float, got bool")
+                vf = float(w)
+                if not math.isfinite(vf) or vf < 0.0:
+                    raise ValueError(
+                        f"EMA swa_weight_spans[{k!r}] weights must be finite and >= 0.0, got {w!r}"
+                    )
+                parsed.append((end_idx, vf))
+                prev_end = end_idx
+            if prev_end != full_numel:
+                raise ValueError(
+                    f"EMA swa_weight_spans[{k!r}] must end at full_numel={full_numel}, got {prev_end}"
+                )
+            merged = _merge_weight_spans(parsed)
+            out[k] = merged
+            max_w = max(w for _, w in merged)
+            if max_w > 0.0:
+                swa_weight_sums[k] = max_w
+            else:
+                swa_weight_sums.pop(k, None)
         return out
 
     def _rebuild_window_bufs(self, raw_wb: Any = None, window_valid_len: Any = None) -> None:
@@ -880,6 +1062,7 @@ class HostPolyakEMA:
             target_window_size=self.window_size,
             expected_shadows=self._shadows,
         )
+        self._rebuild_window_sums()
 
     def _get_d2h_stream(self, device: torch.device) -> Any:
         mod = get_device_module(device)
@@ -948,6 +1131,7 @@ class HostPolyakEMA:
         is_final_chunk: bool,
         full_shape: tuple[int, ...],
         full_numel: int,
+        sample_weight: float | None = None,
     ) -> None:
         shadow_flat = self._shadows[name].view(-1)
         total_n = int(sample_1d.numel())
@@ -988,14 +1172,49 @@ class HostPolyakEMA:
                     self._window_nonfinite.discard(name)
                     return
             buf = self._window_bufs.setdefault(name, deque(maxlen=self.window_size))
+            evicted = buf.popleft() if len(buf) >= self.window_size else None
             buf.append(snap)
-            acc = torch.zeros_like(shadow_flat)
-            for item in buf:
-                item_flat = item.view(-1)
+            if self.window_size == 1:
+                self._window_sums.pop(name, None)
+                self._window_inc_steps.pop(name, None)
+                shadow_flat.copy_(snap.reshape(-1))
+                return
+            wsum = self._window_sums.get(name)
+            inc = self._window_inc_steps.get(name, 0)
+            need_recompute = (
+                wsum is None
+                or wsum.shape != shadow_flat.shape
+                or wsum.dtype != torch.float32
+                or inc >= self.window_size
+            )
+            if not need_recompute:
+                assert wsum is not None
+                snap_flat = snap.reshape(-1)
+                evicted_flat = evicted.reshape(-1) if evicted is not None else None
                 for start in range(0, full_numel, _MAX_SCRATCH_F32_ELEMS):
                     end = min(start + _MAX_SCRATCH_F32_ELEMS, full_numel)
-                    acc[start:end].add_(self._to_f32_chunk(item_flat[start:end]))
-            shadow_flat.copy_(acc.div_(float(len(buf))))
+                    sl = wsum[start:end]
+                    if evicted_flat is not None:
+                        sl.sub_(self._to_f32_chunk(evicted_flat[start:end]))
+                    sl.add_(self._to_f32_chunk(snap_flat[start:end]))
+                    if not bool(torch.isfinite(sl).all().item()):
+                        need_recompute = True
+                        break
+                if not need_recompute:
+                    self._window_inc_steps[name] = inc + 1
+            if need_recompute:
+                if wsum is None or wsum.shape != shadow_flat.shape or wsum.dtype != torch.float32:
+                    wsum = torch.empty_like(shadow_flat, dtype=torch.float32)
+                    self._window_sums[name] = wsum
+                wsum.zero_()
+                for item in buf:
+                    item_flat = item.reshape(-1)
+                    for start in range(0, full_numel, _MAX_SCRATCH_F32_ELEMS):
+                        end = min(start + _MAX_SCRATCH_F32_ELEMS, full_numel)
+                        wsum[start:end].add_(self._to_f32_chunk(item_flat[start:end]))
+                self._window_inc_steps[name] = 0
+            assert wsum is not None
+            torch.div(wsum, float(len(buf)), out=shadow_flat)
             return
 
         step_elems = _MAX_SCRATCH_F32_ELEMS
@@ -1018,33 +1237,49 @@ class HostPolyakEMA:
                 else:
                     s_sl.mul_(d).add_(x_sl, alpha=one_m_d)
         else:  # swa
-            if update_idx <= 1:
-                for start in range(0, total_n, step_elems):
-                    end = min(start + step_elems, total_n)
-                    x_sl = self._to_f32_chunk(sample_1d[start:end])
-                    if not bool(torch.isfinite(x_sl).all().item()):
-                        warnings.warn(
-                            f"HostPolyakEMA skipped non-finite chunk for {name!r} at update={update_idx}.",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
-                        continue
-                    s_sl = shadow_flat[elem_offset + start : elem_offset + end]
-                    s_sl.copy_(x_sl)
-            else:
-                alpha = 1.0 / float(update_idx)
-                for start in range(0, total_n, step_elems):
-                    end = min(start + step_elems, total_n)
-                    x_sl = self._to_f32_chunk(sample_1d[start:end])
-                    if not bool(torch.isfinite(x_sl).all().item()):
-                        warnings.warn(
-                            f"HostPolyakEMA skipped non-finite chunk for {name!r} at update={update_idx}.",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
-                        continue
-                    s_sl = shadow_flat[elem_offset + start : elem_offset + end]
-                    s_sl.add_(x_sl - s_sl, alpha=alpha)
+            eff_w = self._swa_effective_weight(update_idx, sample_weight)
+            spans = self._ensure_swa_weight_spans(name, full_numel)
+            for _end_idx, cw_v in spans:
+                if not math.isfinite(cw_v + eff_w):
+                    raise OverflowError(
+                        f"HostPolyakEMA SWA weight sum overflowed for {name!r}: "
+                        f"prev={cw_v!r} + weight={eff_w!r}"
+                    )
+            for start in range(0, total_n, step_elems):
+                end = min(start + step_elems, total_n)
+                abs_pos, abs_end = elem_offset + start, elem_offset + end
+                x_sl = self._to_f32_chunk(sample_1d[start:end])
+                if not bool(torch.isfinite(x_sl).all().item()):
+                    warnings.warn(
+                        f"HostPolyakEMA skipped non-finite chunk for {name!r} at update={update_idx}.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
+                new_spans: list[tuple[int, float]] = []
+                seg_start = 0
+                for span_end, prev_cw in spans:
+                    if span_end <= abs_pos or seg_start >= abs_end:
+                        new_spans.append((span_end, prev_cw))
+                    else:
+                        if seg_start < abs_pos:
+                            new_spans.append((abs_pos, prev_cw))
+                        ov_s, ov_e = max(seg_start, abs_pos), min(span_end, abs_end)
+                        x_seg = x_sl[ov_s - abs_pos : ov_e - abs_pos]
+                        s_seg = shadow_flat[ov_s:ov_e]
+                        new_cw = prev_cw + eff_w
+                        if prev_cw <= 0.0:
+                            s_seg.copy_(x_seg)
+                        else:
+                            s_seg.add_(x_seg - s_seg, alpha=eff_w / new_cw)
+                        new_spans.append((ov_e, new_cw))
+                        if ov_e < span_end:
+                            new_spans.append((span_end, prev_cw))
+                    seg_start = span_end
+                spans = _merge_weight_spans(new_spans)
+                self._swa_weight_spans[name] = spans
+            if is_final_chunk:
+                self._swa_weight_sums[name] = max((w for _, w in spans), default=0.0)
 
     def _process_packed_slab_cpu(
         self,
@@ -1054,6 +1289,7 @@ class HostPolyakEMA:
         step_count: int | None = None,
         ev_read: Any | None = None,
         slot_idx: int | None = None,
+        sample_weight: float | None = None,
     ) -> None:
         try:
             if ev_read is not None:
@@ -1068,6 +1304,7 @@ class HostPolyakEMA:
                     is_final_chunk=is_final,
                     full_shape=full_shape,
                     full_numel=full_numel,
+                    sample_weight=sample_weight,
                 )
         finally:
             if slot_idx is not None:
@@ -1081,6 +1318,7 @@ class HostPolyakEMA:
         step_count: int | None = None,
         ev_read: Any | None = None,
         slot_idx: int | None = None,
+        sample_weight: float | None = None,
     ) -> None:
         if not entries:
             if slot_idx is not None:
@@ -1094,6 +1332,7 @@ class HostPolyakEMA:
                 step_count=step_count,
                 ev_read=ev_read,
                 slot_idx=slot_idx,
+                sample_weight=sample_weight,
             )
             with self._lock:
                 self._pending_futures.append(fut)
@@ -1104,15 +1343,18 @@ class HostPolyakEMA:
                 step_count=step_count,
                 ev_read=ev_read,
                 slot_idx=slot_idx,
+                sample_weight=sample_weight,
             )
 
-    def update(self, step: int | None = None) -> bool:
+    def update(self, step: int | None = None, *, weight: float | None = None) -> bool:
         """Sample live parameters into host FP32 shadow state with 0 B GPU VRAM allocation.
 
         Args:
             step: Optional **1-based** training step counter (`step=1` is the first step,
                 matching HF/PyTorch `global_step`). Repeated identical `step` values are
                 deduplicated and return `False`. Raises `ValueError` if `step < 1`.
+            weight: Optional positive finite sample weight for `mode='swa'`. Validated
+                before mutating any counters or state.
 
         Returns `True` if an update ran on this call, or `False` if skipped.
         """
@@ -1120,6 +1362,22 @@ class HostPolyakEMA:
             raise RuntimeError("HostPolyakEMA.update() called after close().")
         if self._swapped_depth > 0:
             raise RuntimeError("HostPolyakEMA.update() cannot be called inside swap_for_eval().")
+        if weight is not None:
+            if isinstance(weight, bool):
+                raise TypeError(
+                    f"HostPolyakEMA.update(weight=...) must be a positive finite float, got bool {weight!r}"
+                )
+            if self.mode != "swa":
+                raise ValueError(
+                    f"HostPolyakEMA.update(weight=...) is supported only in mode='swa', got mode={self.mode!r}"
+                )
+            w_f = float(weight)
+            if not math.isfinite(w_f) or w_f <= 0.0:
+                raise ValueError(
+                    f"HostPolyakEMA.update(weight=...) must be finite and > 0.0, got {weight!r}"
+                )
+        else:
+            w_f = None
         self._drain_completed_futures()
 
         if step is not None:
@@ -1130,10 +1388,28 @@ class HostPolyakEMA:
                 )
             if self._last_step > 0 and s_i == self._last_step:
                 return False
-            self._last_step = s_i
-            self.call_count = s_i
+            next_call = s_i
         else:
-            self.call_count += 1
+            next_call = self.call_count + 1
+        if self.mode == "swa" and (next_call % self.update_every) == 0:
+            chk_w = self._swa_effective_weight(self.num_updates + 1, w_f)
+            for pname in self._shadows:
+                sp = self._swa_weight_spans.get(pname)
+                max_w = (
+                    max((w for _, w in sp), default=0.0)
+                    if sp
+                    else float(self._swa_weight_sums.get(pname, 0.0))
+                )
+                if not math.isfinite(max_w + chk_w):
+                    raise OverflowError(
+                        f"HostPolyakEMA SWA weight sum overflowed for {pname!r}: "
+                        f"prev={max_w!r} + weight={chk_w!r}"
+                    )
+        if step is not None:
+            self._last_step = next_call
+            self.call_count = next_call
+        else:
+            self.call_count = next_call
         if (self.call_count % self.update_every) != 0:
             return False
 
@@ -1158,7 +1434,9 @@ class HostPolyakEMA:
                     cpu_entries.append((name, 0, src, True, tuple(p_loc.shape), int(p_loc.numel())))
 
             if cpu_entries:
-                self._dispatch_slab(cpu_entries, update_idx=u_idx, step_count=step_snap)
+                self._dispatch_slab(
+                    cpu_entries, update_idx=u_idx, step_count=step_snap, sample_weight=w_f
+                )
 
             if acc_items and self._staging_slabs:
                 by_dev: dict[torch.device, list[tuple[str, torch.Tensor]]] = {}
@@ -1203,6 +1481,7 @@ class HostPolyakEMA:
                             step_count=step_snap,
                             ev_read=ev,
                             slot_idx=handed_slot,
+                            sample_weight=w_f,
                         )
                         slab_entries = []
                         cursor_b = 0
@@ -1256,6 +1535,7 @@ class HostPolyakEMA:
                                 step_count=step_snap,
                                 ev_read=ev,
                                 slot_idx=handed_slot,
+                                sample_weight=w_f,
                             )
                         elif slot_held is not None:
                             self._slot_free[slot_held].set()
@@ -1392,6 +1672,11 @@ class HostPolyakEMA:
             "power": self.power,
             "min_decay": self.min_decay,
             "update_after_step": self.update_after_step,
+            "swa_weight_mode": self.swa_weight_mode,
+            "swa_weight_sums": {k: float(v) for k, v in self._swa_weight_sums.items()},
+            "swa_weight_spans": {
+                k: [[int(e), float(w)] for e, w in sp] for k, sp in self._swa_weight_spans.items()
+            },
             "shadows": {k: v.detach().cpu().clone() for k, v in self._shadows.items()},
             "window_bufs": {
                 k: [item.detach().cpu().clone() for item in dq]
@@ -1421,6 +1706,7 @@ class HostPolyakEMA:
             power,
             min_decay,
             update_after_step,
+            swa_weight_mode,
         ) = _validate_hparams(
             mode=in_mode,
             decay=state_dict.get("decay", self.decay),
@@ -1434,6 +1720,7 @@ class HostPolyakEMA:
             power=state_dict.get("power", 0.75),
             min_decay=state_dict.get("min_decay", 0.0),
             update_after_step=state_dict.get("update_after_step", 0),
+            swa_weight_mode=state_dict.get("swa_weight_mode", "uniform"),
         )
         incoming = state_dict["shadows"]
         if set(incoming.keys()) != set(self._shadows.keys()):
@@ -1457,6 +1744,19 @@ class HostPolyakEMA:
             target_window_size=window_size,
             expected_shadows=staged_shadows,
         )
+        new_num_updates = int(state_dict.get("num_updates", 0))
+        rebuilt_swa_ws = self._parse_swa_weight_sums(
+            state_dict.get("swa_weight_sums"),
+            target_mode=mode,
+            num_updates=new_num_updates,
+            expected_shadows=staged_shadows,
+        )
+        rebuilt_swa_sp = self._parse_swa_weight_spans(
+            state_dict.get("swa_weight_spans"),
+            target_mode=mode,
+            swa_weight_sums=rebuilt_swa_ws,
+            expected_shadows=staged_shadows,
+        )
         for name, loc in staged_shadows.items():
             self._shadows[name].copy_(loc)
         self.mode = mode
@@ -1471,7 +1771,8 @@ class HostPolyakEMA:
         self.power = power
         self.min_decay = min_decay
         self.update_after_step = update_after_step
-        self.num_updates = int(state_dict.get("num_updates", 0))
+        self.swa_weight_mode = swa_weight_mode
+        self.num_updates = new_num_updates
         self.call_count = int(state_dict.get("call_count", 0))
         self._last_step = int(state_dict.get("last_step", 0))
         if "restore_row_rms" in state_dict:
@@ -1479,6 +1780,9 @@ class HostPolyakEMA:
         self._window_partials.clear()
         self._window_nonfinite.clear()
         self._window_bufs = rebuilt_wb
+        self._rebuild_window_sums()
+        self._swa_weight_sums = rebuilt_swa_ws
+        self._swa_weight_spans = rebuilt_swa_sp
 
     def as_dcp_stateful(self) -> _HostEMADCPStateful:
         """Return a TorchTitan-style DCP `Stateful` adapter with CPU-mirror `DTensor` wrapping."""
@@ -1486,6 +1790,7 @@ class HostPolyakEMA:
 
     def report_memory_bytes(self) -> dict[str, int]:
         """Report persistent and staging byte usage (`gpu_persistent_bytes` is strictly `0`)."""
+        self.wait()
         shadow_bytes = sum(t.numel() * t.element_size() for t in self._shadows.values())
         staging_bytes = sum(s.numel() * s.element_size() for s in self._staging_slabs)
         scratch_bytes = (
@@ -1495,7 +1800,7 @@ class HostPolyakEMA:
         )
         window_bytes = sum(
             item.numel() * item.element_size() for dq in self._window_bufs.values() for item in dq
-        )
+        ) + sum(t.numel() * t.element_size() for t in self._window_sums.values())
         return {
             "gpu_persistent_bytes": 0,
             "gpu_scratch_bytes": 0,
@@ -1556,8 +1861,12 @@ class HostPolyakEMA:
             self._params_by_name.clear()
             self._shadows.clear()
             self._window_bufs.clear()
+            self._window_sums.clear()
+            self._window_inc_steps.clear()
             self._window_partials.clear()
             self._window_nonfinite.clear()
+            self._swa_weight_sums.clear()
+            self._swa_weight_spans.clear()
             self._staging_slabs.clear()
             self._cpu_f32_scratch = None
             self._d2h_streams.clear()
@@ -1624,6 +1933,7 @@ class HostEDM2MultiEMA:
                 step_count: int | None = None,
                 ev_read: Any | None = None,
                 slot_idx: int | None = None,
+                sample_weight: float | None = None,
             ) -> None:
                 try:
                     if ev_read is not None:
@@ -1639,6 +1949,7 @@ class HostEDM2MultiEMA:
                                 is_final_chunk=is_final,
                                 full_shape=full_shape,
                                 full_numel=full_numel,
+                                sample_weight=sample_weight,
                             )
                 finally:
                     if slot_idx is not None:

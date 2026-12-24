@@ -54,6 +54,7 @@ from ..kernels.plugin_api import (
 )
 from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
 from ..seed import to_signed_i64
+from .kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
 from .plugin import active_monitor_step, record_optimizer_step_stats
 from .runtime_meta import get_param_name
 from .state_subclass import ZipSRState4Bit, is_zipsr_state_4bit, wrap_local_state_for_dtensor
@@ -118,6 +119,21 @@ def _is_cuda_capturing(dev: torch.device) -> bool:
         except Exception:
             return False
     return False
+
+
+def _active_monitor_buffers(optimizer: Any, dev: torch.device, *, is_cap: bool) -> tuple[int, torch.Tensor | None, torch.Tensor | None]:  # fmt: skip
+    if is_cap or _is_cuda_capturing(dev):
+        return EPILOGUE_NONE, None, None
+    mon = getattr(optimizer, "monitor", None)
+    if mon is None or not getattr(mon, "enabled", True):
+        return EPILOGUE_NONE, None, None
+    ring, counts = getattr(mon, "ring", None), getattr(mon, "counts", None)
+    slot_i = getattr(mon, "_active_slot_int", None)
+    if slot_i is None or not isinstance(ring, torch.Tensor) or not isinstance(counts, torch.Tensor):  # fmt: skip
+        return EPILOGUE_NONE, None, None
+    if ring.device != dev or counts.device != dev:
+        return EPILOGUE_NONE, None, None
+    return EPILOGUE_MONITOR, ring[slot_i], counts[slot_i]
 
 
 def init_kernel_backend_state(optimizer: Any, kernel_backend: str | ZipSRKernelBackend | None) -> None:  # fmt: skip
@@ -530,11 +546,7 @@ def run_moe3d_step(
     mon = getattr(optimizer, "monitor", None)
     mon_on = mon is not None and getattr(mon, "enabled", True)
     active_mask = detect_active_expert_mask(g_local) if (mon_on and optimizer.lazy_expert_step) else None  # fmt: skip
-    mon_row, mon_cnt = None, None
-    if mon is not None and mon_on and not use_cap and mon.device == p_local.device:
-        slot_i = getattr(mon, "_active_slot_int", None)
-        if slot_i is not None:
-            mon_row, mon_cnt = mon.ring[slot_i], mon.counts[slot_i]
+    _, mon_row, mon_cnt = _active_monitor_buffers(optimizer, p_local.device, is_cap=use_cap)
     from ..kernels.triton_moe3d import launch_zipsr_moe3d_step
 
     kkw = _opt_kernel_kw(optimizer)
@@ -730,7 +742,10 @@ def try_launch_triton_single(
         return True
     kkw = _opt_kernel_kw(optimizer)
     m_cb = kkw.pop("m_codebook")
-    extra = dict(step_t=adv.step_dev, is_first_step=False, lr_scale=adv.lr_sc_dev) if adv.use_cap else dict(step_counter=adv.step_int, is_first_step=adv.is_first)  # fmt: skip
+    mon_ep, mon_row, mon_cnt = _active_monitor_buffers(optimizer, p_local.device, is_cap=adv.use_cap)  # fmt: skip
+    extra: dict[str, Any] = dict(step_t=adv.step_dev, is_first_step=False, lr_scale=adv.lr_sc_dev) if adv.use_cap else dict(step_counter=adv.step_int, is_first_step=adv.is_first)  # fmt: skip
+    if mon_ep == EPILOGUE_MONITOR:
+        extra.update(epilogue=mon_ep, monitor_row=mon_row, monitor_cnt=mon_cnt)
     launch_single_fn(
         p_local, g_local, m_q, m_scale, v_q, v_scale, kahan, lr=lr, beta1=b1, beta2=b2,
         inv_bc1=adv.inv_bc1, bc1=adv.bc1, inv_sqrt_bc2=adv.inv_sqrt_bc2, eps=eps, weight_decay=wd,
@@ -840,6 +855,8 @@ def flush_mt_buckets(
             bc1 = 1.0 - (first["b1"] ** first["step_next"])
             inv_bc1 = 1.0 / max(bc1, 1e-30)
             inv_sqrt_bc2 = 1.0 / (max(1.0 - (first["b2"] ** first["step_next"]), 1e-30) ** 0.5)
+        mon_ep, mon_row, mon_cnt = _active_monitor_buffers(optimizer, dev, is_cap=is_cap)
+        mon_kw: dict[str, Any] = {"epilogue": mon_ep, "monitor_row": mon_row, "monitor_cnt": mon_cnt} if mon_ep == EPILOGUE_MONITOR else {}  # fmt: skip
         if len(m_items) == 1:
             bpp_s = optimizer.blocks_per_program if optimizer.blocks_per_program is not None else resolve_backend_profile(dev).blocks_per_program  # fmt: skip
             if is_cap:
@@ -861,7 +878,7 @@ def flush_mt_buckets(
                 weight_decay=first["wd"], base_seed=first["seed_i64"], blocks_per_program=bpp_s,
                 weight_mode=first["eff_mode"], use_cautious=first["use_cautious"],
                 m_stochastic=optimizer.m_nf4_sr, m_codebook=m_cb, maxnreg=optimizer.triton_maxnreg,
-                waves_per_eu=optimizer.triton_waves_per_eu, **kkw, **cap_kw,
+                waves_per_eu=optimizer.triton_waves_per_eu, **kkw, **cap_kw, **mon_kw,
             )  # fmt: skip
             record_optimizer_step_stats(optimizer.monitor, step=active_monitor_step(optimizer), st=first.get("st"))  # fmt: skip
             continue
@@ -876,7 +893,7 @@ def flush_mt_buckets(
                 is_first_step=first["is_first"], weight_mode=first["eff_mode"],
                 use_cautious=first["use_cautious"], m_stochastic=optimizer.m_nf4_sr,
                 m_codebook=m_cb, maxnreg=optimizer.triton_maxnreg,
-                waves_per_eu=optimizer.triton_waves_per_eu, capturable=is_cap, **kkw,
+                waves_per_eu=optimizer.triton_waves_per_eu, capturable=is_cap, **kkw, **mon_kw,
             )  # fmt: skip
         finally:
             for entry in bucket["entries"]:
