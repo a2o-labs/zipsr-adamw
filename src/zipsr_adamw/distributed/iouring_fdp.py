@@ -114,6 +114,66 @@ def get_system_page_alignment() -> int:
         return ODIRECT_ALIGNMENT_BYTES
 
 
+def validate_io_alignment(align: int) -> int:
+    """Validate an explicit IO alignment is a power-of-2 integer >= 4096 bytes."""
+    if isinstance(align, bool) or not isinstance(align, int):
+        raise ValueError(f"io_align must be a power-of-2 int >= 4096, got {align!r}")
+    if align < ODIRECT_ALIGNMENT_BYTES or (align & (align - 1)) != 0:
+        raise ValueError(f"io_align must be a power-of-2 int >= 4096, got {align!r}")
+    return int(align)
+
+
+def probe_device_io_alignment(
+    path: str | os.PathLike[Any],
+    *,
+    _sysfs_root: str | os.PathLike[Any] = "/sys/dev/block",
+    _system: str | None = None,
+) -> int:
+    """Probe block device physical IO alignment via sysfs, clamped to a power of 2 in [4096, 65536]."""
+    page_align = get_system_page_alignment()
+    sys_name = platform.system() if _system is None else str(_system)
+    if sys_name != "Linux":
+        return page_align
+    try:
+        cur = Path(os.fspath(path)).resolve(strict=False)
+        existing: Path | None = None
+        for cand in (cur, *cur.parents):
+            if cand.exists():
+                existing = cand
+                break
+        if existing is None:
+            return page_align
+        st = os.stat(existing)
+        major, minor = os.major(st.st_dev), os.minor(st.st_dev)
+        dev_dir = Path(_sysfs_root) / f"{major}:{minor}"
+        q_dir = dev_dir / "queue"
+        if not q_dir.is_dir():
+            parent_q = dev_dir.resolve().parent / "queue"
+            if parent_q.is_dir():
+                q_dir = parent_q
+            else:
+                return page_align
+        vals: list[int] = []
+        for fname in ("optimal_io_size", "physical_block_size"):
+            p = q_dir / fname
+            if not p.is_file():
+                continue
+            try:
+                v = int(p.read_text(encoding="utf-8").strip())
+                if v > 0:
+                    vals.append(v)
+            except (OSError, ValueError):
+                continue
+        if not vals:
+            return page_align
+        raw = max(max(vals), page_align)
+        clamped = min(65536, max(ODIRECT_ALIGNMENT_BYTES, raw))
+        p2 = 1 << (clamped - 1).bit_length()
+        return min(65536, max(ODIRECT_ALIGNMENT_BYTES, p2))
+    except (OSError, ValueError, RuntimeError):
+        return page_align
+
+
 _O_DIRECT: int | None = resolve_odirect_flag()
 
 
@@ -227,30 +287,37 @@ def is_page_aligned(
 
 
 class AlignedBuffer:
-    """Page-aligned (`max(4096, SC_PAGESIZE)`) anonymous `mmap` scratch buffer."""
+    """Page- and IU-aligned anonymous `mmap` scratch buffer."""
 
     def __init__(self, size: int, *, align: int | None = None) -> None:
         if size <= 0:
             raise ValueError(f"AlignedBuffer size must be > 0, got {size}")
+        page_align = get_system_page_alignment()
         self.alignment: int = (
-            get_system_page_alignment()
-            if align is None
-            else max(ODIRECT_ALIGNMENT_BYTES, int(align))
+            page_align if align is None else max(page_align, validate_io_alignment(align))
         )
         self.size: int = align_up(size, self.alignment)
+        self._base_offset: int = 0
+        alloc_size = self.size + self.alignment if self.alignment > page_align else self.size
         self._mm: mmap.mmap | None = mmap.mmap(
             -1,
-            self.size,
+            alloc_size,
             prot=mmap.PROT_READ | mmap.PROT_WRITE,
             flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
         )
+        if self.alignment > page_align:
+            tmp = (ctypes.c_char * 1).from_buffer(self._mm)
+            base_addr = ctypes.addressof(tmp)
+            del tmp
+            self._base_offset = (-base_addr) % self.alignment
         arr_t = ctypes.c_char * self.size
-        self._view: Any = arr_t.from_buffer(self._mm)
+        self._view: Any = arr_t.from_buffer(self._mm, self._base_offset)
         self.addr: int = ctypes.addressof(self._view)
         self._closed: bool = False
 
     @property
     def mm(self) -> mmap.mmap:
+        """Return the unshifted raw backing mmap (use write_bytes/read_bytes/memoryview for aligned offsets)."""
         if self._mm is None or self._closed:
             raise RuntimeError("AlignedBuffer is closed.")
         return self._mm
@@ -259,21 +326,24 @@ class AlignedBuffer:
         n = len(data)
         if dst_offset < 0 or dst_offset + n > self.size:
             raise ValueError(f"write_bytes out of bounds: off={dst_offset} len={n} cap={self.size}")
-        self.mm[dst_offset : dst_offset + n] = data
+        off = self._base_offset + dst_offset
+        self.mm[off : off + n] = data
         return n
 
     def zero_range(self, start: int, end: int) -> None:
         if start < 0 or end > self.size or start > end:
             raise ValueError(f"zero_range out of bounds: [{start}, {end}) cap={self.size}")
         if end > start:
-            self.mm[start:end] = b"\x00" * (end - start)
+            base = self._base_offset
+            self.mm[base + start : base + end] = b"\x00" * (end - start)
 
     def read_bytes(self, src_offset: int, nbytes: int) -> bytes:
         if src_offset < 0 or src_offset + nbytes > self.size:
             raise ValueError(
                 f"read_bytes out of bounds: off={src_offset} len={nbytes} cap={self.size}"
             )
-        return bytes(self.mm[src_offset : src_offset + nbytes])
+        off = self._base_offset + src_offset
+        return bytes(self.mm[off : off + nbytes])
 
     def memoryview(self) -> memoryview:
         if self._closed or self._mm is None:
@@ -943,6 +1013,7 @@ class IoUringRing:
         *,
         stats: IOStats | None = None,
         require_aligned_resubmit: bool = False,
+        align: int = ODIRECT_ALIGNMENT_BYTES,
     ) -> list[int]:
         """Submit `(opcode, fd, file_offset, buf_addr, length, write_stream)` and reap all CQEs."""
         if self._closed:
@@ -987,7 +1058,9 @@ class IoUringRing:
                     raise OSError(errno.EIO, f"io_uring unexpected 0-byte transfer (len={length})")
                 if res < length:
                     nxt_off, nxt_addr, nxt_len = off + res, addr + res, length - res
-                    if require_aligned_resubmit and not is_page_aligned(nxt_addr, nxt_len, nxt_off):
+                    if require_aligned_resubmit and not is_page_aligned(
+                        nxt_addr, nxt_len, nxt_off, align
+                    ):
                         if stats is not None:
                             stats.cqe_errors += 1
                         raise OSError(
@@ -1241,19 +1314,20 @@ def write_aligned_buffer(
     use_odirect: bool,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     stats: IOStats | None = None,
+    io_align: int | None = None,
 ) -> int:
     """Write `nbytes` from aligned `buf` starting at `file_offset` via io_uring or pwrite."""
     if nbytes < 0 or nbytes > buf.size:
         raise ValueError(f"write_aligned_buffer out of bounds: nbytes={nbytes} cap={buf.size}")
+    eff_align = ODIRECT_ALIGNMENT_BYTES if io_align is None else validate_io_alignment(io_align)
     if nbytes == 0:
         return 0
-    io_align = ODIRECT_ALIGNMENT_BYTES
-    if use_odirect and not is_page_aligned(buf.addr, nbytes, file_offset, io_align):
+    if use_odirect and not is_page_aligned(buf.addr, nbytes, file_offset, eff_align):
         raise ValueError(
-            f"O_DIRECT write requires {io_align}B alignment: "
+            f"O_DIRECT write requires {eff_align}B alignment: "
             f"addr={buf.addr:#x} len={nbytes} off={file_offset}"
         )
-    eff_chunk = max(io_align, align_up(chunk_bytes, io_align))
+    eff_chunk = max(eff_align, align_up(chunk_bytes, eff_align))
     ws_id = int(stream_class)
     if ring is not None and use_odirect:
         ops: list[tuple[int, int, int, int, int, int]] = []
@@ -1264,7 +1338,9 @@ def write_aligned_buffer(
             pos += sz
         if stats is not None:
             stats.bytes_submitted += nbytes
-        written = sum(ring.submit_batch_rw(ops, stats=stats, require_aligned_resubmit=True))
+        written = sum(
+            ring.submit_batch_rw(ops, stats=stats, require_aligned_resubmit=True, align=eff_align)
+        )
         if stats is not None:
             stats.bytes_written_aligned += written
             stats.add_stream_bytes(stream_class, written)
@@ -1298,19 +1374,20 @@ def read_aligned_buffer(
     use_odirect: bool,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     stats: IOStats | None = None,
+    io_align: int | None = None,
 ) -> int:
     """Read `nbytes` into aligned `buf` starting at `file_offset` via io_uring or pread."""
     if nbytes < 0 or nbytes > buf.size:
         raise ValueError(f"read_aligned_buffer out of bounds: nbytes={nbytes} cap={buf.size}")
+    eff_align = ODIRECT_ALIGNMENT_BYTES if io_align is None else validate_io_alignment(io_align)
     if nbytes == 0:
         return 0
-    io_align = ODIRECT_ALIGNMENT_BYTES
-    if use_odirect and not is_page_aligned(buf.addr, nbytes, file_offset, io_align):
+    if use_odirect and not is_page_aligned(buf.addr, nbytes, file_offset, eff_align):
         raise ValueError(
-            f"O_DIRECT read requires {io_align}B alignment: "
+            f"O_DIRECT read requires {eff_align}B alignment: "
             f"addr={buf.addr:#x} len={nbytes} off={file_offset}"
         )
-    eff_chunk = max(io_align, align_up(chunk_bytes, io_align))
+    eff_chunk = max(eff_align, align_up(chunk_bytes, eff_align))
     if ring is not None and use_odirect:
         ops: list[tuple[int, int, int, int, int, int]] = []
         pos = 0
@@ -1320,7 +1397,9 @@ def read_aligned_buffer(
             pos += sz
         if stats is not None:
             stats.bytes_submitted += nbytes
-        return sum(ring.submit_batch_rw(ops, stats=stats, require_aligned_resubmit=True))
+        return sum(
+            ring.submit_batch_rw(ops, stats=stats, require_aligned_resubmit=True, align=eff_align)
+        )
 
     pos = 0
     preadv = getattr(os, "preadv", None)
@@ -1335,20 +1414,19 @@ def read_aligned_buffer(
                 pos += nread
                 if stats is not None:
                     stats.bytes_submitted += nread
-                if use_odirect and pos < nbytes and (pos % io_align != 0):
+                if use_odirect and pos < nbytes and (pos % eff_align != 0):
                     raise OSError(
                         errno.EINVAL,
                         f"unaligned O_DIRECT short preadv (nread={nread}, pos={pos}, off={file_offset})",
                     )
         return pos
 
-    mm = buf.mm
     while pos < nbytes:
         sz = min(eff_chunk, nbytes - pos)
         chunk = os.pread(fd, sz, file_offset + pos)
         if not chunk:
             raise OSError(errno.EIO, f"unexpected EOF at off={file_offset + pos}")
-        mm[pos : pos + len(chunk)] = chunk
+        buf.write_bytes(pos, chunk)
         pos += len(chunk)
         if stats is not None:
             stats.bytes_submitted += len(chunk)
@@ -1398,8 +1476,10 @@ __all__ = [
     "is_page_aligned",
     "open_io_uring_ring",
     "open_stream_file",
+    "probe_device_io_alignment",
     "probe_iouring_fdp_capabilities",
     "read_aligned_buffer",
     "resolve_odirect_flag",
+    "validate_io_alignment",
     "write_aligned_buffer",
 ]

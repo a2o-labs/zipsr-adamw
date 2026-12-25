@@ -27,6 +27,7 @@ class StepContext:
     step: int
     loss: float | None = None
     has_nonfinite: bool = False
+    skip_step: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

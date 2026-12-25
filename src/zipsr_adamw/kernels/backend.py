@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 import torch
@@ -139,7 +140,25 @@ _ALLOWED_PARAM_DTYPES = (torch.bfloat16, torch.float32)
 _ALLOWED_GRAD_DTYPES = (torch.bfloat16, torch.float32)
 _WARNED_MAXNREG_DEVICES: set[str] = set()
 _L1_TABLE_CACHE: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor]] = {}
-_BACKEND_PROFILE_CACHE: dict[tuple[str, int | None, str | None], BackendProfile] = {}
+_BACKEND_PROFILE_CACHE: dict[
+    tuple[str, int | None, str | None, int | None, int | None, int | None], BackendProfile
+] = {}
+
+
+def _parse_positive_int_env(var_name: str, *, power_of_two: bool = False) -> int | None:
+    raw = os.environ.get(var_name)
+    if raw is None or not raw.strip():
+        return None
+    s = raw.strip()
+    try:
+        val = int(s, 10)
+    except ValueError as exc:
+        raise ValueError(f"{var_name} must be a positive integer, got {raw!r}") from exc
+    if val < 1:
+        raise ValueError(f"{var_name} must be >= 1, got {val}")
+    if power_of_two and (val & (val - 1)) != 0:
+        raise ValueError(f"{var_name} must be a positive power of 2, got {val}")
+    return val
 
 
 @dataclass(frozen=True)
@@ -175,7 +194,13 @@ def _detect_hip_family(device: torch.device) -> str:
 
 
 def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
-    """Resolve and cache hardware-tuned Triton v3 defaults for CUDA/ROCm/XPU/CPU."""
+    """Resolve and cache hardware-tuned Triton v3 defaults for CUDA/ROCm/XPU/CPU.
+
+    Supports optional positive-integer env overrides:
+      - `ZIPSR_TRITON_NUM_WARPS` (positive power of 2)
+      - `ZIPSR_TRITON_NUM_STAGES`
+      - `ZIPSR_TRITON_BPP` (overrides both `blocks_per_program` and `blocks_per_program_mt`)
+    """
     dev = torch.device(device)
     hip_ver = getattr(torch.version, "hip", None)
     eff_idx = (
@@ -183,7 +208,17 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
         if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available())
         else dev.index
     )
-    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None)
+    env_warps = _parse_positive_int_env("ZIPSR_TRITON_NUM_WARPS", power_of_two=True)
+    env_stages = _parse_positive_int_env("ZIPSR_TRITON_NUM_STAGES")
+    env_bpp = _parse_positive_int_env("ZIPSR_TRITON_BPP")
+    key = (
+        dev.type,
+        eff_idx,
+        str(hip_ver) if hip_ver is not None else None,
+        env_warps,
+        env_stages,
+        env_bpp,
+    )
     cached = _BACKEND_PROFILE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -251,6 +286,15 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
             mt_max_numel=-1,
             waves_per_eu=None,
             allow_maxnreg=False,
+        )
+
+    if env_warps is not None or env_stages is not None or env_bpp is not None:
+        prof = replace(
+            prof,
+            num_warps=prof.num_warps if env_warps is None else env_warps,
+            num_stages=prof.num_stages if env_stages is None else env_stages,
+            blocks_per_program=prof.blocks_per_program if env_bpp is None else env_bpp,
+            blocks_per_program_mt=prof.blocks_per_program_mt if env_bpp is None else env_bpp,
         )
 
     _BACKEND_PROFILE_CACHE[key] = prof

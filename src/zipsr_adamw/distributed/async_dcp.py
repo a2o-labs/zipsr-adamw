@@ -63,6 +63,7 @@ _READER_FDP_KEYS: tuple[str, ...] = (
     "prefer_odirect",
     "chunk_bytes",
     "ring_entries",
+    "io_alignment_bytes",
 )
 _WRITER_FDP_KEYS: tuple[str, ...] = (
     "prefer_iouring",
@@ -70,6 +71,7 @@ _WRITER_FDP_KEYS: tuple[str, ...] = (
     "chunk_bytes",
     "staging_buffer_bytes",
     "ring_entries",
+    "io_alignment_bytes",
 )
 
 
@@ -451,6 +453,12 @@ class AsyncZipSRCheckpointAdapter:
                 raise ValueError(
                     f"fdp_kwargs['ring_entries'] must be a positive power-of-2 int, got {re_val!r}"
                 )
+        if "io_alignment_bytes" in fkw:
+            ia_val = fkw["io_alignment_bytes"]
+            if ia_val != "auto":
+                from .iouring_fdp import validate_io_alignment
+
+                validate_io_alignment(ia_val)
         self._fdp_kwargs: dict[str, Any] = fkw
         self.model = model
         self.optimizer = optimizer

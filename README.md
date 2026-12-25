@@ -31,7 +31,13 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 
 > **Typed Config & `profile=` API (`v0.2.8.5`)**: Configure via `5` modality profiles — `llm_pretrain`, `llm_sft`, `vla_continuous`, `rlvr_colocated`, and `moe_sparse` — e.g. `build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4)`, or typed `PrecisionConfig` / `KernelConfig` / `MoEConfig` objects (all legacy kwargs stay supported until `v0.4`). Global PRNG default stays **`Keep-7-Default`** (`philox_rounds=7`; `philox_rounds=5` fails strict avalanche by `+43.02` sigma on `w3` low bits).
 
-> **ROCm / Intel XPU**: On ROCm, keep the Triton wheel bundled with ROCm PyTorch. On Intel XPU (`torch>=2.10+xpu`), install `triton-xpu` from the PyTorch `/whl/xpu` index.
+> **ROCm / Intel XPU**: On ROCm, keep the Triton wheel bundled with ROCm PyTorch (upstream MIOpen BF16 `Conv1d` limitations apply outside ZipSR's optimizer kernels). On Intel XPU (`torch>=2.10+xpu`), install `triton-xpu` from the PyTorch `/whl/xpu` index.
+
+> **Known Boundaries & Opt-In Guards**:
+> - **MXFP8 Width (`D >= 2048`)**: `attach_te_fp8_epilogue` / `attach_torchao_fp8_epilogue` emit one `UserWarning` per `attach_*` call when `mxfp8_*` targets any 2D weight with `min(shape) < 2048` (silence with `warn_small_dim=False`); standalone quantization overhead often exceeds Tensor Core gains below `D=2048`.
+> - **Blackwell B200 Dual-Track**: Verified `sm_100` defaults stay `num_warps=1, num_stages=1`. For sweeping alongside `ZIPSR_KERNEL_BACKEND=sleek`, override via positive-integer env vars `ZIPSR_TRITON_NUM_WARPS` (power of 2), `ZIPSR_TRITON_NUM_STAGES`, and `ZIPSR_TRITON_BPP` (overrides both `blocks_per_program` and `blocks_per_program_mt`).
+> - **Adaptive NVMe FDP IO Alignment**: `ZipSRIOUringFDPStorageWriter` / `Reader` accept `io_alignment_bytes` (`4096` default, `16384` / `32768` IU, or `"auto"` sysfs probe) and persist it in pure-JSON `.metadata` so readers auto-match writers (without downgrading `"auto"` below the local device alignment).
+> - **NaN/Inf Circuit Breaker**: Eager (non-capturable) `ZipSRAdamW.step()` training (not `step_in_backward`) can attach `NonFiniteGradGuard` via `zipsr_adamw.runtime.attach_nonfinite_grad_guard(optimizer, zero_poisoned_grads=False, max_consecutive_skips=None)` to skip updates with zero weight/state/step mutation on non-finite grads or scalar loss.
 
 ## Benchmarks
 

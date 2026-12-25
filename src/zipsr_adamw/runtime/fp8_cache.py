@@ -61,6 +61,23 @@ _PRECOMPUTED_FP8_CLS_CACHE: dict[type[Any], type[Any]] = {}
 _TE_SUPPORTED_MODES: tuple[str, ...] = ("mxfp8_ue8m0_rowwise", "mxfp8_ue8m0_dual")
 _WARNED_TE_REASONS: set[str] = set()
 _TE_WEIGHT_INDEX_RE = re.compile(r"^weight(\d+)$")
+_MXFP8_SMALL_DIM_THRESHOLD: int = 2048
+
+
+def _maybe_warn_small_mxfp8_dim(
+    mode: str, shapes: list[tuple[int, ...]], *, warn_small_dim: bool
+) -> None:
+    if not warn_small_dim or not mode.startswith("mxfp8"):
+        return
+    small = [sh for sh in shapes if len(sh) == 2 and min(sh) < _MXFP8_SMALL_DIM_THRESHOLD]
+    if small:
+        warnings.warn(
+            f"MXFP8 epilogue ({mode!r}) attached to 2D weight(s) with min(shape) < "
+            f"{_MXFP8_SMALL_DIM_THRESHOLD} (first={small[0]}); standalone quantization overhead "
+            f"often exceeds Tensor Core speedup below D=2048 (pass warn_small_dim=False to silence).",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _warn_te_once(reason: str, msg: str) -> None:
@@ -666,6 +683,7 @@ def attach_torchao_fp8_epilogue(
     scale_is_inv: bool = False,
     module_predicate: Callable[[nn.Module], bool] | None = None,
     allow_shadow_cache: bool = False,
+    warn_small_dim: bool = True,
 ) -> FP8EpilogueHandle:
     """Attach zero-fork `torchao` FP8/MXFP8 epilogue cache targets to matching linear layers.
 
@@ -718,6 +736,12 @@ def attach_torchao_fp8_epilogue(
             )
         validate_fp8_epilogue_shape(mode, tuple(int(d) for d in w_loc.shape))
         matched.append((mod, w, w_loc, is_ao_dyn))
+
+    _maybe_warn_small_mxfp8_dim(
+        mode,
+        [tuple(int(d) for d in w_loc.shape) for _, _, w_loc, _ in matched],
+        warn_small_dim=warn_small_dim,
+    )
 
     if any(not is_ao_dyn for _, _, _, is_ao_dyn in matched) and allow_shadow_cache:
         warnings.warn(
@@ -1014,6 +1038,7 @@ def attach_te_fp8_epilogue(
     module_predicate: Callable[[nn.Module], bool] | None = None,
     unswizzle_te_scales: bool = False,
     swizzle_te_scales: bool = False,
+    warn_small_dim: bool = True,
 ) -> FP8EpilogueHandle:
     """Attach warmup-aware zero-fork `TransformerEngine` MXFP8 workspace cache hooks.
 
@@ -1052,6 +1077,16 @@ def attach_te_fp8_epilogue(
             mod_entries.append((param_attr, ws_key, w))
         if mod_entries:
             matched.append((mod, mod_entries))
+
+    _maybe_warn_small_mxfp8_dim(
+        mode,
+        [
+            tuple(int(d) for d in unwrap_local(w).shape)
+            for _, entries in matched
+            for _, _, w in entries
+        ],
+        warn_small_dim=warn_small_dim,
+    )
 
     reg = _bind_optimizer_fp8_registry(optimizer)
     targets: list[FP8EpilogueTarget] = []

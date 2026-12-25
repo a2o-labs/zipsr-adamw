@@ -28,9 +28,10 @@ import json
 import math
 import os
 import uuid
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.distributed as dist
@@ -69,14 +70,22 @@ from .iouring_fdp import (
     get_system_page_alignment,
     open_io_uring_ring,
     open_stream_file,
+    probe_device_io_alignment,
     probe_iouring_fdp_capabilities,
     read_aligned_buffer,
+    validate_io_alignment,
     write_aligned_buffer,
 )
 
 _METADATA_FILE = ".metadata"
 _METADATA_SCHEMA = "zipsr.fdp.dcp.v1"
 _INTRA_SLAB_ALIGN = 16
+
+
+def _resolve_io_alignment(spec: int | Literal["auto"], path: Path) -> int:
+    if spec == "auto":
+        return probe_device_io_alignment(path)
+    return validate_io_alignment(spec)
 
 
 @dataclass(frozen=True)
@@ -175,7 +184,7 @@ def _decode_json_safe(obj: Any, *, field_name: str = "planner_data") -> Any:
     raise ValueError(f"Invalid JSON value in {field_name}: {type(obj).__name__}")
 
 
-def _encode_metadata_json(metadata: Metadata) -> bytes:
+def _encode_metadata_json(metadata: Metadata, *, io_alignment_bytes: int | None = None) -> bytes:
     """Serialize DCP `Metadata` strictly to versioned pure JSON (`zipsr.fdp.dcp.v1`)."""
     sdm_out: dict[str, Any] = {}
     for key, val in metadata.state_dict_metadata.items():
@@ -254,6 +263,11 @@ def _encode_metadata_json(metadata: Metadata) -> bytes:
     doc = {
         "schema": _METADATA_SCHEMA,
         "version": str(metadata.version) if metadata.version is not None else None,
+        "io_alignment_bytes": (
+            ODIRECT_ALIGNMENT_BYTES
+            if io_alignment_bytes is None
+            else validate_io_alignment(io_alignment_bytes)
+        ),
         "state_dict_metadata": sdm_out,
         "planner_data": _encode_json_safe(metadata.planner_data, field_name="planner_data"),
         "storage_data": sd_out,
@@ -262,13 +276,17 @@ def _encode_metadata_json(metadata: Metadata) -> bytes:
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def _decode_metadata_json(raw: bytes, *, root: Path) -> Metadata:
-    """Strictly parse and validate versioned JSON DCP `.metadata` (zero `pickle`)."""
+def _decode_metadata_json_with_alignment(raw: bytes, *, root: Path) -> tuple[Metadata, int | None]:
+    """Strictly parse versioned JSON DCP `.metadata` (zero `pickle`) and its IO alignment."""
     doc = json.loads(raw.decode("utf-8"))
     if not isinstance(doc, dict) or doc.get("schema") != _METADATA_SCHEMA:
         raise ValueError(
             f"Unsupported or corrupt DCP metadata schema: {doc.get('schema') if isinstance(doc, dict) else type(doc).__name__!r}"
         )
+    raw_align = doc.get("io_alignment_bytes")
+    manifest_align: int | None = None
+    if raw_align is not None:
+        manifest_align = validate_io_alignment(raw_align)
     raw_sdm = doc.get("state_dict_metadata")
     if not isinstance(raw_sdm, dict):
         raise ValueError("Invalid state_dict_metadata in JSON metadata")
@@ -387,13 +405,22 @@ def _decode_metadata_json(raw: bytes, *, root: Path) -> Metadata:
         )
     planner_data = _decode_json_safe(doc.get("planner_data"), field_name="planner_data")
     ver = doc.get("version")
-    return Metadata(
-        state_dict_metadata=sdm,
-        planner_data=planner_data,
-        storage_data=storage_data,
-        storage_meta=storage_meta,
-        version=str(ver) if ver is not None else None,
+    return (
+        Metadata(
+            state_dict_metadata=sdm,
+            planner_data=planner_data,
+            storage_data=storage_data,
+            storage_meta=storage_meta,
+            version=str(ver) if ver is not None else None,
+        ),
+        manifest_align,
     )
+
+
+def _decode_metadata_json(raw: bytes, *, root: Path) -> Metadata:
+    """Strictly parse and validate versioned JSON DCP `.metadata` (zero `pickle`)."""
+    meta, _ = _decode_metadata_json_with_alignment(raw, root=root)
+    return meta
 
 
 def classify_dcp_fqn(fqn: str) -> FDPStreamClass:
@@ -471,17 +498,19 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
         staging_buffer_bytes: int = 32 * 1024 * 1024,
         ring_entries: int = 64,
+        io_alignment_bytes: int | Literal["auto"] = 4096,
     ) -> None:
         super().__init__()
         self.path: Path = Path(os.fspath(path))
         self.prefer_iouring = bool(prefer_iouring)
         self.prefer_odirect = bool(prefer_odirect)
-        self.chunk_bytes = max(
-            ODIRECT_ALIGNMENT_BYTES, align_up(chunk_bytes, get_system_page_alignment())
-        )
-        self.staging_buffer_bytes = max(
-            self.chunk_bytes, align_up(staging_buffer_bytes, get_system_page_alignment())
-        )
+        self._io_alignment_spec: int | Literal["auto"] = io_alignment_bytes
+        self._requested_chunk_bytes = int(chunk_bytes)
+        self._requested_staging_bytes = int(staging_buffer_bytes)
+        self.io_alignment_bytes: int = _resolve_io_alignment(io_alignment_bytes, self.path)
+        eff_align = max(get_system_page_alignment(), self.io_alignment_bytes)
+        self.chunk_bytes = max(self.io_alignment_bytes, align_up(chunk_bytes, eff_align))
+        self.staging_buffer_bytes = max(self.chunk_bytes, align_up(staging_buffer_bytes, eff_align))
         self.ring_entries = int(ring_entries)
         self.is_coordinator = True
         self._rank = 0
@@ -500,6 +529,21 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
     def reset(self, checkpoint_id: str | os.PathLike[Any] | None = None) -> None:
         if checkpoint_id is not None:
             self.path = Path(os.fspath(checkpoint_id))
+            if self._io_alignment_spec == "auto":
+                new_align = _resolve_io_alignment(self._io_alignment_spec, self.path)
+                if new_align != self.io_alignment_bytes:
+                    self.io_alignment_bytes = new_align
+                    eff_align = max(get_system_page_alignment(), self.io_alignment_bytes)
+                    self.chunk_bytes = max(
+                        self.io_alignment_bytes, align_up(self._requested_chunk_bytes, eff_align)
+                    )
+                    self.staging_buffer_bytes = max(
+                        self.chunk_bytes, align_up(self._requested_staging_bytes, eff_align)
+                    )
+                    if self._buf is not None:
+                        old_buf = self._buf
+                        self._buf = None
+                        old_buf.close()
         self._gen_id = uuid.uuid4().hex[:12]
         st = self.stats
         st.backend_used = "uninitialized"
@@ -541,7 +585,8 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
             if self.prefer_odirect and not caps.odirect_ok:
                 self.stats.fallback_reasons.append("odirect_unavailable")
         if self._buf is None:
-            self._buf = AlignedBuffer(self.staging_buffer_bytes)
+            buf_align = max(get_system_page_alignment(), self.io_alignment_bytes)
+            self._buf = AlignedBuffer(self.staging_buffer_bytes, align=buf_align)
 
     def prepare_local_plan(self, plan: SavePlan) -> SavePlan:
         return plan
@@ -559,8 +604,8 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
         use_odirect: bool,
         buf: AlignedBuffer,
     ) -> int:
-        # Always zero-pad .zslab extents to 4KB (even on buffered writes) for cross-mode O_DIRECT reads.
-        aligned_len = align_up(nbytes, ODIRECT_ALIGNMENT_BYTES)
+        # Always zero-pad .zslab extents to io_alignment_bytes for cross-mode O_DIRECT reads.
+        aligned_len = align_up(nbytes, self.io_alignment_bytes)
         if aligned_len > nbytes:
             buf.zero_range(nbytes, aligned_len)
         return write_aligned_buffer(
@@ -573,6 +618,7 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
             use_odirect=use_odirect,
             chunk_bytes=self.chunk_bytes,
             stats=self.stats,
+            io_align=self.io_alignment_bytes,
         )
 
     def write_data(self, plan: SavePlan, planner: SavePlanner) -> Future[list[WriteResult]]:
@@ -787,7 +833,7 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
         self.path.mkdir(parents=True, exist_ok=True)
         tmp_path = self.path / f"{_METADATA_FILE}.tmp"
         final_path = self.path / _METADATA_FILE
-        blob = _encode_metadata_json(metadata)
+        blob = _encode_metadata_json(metadata, io_alignment_bytes=self.io_alignment_bytes)
         tfd = os.open(str(tmp_path), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             pos = 0
@@ -847,19 +893,54 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
         prefer_odirect: bool = True,
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
         ring_entries: int = 64,
+        io_alignment_bytes: int | Literal["auto"] = 4096,
     ) -> None:
         super().__init__()
         self.path: Path = Path(os.fspath(path))
         self.prefer_iouring = bool(prefer_iouring)
         self.prefer_odirect = bool(prefer_odirect)
-        self.chunk_bytes = max(
-            ODIRECT_ALIGNMENT_BYTES, align_up(chunk_bytes, get_system_page_alignment())
+        self._io_alignment_spec: int | Literal["auto"] = io_alignment_bytes
+        self._requested_chunk_bytes = int(chunk_bytes)
+        self._manifest_io_alignment_bytes: int | None = None
+        self.io_alignment_bytes: int = _resolve_io_alignment(io_alignment_bytes, self.path)
+        self._probed_io_alignment_bytes: int | None = (
+            self.io_alignment_bytes if self._io_alignment_spec == "auto" else None
         )
+        eff_align = max(get_system_page_alignment(), self.io_alignment_bytes)
+        self.chunk_bytes = max(self.io_alignment_bytes, align_up(chunk_bytes, eff_align))
         self.ring_entries = int(ring_entries)
         self._storage_data: dict[MetadataIndex, ZSlabLocator] = {}
         self._ring: IoUringRing | LibUringRing | None = None
         self._closed = False
         self.stats = IOStats()
+
+    def _apply_alignment(self, new_align: int) -> None:
+        self.io_alignment_bytes = validate_io_alignment(new_align)
+        eff_align = max(get_system_page_alignment(), self.io_alignment_bytes)
+        self.chunk_bytes = max(
+            self.io_alignment_bytes, align_up(self._requested_chunk_bytes, eff_align)
+        )
+
+    def _reconcile_manifest_alignment(self, manifest_align: int) -> None:
+        m_align = validate_io_alignment(manifest_align)
+        self._manifest_io_alignment_bytes = m_align
+        if self._io_alignment_spec == "auto":
+            probed = (
+                self._probed_io_alignment_bytes
+                if self._probed_io_alignment_bytes is not None
+                else self.io_alignment_bytes
+            )
+            self._apply_alignment(max(probed, m_align))
+        elif self._io_alignment_spec == ODIRECT_ALIGNMENT_BYTES:
+            if m_align > ODIRECT_ALIGNMENT_BYTES:
+                self._apply_alignment(m_align)
+        elif self.io_alignment_bytes < m_align:
+            warnings.warn(
+                f"ZipSRIOUringFDPStorageReader io_alignment_bytes={self.io_alignment_bytes} is smaller "
+                f"than checkpoint manifest io_alignment_bytes={m_align}; reads may incur sub-IU overhead.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     @classmethod
     def validate_checkpoint_id(cls, checkpoint_id: str | os.PathLike[Any]) -> bool:
@@ -868,6 +949,10 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
     def reset(self, checkpoint_id: str | os.PathLike[Any] | None = None) -> None:
         if checkpoint_id is not None:
             self.path = Path(os.fspath(checkpoint_id))
+        self._manifest_io_alignment_bytes = None
+        resolved = _resolve_io_alignment(self._io_alignment_spec, self.path)
+        self._probed_io_alignment_bytes = resolved if self._io_alignment_spec == "auto" else None
+        self._apply_alignment(resolved)
         self._storage_data = {}
         st = self.stats
         st.backend_used = "uninitialized"
@@ -884,7 +969,12 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
     def read_metadata(self, *args: Any, **kwargs: Any) -> Metadata:
         del args, kwargs
         meta_path = _safe_slab_path(self.path, _METADATA_FILE)
-        return _decode_metadata_json(meta_path.read_bytes(), root=self.path)
+        meta, manifest_align = _decode_metadata_json_with_alignment(
+            meta_path.read_bytes(), root=self.path
+        )
+        if manifest_align is not None:
+            self._reconcile_manifest_alignment(manifest_align)
+        return meta
 
     def set_up_storage_reader(
         self, metadata: Metadata, is_coordinator: bool, *args: Any, **kwargs: Any
@@ -892,6 +982,19 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
         del is_coordinator, args, kwargs
         sd = metadata.storage_data
         self._storage_data = dict(sd) if isinstance(sd, dict) else {}
+        if self._manifest_io_alignment_bytes is None:
+            meta_path = _safe_slab_path(self.path, _METADATA_FILE)
+            if meta_path.is_file():
+                try:
+                    raw_doc = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    raw_doc = None
+                if (
+                    isinstance(raw_doc, dict)
+                    and raw_doc.get("schema") == _METADATA_SCHEMA
+                    and raw_doc.get("io_alignment_bytes") is not None
+                ):
+                    self._reconcile_manifest_alignment(raw_doc["io_alignment_bytes"])
         if self._ring is None and self.prefer_iouring and self.prefer_odirect:
             caps = probe_iouring_fdp_capabilities(self.path, read_only=True)
             if caps.io_uring_setup_ok and caps.odirect_ok:
@@ -939,28 +1042,34 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
             raise OSError(
                 f"Truncated slab {fpath}: need {loc.slab_offset + loc.unpadded_nbytes} > {file_size}"
             )
-        read_start = (loc.slab_offset // ODIRECT_ALIGNMENT_BYTES) * ODIRECT_ALIGNMENT_BYTES
-        read_end = align_up(loc.slab_offset + loc.unpadded_nbytes, ODIRECT_ALIGNMENT_BYTES)
+        read_start = (loc.slab_offset // self.io_alignment_bytes) * self.io_alignment_bytes
+        read_end = align_up(loc.slab_offset + loc.unpadded_nbytes, self.io_alignment_bytes)
         dst_base = int(src_t.data_ptr())
-        # Cross-mode fallback: buffered unpadded tail shorter than read_end -> exact os.pread.
+        # Cross-mode fallback: buffered unpadded tail shorter than read_end -> buffered os.pread
+        # (never call os.pread on an O_DIRECT fd, which fails with EINVAL on Linux).
         if read_end > file_size:
-            rem = loc.unpadded_nbytes
-            src_off = loc.slab_offset
-            dst_off = 0
-            while rem > 0:
-                take = min(buf.size, rem)
-                raw = os.pread(fd, take, src_off)
-                if len(raw) != take:
-                    raise OSError(f"Short buffered read on {fpath}: {len(raw)}/{take}")
-                buf.write_bytes(0, raw)
-                if take > buf.size:
-                    raise ValueError("memmove bound exceeded")
-                ctypes.memmove(dst_base + dst_off, buf.addr, take)
-                src_off += take
-                dst_off += take
-                rem -= take
-            self.stats.bytes_submitted += loc.unpadded_nbytes
-            return src_t
+            tail_fd = os.open(str(fpath), os.O_RDONLY) if used_odirect else fd
+            try:
+                rem = loc.unpadded_nbytes
+                src_off = loc.slab_offset
+                dst_off = 0
+                while rem > 0:
+                    take = min(buf.size, rem)
+                    raw = os.pread(tail_fd, take, src_off)
+                    if len(raw) != take:
+                        raise OSError(f"Short buffered read on {fpath}: {len(raw)}/{take}")
+                    buf.write_bytes(0, raw)
+                    if take > buf.size:
+                        raise ValueError("memmove bound exceeded")
+                    ctypes.memmove(dst_base + dst_off, buf.addr, take)
+                    src_off += take
+                    dst_off += take
+                    rem -= take
+                self.stats.bytes_submitted += loc.unpadded_nbytes
+                return src_t
+            finally:
+                if used_odirect:
+                    os.close(tail_fd)
 
         # Bounded streaming read via reusable AlignedBuffer(chunk_bytes) (no 2x RAM spike).
         win_start = read_start
@@ -976,6 +1085,7 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
                 use_odirect=used_odirect,
                 chunk_bytes=self.chunk_bytes,
                 stats=self.stats,
+                io_align=self.io_alignment_bytes,
             )
             ov_start = max(loc.slab_offset, win_start)
             ov_end = min(data_end, win_start + span)
@@ -1036,7 +1146,8 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
                 )
                 file_size = int(os.fstat(fd).st_size)
                 if buf is None:
-                    buf = AlignedBuffer(self.chunk_bytes)
+                    buf_align = max(get_system_page_alignment(), self.io_alignment_bytes)
+                    buf = AlignedBuffer(self.chunk_bytes, align=buf_align)
                 if used_odirect and self._ring is not None:
                     used_backends.add("io_uring_odirect")
                 elif used_odirect:
@@ -1109,8 +1220,13 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
             pass
 
 
+ZipSRFDPStorageWriter = ZipSRIOUringFDPStorageWriter
+ZipSRFDPStorageReader = ZipSRIOUringFDPStorageReader
+
 __all__ = [
     "ZSlabLocator",
+    "ZipSRFDPStorageReader",
+    "ZipSRFDPStorageWriter",
     "ZipSRIOUringFDPStorageReader",
     "ZipSRIOUringFDPStorageWriter",
     "classify_dcp_fqn",

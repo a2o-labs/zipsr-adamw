@@ -677,9 +677,12 @@ class ZipSRAdamW(Optimizer):
             self._global_step += 1
             step_ctx: StepContext | None = None
             if self._plugins:
-                step_ctx = StepContext(step=self._global_step, loss=float(loss) if isinstance(loss, (int, float)) else None)  # fmt: skip
+                step_ctx = StepContext(step=self._global_step, loss=float(loss) if isinstance(loss, (int, float)) else None, metadata={"raw_loss": loss} if loss is not None else {})  # fmt: skip
                 for _plugin in list(self._plugins.values()):
                     _plugin.on_step_pre(self, step_ctx)
+                    if step_ctx.skip_step:
+                        self._global_step -= 1
+                        return loss
             begin_opt_monitor(self)
             global_idx = 0
             for group in self.param_groups:
