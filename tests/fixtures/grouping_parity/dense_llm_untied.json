@@ -60,7 +60,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -115,7 +115,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -133,7 +133,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -189,7 +189,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -266,7 +266,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -321,7 +321,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -339,7 +339,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -395,7 +395,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -472,7 +472,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -527,7 +527,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -545,7 +545,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,
@@ -601,7 +601,7 @@
     },
     {
       "cast_to_bf16_candidate": false,
-      "cautious_exempt": false,
+      "cautious_exempt": true,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": true,

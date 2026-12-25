@@ -828,7 +828,11 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         self.base_optimizer._mt_cache.clear()
 
     def report_device_vs_host_bytes(self) -> dict[str, int]:
-        """Return exact byte accounting split between device memory and host CPU RAM."""
+        """Return exact byte accounting split between device memory and host CPU RAM.
+
+        `state_device_bytes` includes the temporary DMA staging slab `device_slab_bytes`,
+        whereas `persistent_state_device_bytes` counts only resident GPU optimizer state bytes.
+        """
         param_dev = 0
         param_host = 0
         seen: set[int] = set()
@@ -877,6 +881,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
             "device_slab_bytes": int(dev_slab_bytes),
             "host_slab_bytes": int(host_slab_bytes),
             "state_device_bytes": int(state_dev),
+            "persistent_state_device_bytes": int(state_dev - dev_slab_bytes),
             "state_host_bytes": int(state_host),
             "state_pinned_host_bytes": int(state_pinned),
             "device_total_bytes": int(param_dev + state_dev),

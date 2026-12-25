@@ -443,7 +443,7 @@ def _build_groups_from_named_params(
             )
         )
         is_exempt = (
-            is_emb
+            (is_emb or is_norm)
             or is_conv
             or eff_ssm
             or is_ssm_tier2

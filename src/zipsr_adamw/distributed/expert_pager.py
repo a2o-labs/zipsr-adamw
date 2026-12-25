@@ -453,6 +453,9 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         rep["device_lru_bytes"] = int(lru_dev_bytes)
         rep["param_host_bytes"] = int(rep["param_host_bytes"]) + int(host_wt_bytes)
         rep["state_device_bytes"] = int(rep["state_device_bytes"]) + lru_dev_bytes
+        rep["persistent_state_device_bytes"] = (
+            int(rep["persistent_state_device_bytes"]) + lru_dev_bytes
+        )
         rep["state_pinned_host_bytes"] = int(rep["state_pinned_host_bytes"]) + int(host_wt_pinned)
         rep["device_total_bytes"] = int(rep["param_device_bytes"]) + int(rep["state_device_bytes"])
         rep["host_total_bytes"] = int(rep["param_host_bytes"]) + int(rep["state_host_bytes"])

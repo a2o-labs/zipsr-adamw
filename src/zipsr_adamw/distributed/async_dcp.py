@@ -480,7 +480,7 @@ class AsyncZipSRCheckpointAdapter:
         self._owns_ckpt_pg: bool = False
         if process_group is not None:
             self._ckpt_pg = process_group
-        elif dist.is_available() and dist.is_initialized():
+        elif self.world_size > 1 and dist.is_available() and dist.is_initialized():
             # RT030-13: isolate background DCP collectives from foreground dist.group.WORLD.
             self._ckpt_pg = dist.new_group(backend="gloo")
             self._owns_ckpt_pg = True
@@ -1406,8 +1406,11 @@ class AsyncZipSRCheckpointAdapter:
         # pre-staged stager support, fall back explicitly to our thread-pool dcp.save worker
         # on the isolated checkpoint ProcessGroup (never dist.group.WORLD).
         backend = "dcp_async_save_thread"
-        in_dist = dist.is_available() and dist.is_initialized()
-        if use_dcp_async and not in_dist:
+        dist_ready = dist.is_available() and dist.is_initialized()
+        in_dist = (eff_pg is not None or self.world_size > 1) and dist_ready
+        if not in_dist:
+            eff_pg = None
+        if use_dcp_async and not dist_ready:
             try:
                 stager = _PreStagedAsyncStager(
                     payload,
@@ -1455,6 +1458,7 @@ class AsyncZipSRCheckpointAdapter:
                     storage_writer=writer,
                     planner=planner,
                     process_group=eff_pg,
+                    no_dist=not in_dist,
                 )
             finally:
                 if owns_writer:
@@ -1504,8 +1508,13 @@ class AsyncZipSRCheckpointAdapter:
             owns_reader = True
         else:
             reader = FileSystemReader(str(checkpoint_id))
+        eff_no_dist = bool(
+            no_dist
+            or not (dist.is_available() and dist.is_initialized())
+            or (process_group is None and self._ckpt_pg is None and self.world_size <= 1)
+        )
         eff_pg = (
-            process_group if process_group is not None else (None if no_dist else self._ckpt_pg)
+            None if eff_no_dist else (process_group if process_group is not None else self._ckpt_pg)
         )
         try:
             present_opt: set[str] | None = None
@@ -1542,7 +1551,7 @@ class AsyncZipSRCheckpointAdapter:
                     checkpoint_id=str(checkpoint_id),
                     storage_reader=reader,
                     process_group=eff_pg,
-                    no_dist=no_dist,
+                    no_dist=eff_no_dist,
                 )
             finally:
                 self._load_present_opt_names = None
