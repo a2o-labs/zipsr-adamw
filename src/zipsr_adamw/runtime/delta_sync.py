@@ -23,6 +23,7 @@ Zero hard dependencies on `vllm`, `sglang`, or `zstandard`. Enforces:
 from __future__ import annotations
 
 import math
+import re
 import shutil
 import subprocess
 import threading
@@ -45,29 +46,52 @@ REPACKED_MOE_LAYOUT: str = "repacked_moe"
 SGLANG_SPARSE_IDX_SUFFIX: str = "__zipsr_idx"
 SGLANG_SPARSE_VAL_XOR_SUFFIX: str = "__zipsr_val_xor"
 SGLANG_SPARSE_VAL_OW_SUFFIX: str = "__zipsr_val_ow"
-_ALLOWED_MOE_BACKENDS: frozenset[str] = frozenset({"TRITON", "CHECKPOINT_LAYOUT", "UNFUSED"})
+_ALLOWED_MOE_BACKENDS: frozenset[str] = frozenset(
+    {"TRITON", "BATCHED_TRITON", "CHECKPOINT_LAYOUT", "UNFUSED"}
+)
 _BLOCKED_BACKEND_SUBSTRS: tuple[str, ...] = (
     "CUTEDSL",
     "TRTLLM",
     "CUTLASS",
     "MARLIN",
     "DEEPGEMM",
+    "DEEP_GEMM",
     "FLASHINFER",
     "REPACK",
     "AITER",
     "EPLB",
     "ONLINE_QUANT",
+    "HUMMING",
+    "FLYDSL",
+    "MOONEP",
+    "VLLM_CUTLASS",
+    "ROCM_AITER",
 )
+_BLOCKED_BACKEND_EXACT_TOKENS: frozenset[str] = frozenset({"CPU", "XPU", "OOT", "HPC", "MONE"})
 REPACKED_MOE_BACKENDS: frozenset[str] = frozenset(
     {
         "FLASHINFER_CUTEDSL",
+        "FLASHINFER_MOE_EP_CUTEDSL",
         "FLASHINFER_TRTLLM",
         "FLASHINFER_CUTLASS",
         "CUTLASS_REPACKED",
+        "VLLM_CUTLASS",
         "MARLIN",
         "MARLIN_FP8",
+        "DEEPGEMM",
         "DEEPGEMM_FP8",
+        "DEEP_GEMM",
         "HOPPER_CUTEDSL",
+        "HUMMING",
+        "FLYDSL",
+        "MOONEP",
+        "HPC",
+        "MONE",
+        "ROCM_AITER",
+        "AITER_FLYDSL_MXFP4_BF16",
+        "CPU",
+        "XPU",
+        "OOT",
     }
 )
 _UNSAFE_REPACKED_MOE_BACKENDS: frozenset[str] = frozenset(
@@ -78,6 +102,30 @@ _UNSAFE_REPACKED_MOE_BACKENDS: frozenset[str] = frozenset(
         "AITER",
     }
 )
+
+
+def _norm_moe_backend(val: Any) -> str:
+    """Normalize MoE backend names (strip, upper, collapse spaces/hyphens to underscores)."""
+    if val is None:
+        return ""
+    s = str(val).strip().upper()
+    if not s:
+        return ""
+    return re.sub(r"[\s-]+", "_", s)
+
+
+def _is_blocked_moe_backend(norm: str) -> bool:
+    """Return True if a normalized MoE backend is repacked or unsafe for sparse delta sync."""
+    if not norm:
+        return False
+    return (
+        norm in _UNSAFE_REPACKED_MOE_BACKENDS
+        or norm in REPACKED_MOE_BACKENDS
+        or any(tok in norm for tok in _BLOCKED_BACKEND_SUBSTRS)
+        or bool(set(norm.split("_")) & _BLOCKED_BACKEND_EXACT_TOKENS)
+    )
+
+
 _VALID_DELTA_MODES: frozenset[int] = frozenset({DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16})
 
 
@@ -99,7 +147,7 @@ def compute_layout_signature(
     process_weights_applied: bool = False,
 ) -> dict[str, Any]:
     """Compute a JSON-safe MoE weight-layout signature for sparse delta headers (F1)."""
-    norm_be = None if moe_backend is None else (str(moe_backend).strip().upper() or None)
+    norm_be = _norm_moe_backend(moe_backend) or None
     norm_tag = str(w13_layout_tag).strip() or "canonical_gate_up"
     return {
         "layer_set_hash": _fnv1a64_hex(layer_names),
@@ -124,8 +172,8 @@ def validate_sparse_delta_layout(
     `allow_repack_reload=True`, and rejects `layer_set_hash` / `w13_layout_tag` mismatches.
     Legacy payloads with `header_sig=None` remain accepted when the target backend is safe.
     """
-    tgt_be = "" if target_moe_backend is None else str(target_moe_backend).strip().upper()
-    if tgt_be in _UNSAFE_REPACKED_MOE_BACKENDS and not allow_repack_reload:
+    tgt_be = _norm_moe_backend(target_moe_backend)
+    if _is_blocked_moe_backend(tgt_be) and not allow_repack_reload:
         raise ValueError(
             f"Unsafe repacked MoE backend {tgt_be!r} for sparse delta sync "
             "(NeMo-RL #5846/#5885: ~4.6% silent w13 expert layout corruption risk). "
@@ -138,8 +186,8 @@ def validate_sparse_delta_layout(
             f"Invalid sparse delta layout header_sig type: {type(header_sig).__name__}; expected Mapping or None."
         )
     hdr_be_raw = header_sig.get("moe_backend")
-    hdr_be = "" if hdr_be_raw is None else str(hdr_be_raw).strip().upper()
-    if hdr_be in _UNSAFE_REPACKED_MOE_BACKENDS and not allow_repack_reload:
+    hdr_be = _norm_moe_backend(hdr_be_raw)
+    if _is_blocked_moe_backend(hdr_be) and not allow_repack_reload:
         raise ValueError(
             f"Sparse delta header references unsafe repacked MoE backend {hdr_be!r} "
             "(NeMo-RL #5846/#5885: ~4.6% silent w13 expert layout corruption risk). "
@@ -223,10 +271,9 @@ def check_sparse_plannable(
     """Fail-closed vLLM/SGLang `SparsePlan` layout guard matching `formal/AsyncDeltaSync.tla`."""
     if layout != CHECKPOINT_LAYOUT:
         return False, f"unsupported_layout:{layout}"
-    norm = "" if moe_backend is None else str(moe_backend).strip().upper()
-    if norm:
-        if norm in REPACKED_MOE_BACKENDS or any(tok in norm for tok in _BLOCKED_BACKEND_SUBSTRS):
-            return False, f"repacked_moe_backend:{norm}"
+    norm = _norm_moe_backend(moe_backend)
+    if _is_blocked_moe_backend(norm):
+        return False, f"repacked_moe_backend:{norm}"
     if is_moe and not use_load_plan:
         return False, "use_load_plan_required_for_moe"
     if is_moe and norm not in _ALLOWED_MOE_BACKENDS:
@@ -236,6 +283,8 @@ def check_sparse_plannable(
             return False, "model_enable_eplb"
         if bool(getattr(model, "quantizes_on_load", False)):
             return False, "model_quantizes_on_load"
+        if bool(getattr(model, "allow_rocm_bf16x3_router_gemm", False)):
+            return False, "model_allow_rocm_bf16x3_router_gemm"
         try:
             from vllm.model_executor.model_loader.reload.plan import (
                 check_sparse_plannable as _vllm_check_sparse_plannable,
@@ -250,7 +299,7 @@ def check_sparse_plannable(
             if isinstance(res, tuple) and len(res) == 2:
                 if not bool(res[0]):
                     return False, f"vllm_check_sparse_plannable:{res[1]}"
-            elif not bool(res):
+            elif res is not None and not bool(res):
                 return False, "vllm_check_sparse_plannable:false"
     return True, "ok"
 
@@ -559,8 +608,9 @@ def apply_vllm_sparse_patch(
 ) -> int:
     """Single-GPU / test helper applying `(indices_i32, values_bf16)` OVERWRITE patches.
 
-    For multi-GPU TP/EP production sync in vLLM `v0.35.0+`, emit patches via
-    `build_vllm_sparse_weight_patches(...)` and send through
+    For multi-GPU TP/EP production sync in vLLM `> v0.36.0` (including `#73265`;
+    `v0.35.0` and `v0.36.0` GA still raise `ValueError` on `use_load_plan=True`),
+    emit patches via `build_vllm_sparse_weight_patches(...)` and send through
     `SparseNCCLTrainerWeightTransferEngine` with `use_load_plan=True`.
     """
     if header_sig is not None:
