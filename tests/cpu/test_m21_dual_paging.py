@@ -267,7 +267,10 @@ def test_grad_ckpt_double_forward_and_lru_cache_and_grad_accum() -> None:
 def test_fail_closed_ram_budget_and_fp8_disabled() -> None:
     m = _TinyMoEModel(num_experts=8, d_model=16, d_ff=16)
     opt = ZipSRAdamW(m, use_triton=False, expert_chunked_3d=True)
-    with pytest.raises(ValueError, match="BF16 cold weights"), pytest.warns(FutureWarning, match="v0.4"):
+    with (
+        pytest.raises(ValueError, match="BF16 cold weights"),
+        pytest.warns(FutureWarning, match="v0.4"),
+    ):
         ExpertPagedZipSR(
             opt,
             page_mode="weights_and_states",

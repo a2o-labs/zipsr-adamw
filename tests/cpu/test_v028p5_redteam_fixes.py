@@ -53,7 +53,9 @@ def test_rt2_p0_1_moe3d_lr_times_scale_overflow_guard() -> None:
         if isinstance(st["expert_steps"], torch.Tensor):
             st["expert_steps"].zero_()
         triton_moe3d.step_moe3d_cpu_ref(
-            p, g, st,
+            p,
+            g,
+            st,
             lr=torch.tensor(1e25, dtype=torch.float32) if cap else 1e25,
             lr_scale=torch.tensor(1e20, dtype=torch.float32),
             weight_decay=0.1,
@@ -63,7 +65,11 @@ def test_rt2_p0_1_moe3d_lr_times_scale_overflow_guard() -> None:
         assert torch.isfinite(p).all()
         assert torch.equal(p, p_init)
         assert int(st["expert_steps"].sum().item()) == 0
-        ld = float(st["log_decay_acc"].item() if isinstance(st["log_decay_acc"], torch.Tensor) else st["log_decay_acc"])
+        ld = float(
+            st["log_decay_acc"].item()
+            if isinstance(st["log_decay_acc"], torch.Tensor)
+            else st["log_decay_acc"]
+        )
         assert ld == 0.0
         assert float(st["expert_log_decay_acc"].abs().sum().item()) == 0.0
 
@@ -78,25 +84,49 @@ def test_rt2_p0_2_and_p1_3_triton_moe3d_eager_log_decay_tensor_and_non_aliased_k
         triton_moe3d.launch_zipsr_moe3d_step(p, g, st, lr=1e-3, epilogue=4)
     with pytest.raises(NotImplementedError, match="runtime.kernels.triton_delta_epilogue"):
         triton_v3.launch_zipsr_single_step(
-            p.view(-1), g.view(-1), st["m_q"].view(-1), st["m_scale"].view(-1),
-            st["v_q"].view(-1), st["v_scale"].view(-1), None,
-            lr=1e-3, beta1=0.9, beta2=0.999, inv_bc1=1.0, bc1=1.0, inv_sqrt_bc2=1.0,
-            eps=1e-8, weight_decay=0.1, eco_ef_gain=0.0, eco_ef_cap=0.15, base_seed=0,
+            p.view(-1),
+            g.view(-1),
+            st["m_q"].view(-1),
+            st["m_scale"].view(-1),
+            st["v_q"].view(-1),
+            st["v_scale"].view(-1),
+            None,
+            lr=1e-3,
+            beta1=0.9,
+            beta2=0.999,
+            inv_bc1=1.0,
+            bc1=1.0,
+            inv_sqrt_bc2=1.0,
+            eps=1e-8,
+            weight_decay=0.1,
+            eco_ef_gain=0.0,
+            eco_ef_cap=0.15,
+            base_seed=0,
             epilogue=4,
         )
     with pytest.raises(NotImplementedError, match="runtime.kernels.triton_delta_epilogue"):
         triton_v3.launch_zipsr_multitensor_step(
-            {"entries": []}, lr=1e-3, beta1=0.9, beta2=0.999,
-            inv_bc1=1.0, bc1=1.0, inv_sqrt_bc2=1.0, eps=1e-8,
-            eco_ef_gain=0.0, eco_ef_cap=0.15, epilogue=4,
+            {"entries": []},
+            lr=1e-3,
+            beta1=0.9,
+            beta2=0.999,
+            inv_bc1=1.0,
+            bc1=1.0,
+            inv_sqrt_bc2=1.0,
+            eps=1e-8,
+            eco_ef_gain=0.0,
+            eco_ef_cap=0.15,
+            epilogue=4,
         )
 
 
 def test_rt2_p0_2_and_p1_3_triton_branch_ast_and_source_contract() -> None:
-    src = (REPO_ROOT / "src" / "zipsr_adamw" / "kernels" / "triton_moe3d.py").read_text(encoding="utf-8")
+    src = (REPO_ROOT / "src" / "zipsr_adamw" / "kernels" / "triton_moe3d.py").read_text(
+        encoding="utf-8"
+    )
     assert 'state["log_decay_acc"] = l_next_f' not in src
     assert "l_raw.fill_(l_next_f)" in src
-    assert 'torch.tensor(l_next_f, dtype=torch.float32, device=dev)' in src
+    assert "torch.tensor(l_next_f, dtype=torch.float32, device=dev)" in src
     assert 'kahan_arg = kahan_buf if kahan_buf is not None else dummies["dummy_i8"]' in src
     assert "eff_prod_t = eff_lr_t * torch.where(" in src
     assert "safe_lr_sc_t" in src
@@ -104,14 +134,18 @@ def test_rt2_p0_2_and_p1_3_triton_branch_ast_and_source_contract() -> None:
 
 def test_rt3_p1_1_builder_forwards_profile_and_typed_configs() -> None:
     m = nn.Sequential(nn.Linear(128, 128, bias=False))
-    b_rl = build_zipsr_adamw(m, profile="rlvr_colocated", lr=5e-6, cast_2d_to_bf16=False, use_triton=False)
+    b_rl = build_zipsr_adamw(
+        m, profile="rlvr_colocated", lr=5e-6, cast_2d_to_bf16=False, use_triton=False
+    )
     assert b_rl.optimizer.profile_name == "rlvr_colocated"
     assert b_rl.optimizer.mode == "bf16_sr_noeco"
     assert b_rl.optimizer.emb_state_mode == "fp32"
     assert b_rl.optimizer.use_cautious is False
     assert b_rl.optimizer.defaults["weight_decay"] == 0.0
 
-    b_moe = build_zipsr_adamw(m, profile="moe_sparse", lr=1e-3, cast_2d_to_bf16=False, use_triton=False)
+    b_moe = build_zipsr_adamw(
+        m, profile="moe_sparse", lr=1e-3, cast_2d_to_bf16=False, use_triton=False
+    )
     assert b_moe.optimizer.expert_chunked_3d is True
     assert b_moe.optimizer.lazy_expert_step is True
     assert b_moe.optimizer.cold_wd_policy == "lazy_exact"
@@ -164,7 +198,9 @@ def test_rt1_p1_4_empty_param_missing_logical_shape_fails_closed() -> None:
     sd = opt.state_dict()
     sd["zipsr_meta"].pop("param_shapes", None)
     empty_p = nn.Parameter(torch.empty(0, dtype=torch.bfloat16))
-    opt2 = ZipSRAdamW([empty_p], use_triton=False, warn_untagged_params=False, quiet_startup_summary=True)
+    opt2 = ZipSRAdamW(
+        [empty_p], use_triton=False, warn_untagged_params=False, quiet_startup_summary=True
+    )
     with pytest.raises(ValueError, match="Missing logical shape"):
         opt2.load_state_dict(sd, strict_meta=False, allow_dcp_stripped=True)
 
@@ -238,11 +274,15 @@ def test_rt2_p1_4_p1_5_p1_6_grouping_safety() -> None:
             self.a_log = nn.Parameter(torch.zeros(8))
 
     w = _Wrap()
-    _q, _f, emb_ids, norm_ids = split_zipsr_param_groups(w, lr=1e-3, promote_dtypes=False, fp32_guard_action="ignore")
+    _q, _f, emb_ids, norm_ids = split_zipsr_param_groups(
+        w, lr=1e-3, promote_dtypes=False, fp32_guard_action="ignore"
+    )
     assert id(w.norm.emb.weight) in emb_ids
     assert id(w.norm.emb.weight) not in norm_ids
 
-    q_np, f_np, _e_np, n_np = split_zipsr_param_groups(w, lr=1e-3, promote_norms=False, promote_dtypes=False, fp32_guard_action="ignore")
+    q_np, f_np, _e_np, n_np = split_zipsr_param_groups(
+        w, lr=1e-3, promote_norms=False, promote_dtypes=False, fp32_guard_action="ignore"
+    )
     assert not n_np
     by_nm = {nm: g for g in (q_np + f_np) for nm in g["param_names"]}
     assert by_nm["mlp.gate.weight"]["fp32_state"] is False
@@ -294,9 +334,17 @@ def test_rt2_p1_8_flat_arena_dispatch_advances_step_and_records_stats() -> None:
 
         def prepare_flat_arena(
             self, m_items: list[dict[str, Any]], *, device: torch.device | str, is_cap: bool
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, Any | None]:
+        ) -> tuple[
+            torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, Any | None
+        ]:
             del m_items, is_cap
-            return torch.zeros(1, dtype=torch.int64, device=device), torch.zeros(1, device=device), None, None, None
+            return (
+                torch.zeros(1, dtype=torch.int64, device=device),
+                torch.zeros(1, device=device),
+                None,
+                None,
+                None,
+            )
 
         def step_flat_arena(self, *_args: Any, **_kw: Any) -> None:
             return None
@@ -305,18 +353,44 @@ def test_rt2_p1_8_flat_arena_dispatch_advances_step_and_records_stats() -> None:
     assert isinstance(bk, ZipSRFlatArenaKernelBackend)
     assert get_backend_v2_capabilities(bk)["supports_prepare_flat_arena"] is True
 
-    opt = type("O", (), {"_plugin_backend": bk, "_plugin_backend_active": True, "monitor": _FakeMonitor()})()
+    opt = type(
+        "O", (), {"_plugin_backend": bk, "_plugin_backend_active": True, "monitor": _FakeMonitor()}
+    )()
     step_ok = torch.tensor(0.0)
     step_bad = torch.tensor(0.0)
     m_items = [
-        {"p_local": torch.zeros(128), "g_local": torch.zeros(128), "eff_mode": 1, "use_cautious": True, "lr_t": torch.tensor(1e-3), "step_t": step_ok, "st": {}},
-        {"p_local": torch.zeros(128), "g_local": torch.zeros(128), "eff_mode": 1, "use_cautious": True, "lr_t": torch.tensor(-1.0), "step_t": step_bad, "st": {}},
+        {
+            "p_local": torch.zeros(128),
+            "g_local": torch.zeros(128),
+            "eff_mode": 1,
+            "use_cautious": True,
+            "lr_t": torch.tensor(1e-3),
+            "step_t": step_ok,
+            "st": {},
+        },
+        {
+            "p_local": torch.zeros(128),
+            "g_local": torch.zeros(128),
+            "eff_mode": 1,
+            "use_cautious": True,
+            "lr_t": torch.tensor(-1.0),
+            "step_t": step_bad,
+            "st": {},
+        },
     ]
     with (
         patch("zipsr_adamw.core.step_dispatch._resolve_plugin_for_call", return_value=bk),
-        patch("zipsr_adamw.core.step_dispatch.record_optimizer_step_stats", side_effect=lambda *_a, **_k: recorded.append(1)),
+        patch(
+            "zipsr_adamw.core.step_dispatch.record_optimizer_step_stats",
+            side_effect=lambda *_a, **_k: recorded.append(1),
+        ),
     ):
-        assert _try_dispatch_plugin_mt(opt, m_items, is_cap=True, dev=torch.device("cpu"), stream_key=0) is True
+        assert (
+            _try_dispatch_plugin_mt(
+                opt, m_items, is_cap=True, dev=torch.device("cpu"), stream_key=0
+            )
+            is True
+        )
     assert float(step_ok.item()) == 1.0
     assert float(step_bad.item()) == 0.0
     assert len(recorded) == 2
@@ -325,12 +399,16 @@ def test_rt2_p1_8_flat_arena_dispatch_advances_step_and_records_stats() -> None:
 def test_rt3_p1_4_p1_5_p1_6_p2_11_ema_fixes() -> None:
     m = nn.Linear(64, 64, bias=False)
     for swa_m in ("tail_uniform", "poly_suffix", "inv_lr"):
-        ema = HostPolyakEMA(m, mode="swa", swa_weight_mode=swa_m, update_every=10, async_cpu_thread=False)
+        ema = HostPolyakEMA(
+            m, mode="swa", swa_weight_mode=swa_m, update_every=10, async_cpu_thread=False
+        )
         with pytest.raises(ValueError, match="progress/lr source"):
             ema.on_attach(object())
         ema.close()
 
-    ema_tail = HostPolyakEMA(m, mode="swa", swa_weight_mode="tail_uniform", update_every=10, async_cpu_thread=False)
+    ema_tail = HostPolyakEMA(
+        m, mode="swa", swa_weight_mode="tail_uniform", update_every=10, async_cpu_thread=False
+    )
     fired: list[int] = []
     for step in range(1, 101):
         u = 0.50 if step < 80 else 0.80
@@ -357,7 +435,9 @@ def test_rt3_p1_4_p1_5_p1_6_p2_11_ema_fixes() -> None:
             self.head.weight = self.emb.weight
 
     seen_ram: list[int] = []
-    with patch("zipsr_adamw.runtime.ema.engine.check_host_ram_for_ema", side_effect=seen_ram.append):
+    with patch(
+        "zipsr_adamw.runtime.ema.engine.check_host_ram_for_ema", side_effect=seen_ram.append
+    ):
         e_tied = HostPolyakEMA(_Tied(), async_cpu_thread=False)
         e_tied.close()
     assert seen_ram == [16 * 16 * 4]
@@ -369,10 +449,12 @@ def test_rt3_p2_8_p2_9_delta_subnormal_and_inf_metrics() -> None:
     assert math.isfinite(st["rho_r"])
     assert math.isclose(st["rho_r"], 0.125, rel_tol=1e-6)
 
-    agg = _aggregate_energy_metrics([
-        ("a", 0.5, float("inf"), float("inf"), float("inf")),
-        ("b", 0.9, 1.0, 2.0, 1.0),
-    ])
+    agg = _aggregate_energy_metrics(
+        [
+            ("a", 0.5, float("inf"), float("inf"), float("inf")),
+            ("b", 0.9, 1.0, 2.0, 1.0),
+        ]
+    )
     assert math.isfinite(agg["rho_r_global"])
     assert math.isclose(agg["rho_r_global"], 0.5)
     json.dumps(agg, allow_nan=False)

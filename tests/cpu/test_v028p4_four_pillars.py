@@ -654,7 +654,9 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
             *,
             device: torch.device | str,
             is_cap: bool,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, Any | None]:
+        ) -> tuple[
+            torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, Any | None
+        ]:
             del m_items, is_cap
             return (
                 torch.zeros(4, dtype=torch.int64, device=device),

@@ -207,9 +207,7 @@ def attach_target_encoder_ema_epilogue(
     """
     from ..core.config import validate_config_matrix
 
-    validate_config_matrix(
-        m_codebook=str(getattr(optimizer, "m_codebook", "nf4")), target_ema=True
-    )
+    validate_config_matrix(m_codebook=str(getattr(optimizer, "m_codebook", "nf4")), target_ema=True)
     validate_target_ema_mode(target_mode)
     if isinstance(tau, torch.Tensor):
         if tau.ndim != 0 or not tau.is_floating_point():

@@ -275,7 +275,9 @@ class ZipSRAdamW(Optimizer):
         self._rebuild_param_index_cache()
         for g in self.param_groups:
             _validate_group_hparams(g)
-        emit_startup_summary(self, profile_name=self.profile_name, quiet=bool(quiet_startup_summary))
+        emit_startup_summary(
+            self, profile_name=self.profile_name, quiet=bool(quiet_startup_summary)
+        )
 
     def _policy_kw(self, p_local: torch.Tensor, group: dict[str, Any] | None) -> dict[str, Any]:
         return {

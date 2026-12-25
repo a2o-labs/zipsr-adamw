@@ -117,12 +117,14 @@ def _apply_lazy_wd_catchup_impl(
 
 
 _LAZY_WD_OP_MODE: str = _register_triton_or_custom_op(
-    [(
-        "zipsr_adamw::moe3d_lazy_wd_catchup",
-        _apply_lazy_wd_catchup_impl,
-        ("p_2d", "kahan_arg"),
-        lambda p_2d, kahan_arg, eff_mask, catchup_t, expert_numel, has_kahan: None,
-    )]
+    [
+        (
+            "zipsr_adamw::moe3d_lazy_wd_catchup",
+            _apply_lazy_wd_catchup_impl,
+            ("p_2d", "kahan_arg"),
+            lambda p_2d, kahan_arg, eff_mask, catchup_t, expert_numel, has_kahan: None,
+        )
+    ]
 )
 
 

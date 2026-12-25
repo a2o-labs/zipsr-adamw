@@ -83,7 +83,9 @@ def classify_energy_severity(rho_r: float, *, warn_threshold: float = 0.85) -> s
     return "RED"
 
 
-def _streaming_frobenius_sq_scaled(x: torch.Tensor, scale: float, *, row_chunk: int = 1024) -> float:
+def _streaming_frobenius_sq_scaled(
+    x: torch.Tensor, scale: float, *, row_chunk: int = 1024
+) -> float:
     """Accumulate exact FP64 squared Frobenius norm of `x / scale` without full-matrix FP64 copy."""
     if x.numel() == 0 or scale == 0.0:
         return 0.0

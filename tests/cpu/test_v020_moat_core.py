@@ -445,7 +445,10 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
         pin_memory=False,
     )
     assert _ws_pager.page_mode == "weights_and_states"
-    with pytest.raises(ValueError, match="BF16 cold weights"), pytest.warns(FutureWarning, match="v0.4"):
+    with (
+        pytest.raises(ValueError, match="BF16 cold weights"),
+        pytest.warns(FutureWarning, match="v0.4"),
+    ):
         ExpertPagedZipSR(
             ZipSRAdamW(
                 [nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))],
@@ -455,7 +458,10 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
             page_mode="weights_and_states",
             cold_weight_dtype="fp8_e4m3",
         )
-    with pytest.raises(ValueError, match="nvme_spill_dir"), pytest.warns(FutureWarning, match="v0.4"):
+    with (
+        pytest.raises(ValueError, match="nvme_spill_dir"),
+        pytest.warns(FutureWarning, match="v0.4"),
+    ):
         ExpertPagedZipSR(
             ZipSRAdamW(
                 [nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))],

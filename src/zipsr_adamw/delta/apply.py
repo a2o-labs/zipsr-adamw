@@ -300,7 +300,14 @@ def _aggregate_energy_metrics(
             weights = [1.0 if not math.isfinite(fn) else 0.0 for _, _, _, _, fn in entries]
             w_sum = sum(weights)
             global_e = (
-                min(1.0, max(0.0, sum(w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True)) / w_sum))
+                min(
+                    1.0,
+                    max(
+                        0.0,
+                        sum(w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True))
+                        / w_sum,
+                    ),
+                )
                 if w_sum > 0.0
                 else 1.0
             )
@@ -312,7 +319,16 @@ def _aggregate_energy_metrics(
                 weights = [(fn / max_fro) ** 2 for _, _, _, _, fn in entries]
                 w_sum = sum(weights)
                 global_e = (
-                    min(1.0, max(0.0, sum(w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True)) / w_sum))
+                    min(
+                        1.0,
+                        max(
+                            0.0,
+                            sum(
+                                w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True)
+                            )
+                            / w_sum,
+                        ),
+                    )
                     if w_sum > 0.0
                     else 1.0
                 )
@@ -683,6 +699,7 @@ def _export_delta_from_sources(
             "layers": layer_stats,
             "out_path": str(saved),
         }
+
         def _json_safe(obj: Any) -> Any:
             if isinstance(obj, float):
                 return obj if math.isfinite(obj) else None

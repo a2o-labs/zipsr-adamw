@@ -77,8 +77,12 @@ def test_moe_2d_router_fp32_and_cautious_exempt() -> None:
         m, lr=1e-3, promote_dtypes=False, max_fp32_non_emb_2d_ratio=1.0, fp32_guard_action="ignore"
     )
     all_grps = q_grps + f_grps
-    gate_grp = next(g for g in all_grps if any(n.endswith("mlp.gate.weight") for n in g["param_names"]))
-    proj_grp = next(g for g in all_grps if any(n.endswith("mlp.proj.weight") for n in g["param_names"]))
+    gate_grp = next(
+        g for g in all_grps if any(n.endswith("mlp.gate.weight") for n in g["param_names"])
+    )
+    proj_grp = next(
+        g for g in all_grps if any(n.endswith("mlp.proj.weight") for n in g["param_names"])
+    )
     assert gate_grp["fp32_state"] is True
     assert gate_grp["cautious_exempt"] is True
     assert proj_grp["fp32_state"] is False

@@ -812,9 +812,7 @@ def _match_model_names_to_flat_order(
     opt_state = opt_sd.get("state") or {}
     meta_shapes = (opt_sd.get("zipsr_meta") or {}).get("param_shapes") or {}
     hints = [
-        _state_entry_shape_hint(
-            opt_state.get(pid), meta_shapes.get(str(pid), meta_shapes.get(pid))
-        )
+        _state_entry_shape_hint(opt_state.get(pid), meta_shapes.get(str(pid), meta_shapes.get(pid)))
         for pid, _ in flat_order
     ]
     matched: dict[Any, str] = {}

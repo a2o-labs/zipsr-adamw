@@ -55,7 +55,11 @@ def test_tail_uniform_poly_suffix_and_inv_lr_exact_online_equivalence() -> None:
         for v, u, lr in zip(vals, progs, lrs, strict=True):
             m3.weight.fill_(v)
             ema3.update(progress=u, lr=lr, lr_max=lr_max)
-    pairs = [(v, 1.0 / (lr + 0.05 * lr_max)) for v, u, lr in zip(vals, progs, lrs, strict=True) if u >= 0.50]
+    pairs = [
+        (v, 1.0 / (lr + 0.05 * lr_max))
+        for v, u, lr in zip(vals, progs, lrs, strict=True)
+        if u >= 0.50
+    ]
     exp3 = sum(w * v for v, w in pairs) / sum(w for _, w in pairs)
     assert torch.allclose(ema3.get_shadow("weight"), torch.full((2, 4), exp3), atol=1e-4)
     assert ema3.report_memory_bytes()["host_window_bytes"] == 0

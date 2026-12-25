@@ -1027,6 +1027,7 @@ def _step_moe3d_cpu_ref_capturable(
     lr_scale: torch.Tensor | float | None, philox_rounds: int, cold_wd_policy: str = "lazy_exact",
 ) -> torch.Tensor:  # fmt: skip
     """Zero-`.item()` pure-tensor reference matching `CAPTURED_TENSORS=True` MoE3D semantics."""
+    # fmt: off
     return cast(torch.Tensor, _run_moe3d_cpu_ref(
         p_2d, g_src, g_2d, state, num_experts=num_experts, expert_numel=expert_numel,
         lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=weight_decay,
@@ -1037,6 +1038,7 @@ def _step_moe3d_cpu_ref_capturable(
         sparse_pg_indexing=False, philox_rounds=philox_rounds, use_cap=True,
         cold_wd_policy=cold_wd_policy,
     ))
+    # fmt: on
 
 
 def _run_moe3d_cpu_ref(
@@ -1085,7 +1087,7 @@ def _run_moe3d_cpu_ref(
         if active_expert_mask is None
         else normalize_active_expert_mask(active_expert_mask, n_slots, dev)
     )  # fmt: skip
-    active_and_sc = ((eff_mask > 0) & sc_active) if use_cap else None
+    active_and_sc = ((eff_mask > 0) & sc_active) if (use_cap and sc_active is not None) else None
     if use_cap:
         assert active_and_sc is not None
         expert_steps.add_(active_and_sc.to(dtype=expert_steps.dtype))
@@ -1129,12 +1131,15 @@ def _run_moe3d_cpu_ref(
             t_e_t = expert_steps[e_id]
             t_e_safe = torch.clamp(t_e_t, min=1)
             bc1: float | torch.Tensor = torch.clamp(1.0 - (float(beta1) ** t_e_safe.to(dtype=torch.float32)), min=1e-30)  # fmt: skip
-            bc2: float | torch.Tensor = torch.clamp(1.0 - (float(beta2) ** t_e_safe.to(dtype=torch.float32)), min=1e-30)  # fmt: skip
+            bc2_t = torch.clamp(1.0 - (float(beta2) ** t_e_safe.to(dtype=torch.float32)), min=1e-30)  # fmt: skip
+            bc2: float | torch.Tensor = bc2_t
             m_dec, v_dec = _deq_expert_mv(m_q[e_id], m_scale[e_id], v_q[e_id], v_scale[e_id], nf4_tbl, dyn4_tbl, padded_numel)  # fmt: skip
             is_first_e = t_e_t <= 1
             m_prev, v_prev = torch.where(is_first_e, zeros_pad, m_dec), torch.where(is_first_e, zeros_pad, v_dec)  # fmt: skip
             catchup_e: float | torch.Tensor = torch.exp(torch.clamp(l_prev_t - e_acc_t[e_id], max=0.0)) if (use_lazy_wd and l_prev_t is not None and e_acc_t is not None) else 1.0  # fmt: skip
-            orig_e_id, pg_e_id, step_arg, inv_sbc2 = e_id, e_id, t_e_safe, torch.rsqrt(bc2)
+            orig_e_id, pg_e_id = e_id, e_id
+            step_arg: int | torch.Tensor = t_e_safe
+            inv_sbc2: float | torch.Tensor = torch.rsqrt(bc2_t)
         else:
             if int(eff_mask[e_id].item()) == 0:
                 continue
@@ -1161,7 +1166,13 @@ def _run_moe3d_cpu_ref(
             assert skip_kahan is not None
             if k_new is not None and kahan_buf is not None:
                 kahan_buf[e_id].copy_(torch.where(upd_e & (~skip_kahan), k_new, kahan_buf[e_id]))
-            for dst, src in ((p_2d, w_out), (m_q, m_q_new), (v_q, v_q_new), (m_scale, m_sc_new), (v_scale, v_sc_new)):
+            for dst, src in (
+                (p_2d, w_out),
+                (m_q, m_q_new),
+                (v_q, v_q_new),
+                (m_scale, m_sc_new),
+                (v_scale, v_sc_new),
+            ):
                 dst[e_id].copy_(torch.where(upd_e, src, dst[e_id]))
             if use_lazy_wd and e_acc_t is not None and l_next_t is not None:
                 e_acc_t[e_id].copy_(torch.where(upd_e, l_next_t, e_acc_t[e_id]))
@@ -1210,6 +1221,7 @@ def step_moe3d_cpu_ref(
     use_cap = bool(capturable or isinstance(lr, torch.Tensor) or isinstance(state.get("step"), torch.Tensor))  # fmt: skip
     if use_cap and (sparse_pg_indexing or expert_id_map is not None):
         raise ValueError("capturable=True on MoE3D does not support sparse_pg_indexing=True or expert_id_map.")  # fmt: skip
+    # fmt: off
     return _run_moe3d_cpu_ref(
         p_2d, g_src, g_2d, state, num_experts=num_experts, expert_numel=expert_numel,
         lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=weight_decay,
@@ -1220,3 +1232,4 @@ def step_moe3d_cpu_ref(
         sparse_pg_indexing=sparse_pg_indexing, philox_rounds=philox_rounds, use_cap=use_cap,
         cold_wd_policy=cold_wd_policy,
     )
+    # fmt: on

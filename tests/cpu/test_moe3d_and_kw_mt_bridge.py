@@ -130,13 +130,33 @@ def test_kw_multitensor_bridge_forwards_kahan_and_keys_cache() -> None:
         torch.tensor(0.0),
     )
     wrapped.step_multi(
-        h, [g], lr_t=sc[0], inv_bc1_t=sc[1], inv_bc2_t=sc[2], step_t=sc[3],
-        weight_mode=2, beta1=0.9, beta2=0.999, eps=1e-8, wds=[0.0], seeds_u64=[1],
+        h,
+        [g],
+        lr_t=sc[0],
+        inv_bc1_t=sc[1],
+        inv_bc2_t=sc[2],
+        step_t=sc[3],
+        weight_mode=2,
+        beta1=0.9,
+        beta2=0.999,
+        eps=1e-8,
+        wds=[0.0],
+        seeds_u64=[1],
         use_cautious=True,
     )
     wrapped.step_multi(
-        h, [g], lr_t=sc[0], inv_bc1_t=sc[1], inv_bc2_t=sc[2], step_t=sc[3],
-        weight_mode=1, beta1=0.9, beta2=0.999, eps=1e-8, wds=[0.0], seeds_u64=[1],
+        h,
+        [g],
+        lr_t=sc[0],
+        inv_bc1_t=sc[1],
+        inv_bc2_t=sc[2],
+        step_t=sc[3],
+        weight_mode=1,
+        beta1=0.9,
+        beta2=0.999,
+        eps=1e-8,
+        wds=[0.0],
+        seeds_u64=[1],
         use_cautious=False,
     )
     assert len(calls) == 2

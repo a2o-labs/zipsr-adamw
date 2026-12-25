@@ -23,7 +23,9 @@ def test_rsvd_exact_rho_stable_rank_and_erank_bounds() -> None:
     s_true = torch.tensor([10.0] + [1.0] * 15 + [0.2] * (d - 16), dtype=torch.float64)
     dw = (u * s_true.unsqueeze(0)) @ v.T
 
-    _, _, st = randomized_svd_lowrank(dw, rank=16, oversampling=16, n_iter=2, out_dtype=torch.float64)
+    _, _, st = randomized_svd_lowrank(
+        dw, rank=16, oversampling=16, n_iter=2, out_dtype=torch.float64
+    )
     e_tot = float((s_true * s_true).sum().item())
     e_top16 = float((s_true[:16] * s_true[:16]).sum().item())
     expected_rho = e_top16 / e_tot
@@ -35,7 +37,9 @@ def test_rsvd_exact_rho_stable_rank_and_erank_bounds() -> None:
     assert st["erank_upper_bound"] > st["erank_top_r"]
 
 
-def test_severity_thresholds_and_cli_sidecar(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_severity_thresholds_and_cli_sidecar(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert classify_energy_severity(0.96) == "PASS"
     assert classify_energy_severity(0.90) == "INFO"
     assert classify_energy_severity(0.75) == "WARN"
@@ -60,8 +64,18 @@ def test_severity_thresholds_and_cli_sidecar(tmp_path: Path, capsys: pytest.Capt
     torch.save(ft, ft_p)
     rc = export_delta_main(
         [
-            "--base", str(base_p), "--ft", str(ft_p), "--out", str(out_p),
-            "--format", "diffusers-lora", "--rank", "4", "--warn-energy-threshold", "0.85",
+            "--base",
+            str(base_p),
+            "--ft",
+            str(ft_p),
+            "--out",
+            str(out_p),
+            "--format",
+            "diffusers-lora",
+            "--rank",
+            "4",
+            "--warn-energy-threshold",
+            "0.85",
         ]
     )
     assert rc == 0
