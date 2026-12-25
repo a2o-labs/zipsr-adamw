@@ -852,18 +852,18 @@ class MuonWithZipSRAux(Optimizer):
             m_blk = m_pad.view(rows, n_blk, MUON_INT8_BLOCK_SIZE)
             amax = m_blk.abs().amax(dim=-1)
             is_zero = amax == 0.0
-            s_raw = torch.where(
-                is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30)
-            )
             if self.muon_scale_dtype == "e8m0":
-                e8_u8, s_eff = encode_f32_to_e8m0(s_raw)
+                s_for_e8 = torch.where(is_zero, torch.ones_like(amax), amax / 127.0)
+                e8_u8, s_eff = encode_f32_to_e8m0(s_for_e8)
                 s_store = torch.where(is_zero, torch.full_like(e8_u8, 127), e8_u8)
                 s_eff = torch.where(is_zero, torch.ones_like(s_eff), s_eff)
             else:
-                s_eff = s_raw
+                s_eff = torch.where(
+                    is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30)
+                )
                 s_store = s_eff
             scaled = torch.clamp(m_blk / s_eff.view(rows, n_blk, 1), -127.0, 127.0)
-            q_blk = torch.clamp(torch.floor(scaled + 0.5), -127.0, 127.0).to(dtype=torch.int8)
+            q_blk = torch.clamp(torch.round(scaled), -127.0, 127.0).to(dtype=torch.int8)
             mq_loc = q_blk.reshape(rows, n_blk * MUON_INT8_BLOCK_SIZE)[:, :cols].contiguous()
             return {
                 "step": int(st_saved.get("step", 0)),

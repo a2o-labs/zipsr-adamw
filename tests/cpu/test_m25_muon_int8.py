@@ -15,9 +15,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import socket
+import struct
 from pathlib import Path
 
 import pytest
@@ -143,14 +146,14 @@ def test_int8_prepare_bit_exact_step1_zero_and_tail_cols() -> None:
     m_new_0 = 0.05 * g[0].float()
     s0 = max(float(m_new_0[:128].abs().max().item()) / 127.0, 1e-30)
     q0_exp = torch.clamp(
-        torch.floor(torch.clamp(m_new_0[:128] / s0, -127.0, 127.0) + 0.5), -127.0, 127.0
+        torch.round(torch.clamp(m_new_0[:128] / s0, -127.0, 127.0)), -127.0, 127.0
     ).to(torch.int8)
     assert math.isclose(float(m_s[0, 0].item()), s0, rel_tol=1e-6, abs_tol=1e-12)
     assert torch.equal(m_q[0, :128], q0_exp)
 
     s1 = max(float(m_new_0[128:].abs().max().item()) / 127.0, 1e-30)
     q1_exp = torch.clamp(
-        torch.floor(torch.clamp(m_new_0[128:] / s1, -127.0, 127.0) + 0.5), -127.0, 127.0
+        torch.round(torch.clamp(m_new_0[128:] / s1, -127.0, 127.0)), -127.0, 127.0
     ).to(torch.int8)
     assert math.isclose(float(m_s[0, 1].item()), s1, rel_tol=1e-6, abs_tol=1e-12)
     assert torch.equal(m_q[0, 128:], q1_exp)
@@ -261,3 +264,229 @@ def test_muon_int8_dcp_2to1_resharding(tmp_path: Path) -> None:
     assert loaded["m_scale"].shape == (16, 2)
     assert (loaded["m_scale"] > 0.0).all()
     assert torch.isfinite(loaded["m_scale"]).all()
+
+
+def _sha256_16(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _f32_from_u32_hex(hex_vals: list[str]) -> torch.Tensor:
+    raw = b"".join(struct.pack("<I", int(h, 16)) for h in hex_vals)
+    return torch.tensor(struct.unpack(f"<{len(hex_vals)}f", raw), dtype=torch.float32)
+
+
+def _pure_triton_rint_expr_torch(scaled: torch.Tensor) -> torch.Tensor:
+    """Exact mirror of the cross-backend pure-Triton IEEE-754 ties-to-even rint expression."""
+    f_val = torch.floor(scaled)
+    diff = scaled - f_val
+    is_odd = (f_val.to(torch.int32) & 1) != 0
+    r_val = torch.where((diff > 0.5) | ((diff == 0.5) & is_odd), f_val + 1.0, f_val)
+    return torch.minimum(
+        torch.maximum(r_val, torch.tensor(-127.0, dtype=torch.float32)),
+        torch.tensor(127.0, dtype=torch.float32),
+    ).to(torch.int8)
+
+
+def test_muon_int8_e8m0_golden_vectors_bit_exact() -> None:
+    """Verify all 5 IEEE-754 rint + E8M0 block-128 golden vectors across ref & state_dict load."""
+    fixture = Path(__file__).parent / "fixtures" / "muon_int8_e8m0_golden.json"
+    data = json.loads(fixture.read_text(encoding="utf-8"))
+    blocks = data["blocks"]
+    assert len(blocks) == 5
+
+    m = nn.Linear(128, 1, bias=False)
+    opt = MuonWithZipSRAux(
+        m,
+        muon_momentum_mode="int8_block128",
+        muon_weight_mode="bf16_sr",
+        muon_scale_dtype="e8m0",
+        promote_dtypes=False,
+        use_triton=False,
+    )
+
+    for name, blk in blocks.items():
+        x = _f32_from_u32_hex(blk["input_u32_hex"]).view(1, 128)
+        inp_bytes = struct.pack("<128f", *x.reshape(-1).tolist())
+        assert _sha256_16(inp_bytes) == blk["sha256_16"]["input_fp32"], name
+
+        m_q_ref = torch.full((1, 128), 7, dtype=torch.int8)
+        m_s_ref = torch.full((1, 1), 9, dtype=torch.uint8)
+        out_ref = torch.empty((1, 128), dtype=torch.bfloat16)
+        _muon_int8_prepare_ref(
+            x,
+            m_q_ref,
+            m_s_ref,
+            out_ref,
+            beta=0.0,
+            nesterov=False,
+            is_first=True,
+            scale_dtype="e8m0",
+        )
+
+        # state_dict legacy fp32 momentum_buffer -> int8_block128/e8m0 conversion path
+        converted = opt._convert_loaded_muon_entry(
+            m.weight,
+            {"step": 3, "momentum_buffer": x.clone()},
+        )
+        m_q_sd = converted["m_q"]
+        m_s_sd = converted["m_scale"]
+        assert converted["step"] == 3
+        assert torch.equal(m_q_ref, m_q_sd), name
+        assert torch.equal(m_s_ref, m_s_sd), name
+
+        e8_got = int(m_s_ref.item())
+        assert e8_got == blk["e8m0_u8"], f"{name}: e8m0 {e8_got} != {blk['e8m0_u8']}"
+
+        s_dec = decode_e8m0_to_f32(m_s_ref)
+        s_hex = f"0x{struct.unpack('<I', struct.pack('<f', float(s_dec.item())))[0]:08x}"
+        assert s_hex == blk["scale_u32_hex"], f"{name}: scale {s_hex} != {blk['scale_u32_hex']}"
+
+        q_bytes = bytes((int(v) & 0xFF) for v in m_q_ref.reshape(-1).tolist())
+        assert _sha256_16(q_bytes) == blk["sha256_16"]["q_int8_rint"], name
+
+        dec = m_q_ref.to(torch.float32) * s_dec
+        dec_bytes = struct.pack("<128f", *dec.reshape(-1).tolist())
+        assert _sha256_16(dec_bytes) == blk["sha256_16"]["decoded_fp32"], name
+
+        # Zero-block sentinel explicitly pinned.
+        if name == "block_4_all_zero_sentinel":
+            assert e8_got == 127
+            assert float(s_dec.item()) == 1.0
+            assert (m_q_ref == 0).all()
+
+        # Pure-Triton arithmetic rint formula must match ref bit-for-bit on every golden block.
+        scaled = torch.clamp(x / s_dec, -127.0, 127.0)
+        assert torch.equal(_pure_triton_rint_expr_torch(scaled), m_q_ref), name
+
+
+def test_pure_triton_rint_expr_matches_torch_and_numpy_across_ties_and_edges() -> None:
+    """Confirm cross-backend pure-Triton ties-to-even rint matches torch.round and np.rint."""
+    half_ints = [k + 0.5 for k in range(-127, 127)]
+    edges = [
+        -127.0,
+        math.nextafter(-126.5, -127.0),
+        math.nextafter(-126.5, -126.0),
+        math.nextafter(-0.5, -1.0),
+        math.nextafter(-0.5, 0.0),
+        -0.0,
+        0.0,
+        math.nextafter(0.5, 0.0),
+        math.nextafter(0.5, 1.0),
+        math.nextafter(126.5, 126.0),
+        math.nextafter(126.5, 127.0),
+        127.0,
+    ]
+    vals = torch.tensor(half_ints + edges, dtype=torch.float32)
+    got_expr = _pure_triton_rint_expr_torch(vals)
+    got_torch = torch.clamp(torch.round(vals), -127.0, 127.0).to(torch.int8)
+    assert torch.equal(got_expr, got_torch)
+
+    # Confirm ties-to-even specifically (NOT floor(x + 0.5) ties-to-+inf).
+    probe = torch.tensor([-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 126.5, -126.5], dtype=torch.float32)
+    assert _pure_triton_rint_expr_torch(probe).tolist() == [-2, -2, 0, 0, 2, 2, 126, -126]
+
+    np = pytest.importorskip("numpy")
+    got_np = np.clip(np.rint(vals.numpy()), -127.0, 127.0).astype(np.int8)
+    assert torch.equal(got_expr, torch.from_numpy(got_np))
+
+
+def _ftz_f32(x: torch.Tensor) -> torch.Tensor:
+    """Simulate FP32 flush-to-zero (any finite scalar with |x| < 2^-126 becomes signed zero)."""
+    min_normal = 1.1754943508222875e-38
+    return torch.where(x.abs() < min_normal, torch.zeros_like(x), x)
+
+
+def test_muon_int8_e8m0_ftz_safe_encode_and_readback_golden_vectors() -> None:
+    """Verify FTZ-safe E8M0 exp==0 encode/readback matches 5/5 golden vectors without inf/NaN."""
+    src_path = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "zipsr_adamw"
+        / "integrations"
+        / "muon"
+        / "triton_muon_int8.py"
+    )
+    src_txt = src_path.read_text(encoding="utf-8")
+    code_only = "\n".join(ln.split("#", 1)[0] for ln in src_txt.splitlines())
+    assert "tl.math.rint" not in code_only
+    assert "libdevice.rint" not in code_only
+    assert "1.7014118346046923e38" in code_only
+    assert "1.1754943508222875e-38" in code_only
+
+    fixture = Path(__file__).parent / "fixtures" / "muon_int8_e8m0_golden.json"
+    blocks = json.loads(fixture.read_text(encoding="utf-8"))["blocks"]
+    min_normal = 1.1754943508222875e-38
+    inv_min_e8m0 = 1.7014118346046923e38  # 2^127 (normal FP32: 0x7f000000)
+
+    # 1) Old unguarded formulas MUST break under FTZ on block_2 (e8m0 == 0, s = 2^-127).
+    b2 = blocks["block_2_tiny_subnormal_underflow"]
+    x2 = _f32_from_u32_hex(b2["input_u32_hex"]).view(1, 128)
+    s_ftz_old = _ftz_f32(torch.exp2(torch.tensor(0.0 - 127.0, dtype=torch.float32)))
+    assert float(s_ftz_old.item()) == 0.0
+    assert not torch.isfinite(x2 / s_ftz_old).all()
+    ref_q2 = torch.full((1, 128), 0, dtype=torch.int8)
+    ref_s2 = torch.full((1, 1), 0, dtype=torch.uint8)
+    _muon_int8_prepare_ref(
+        x2,
+        ref_q2,
+        ref_s2,
+        torch.empty((1, 128), dtype=torch.bfloat16),
+        beta=0.0,
+        nesterov=False,
+        is_first=True,
+        scale_dtype="e8m0",
+    )
+    assert int(ref_s2.item()) == 0
+    assert (ref_q2.to(torch.float32) * s_ftz_old == 0.0).all()
+
+    # 2) New FTZ-safe encode & read-back match all 5/5 golden vectors bit-for-bit.
+    for name, blk in blocks.items():
+        x = _f32_from_u32_hex(blk["input_u32_hex"]).view(1, 128)
+        amax = x.abs().amax(dim=-1)
+        is_zero = amax == 0.0
+        raw_s = amax / 127.0
+        s_normal = torch.maximum(raw_s, torch.tensor(min_normal, dtype=torch.float32))
+        exp_normal = torch.clamp(torch.ceil(torch.log2(s_normal)) + 127.0, 0.0, 254.0)
+        exp_b = torch.where(
+            raw_s <= 5.877471754111438e-39, torch.zeros_like(exp_normal), exp_normal
+        )
+        exp_i = torch.where(is_zero, torch.full_like(exp_b, 127.0), exp_b).to(torch.int32)
+        assert int(exp_i.item()) == blk["e8m0_u8"], name
+
+        s_safe = torch.where(
+            is_zero | (exp_i == 0),
+            torch.ones_like(raw_s),
+            _ftz_f32(torch.exp2((exp_i - 127).to(torch.float32))),
+        )
+        raw_scaled = torch.where(
+            (exp_i == 0).view(1, 1),
+            x * inv_min_e8m0,
+            x / s_safe.view(1, 1),
+        )
+        scaled = torch.clamp(raw_scaled, -127.0, 127.0)
+        assert torch.isfinite(scaled).all(), name
+        q_got = _pure_triton_rint_expr_torch(scaled)
+        q_bytes = bytes((int(v) & 0xFF) for v in q_got.reshape(-1).tolist())
+        assert _sha256_16(q_bytes) == blk["sha256_16"]["q_int8_rint"], name
+
+        s_prev = torch.where(
+            exp_i == 0,
+            torch.ones_like(raw_s),
+            _ftz_f32(torch.exp2((exp_i - 127).to(torch.float32))),
+        )
+        dec_got = torch.where(
+            (exp_i == 0).view(1, 1),
+            (q_got.to(torch.float32) * min_normal) * 0.5,
+            q_got.to(torch.float32) * s_prev.view(1, 1),
+        )
+        assert torch.isfinite(dec_got).all(), name
+        dec_bytes = struct.pack("<128f", *dec_got.reshape(-1).tolist())
+        assert _sha256_16(dec_bytes) == blk["sha256_16"]["decoded_fp32"], name
+
+    # 3) Under scalar FTZ on read-back intermediates, |mq| >= 2 stays strictly normal FP32.
+    mq_norm = torch.tensor([-127.0, -2.0, 2.0, 127.0], dtype=torch.float32)
+    m_prev_norm = _ftz_f32(_ftz_f32(mq_norm * min_normal) * 0.5)
+    assert (m_prev_norm.abs() >= min_normal).all()
+    assert torch.equal(
+        m_prev_norm, mq_norm * torch.tensor(5.877471754111438e-39, dtype=torch.float32)
+    )

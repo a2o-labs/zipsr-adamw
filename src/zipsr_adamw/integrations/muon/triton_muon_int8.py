@@ -59,10 +59,16 @@ def decode_e8m0_to_f32(e8m0_u8: torch.Tensor) -> torch.Tensor:
     return torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp)
 
 
+_F32_MIN_NORMAL: float = 1.1754943508222875e-38  # 2^-126 (e8m0 = 1)
+_E8M0_MIN_SCALE: float = 5.877471754111438e-39  # 2^-127 (e8m0 = 0)
+
+
 def encode_f32_to_e8m0(scale_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode positive FP32 scales to E8M0 power-of-2 ceil bytes (`uint8`) and effective FP32 scale."""
-    safe = torch.clamp(scale_f32.to(dtype=torch.float32), min=1e-30)
-    exp_biased = torch.clamp(torch.ceil(torch.log2(safe)) + 127.0, min=0.0, max=254.0).to(
+    s_f32 = scale_f32.to(dtype=torch.float32)
+    safe = torch.clamp(s_f32, min=_F32_MIN_NORMAL)
+    exp_normal = torch.clamp(torch.ceil(torch.log2(safe)) + 127.0, min=0.0, max=254.0)
+    exp_biased = torch.where(s_f32 <= _E8M0_MIN_SCALE, torch.zeros_like(exp_normal), exp_normal).to(
         dtype=torch.uint8
     )
     eff = decode_e8m0_to_f32(exp_biased)
@@ -132,20 +138,20 @@ def _muon_int8_prepare_ref(
 
     amax = m_blk.abs().amax(dim=-1)
     is_zero = amax == 0.0
-    s_raw = torch.where(is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30))
 
     if scale_dtype == "e8m0":
-        e8m0_u8, s_eff = encode_f32_to_e8m0(s_raw)
+        s_for_e8 = torch.where(is_zero, torch.ones_like(amax), amax / 127.0)
+        e8m0_u8, s_eff = encode_f32_to_e8m0(s_for_e8)
         e8m0_u8 = torch.where(is_zero, torch.full_like(e8m0_u8, 127), e8m0_u8)
         s_eff = torch.where(is_zero, torch.ones_like(s_eff), s_eff)
         m_scale.copy_(e8m0_u8.to(device=m_scale.device, dtype=m_scale.dtype))
     else:
-        s_eff = s_raw
+        s_eff = torch.where(is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30))
         m_scale.copy_(s_eff.to(device=m_scale.device, dtype=m_scale.dtype))
 
-    # Deterministic symmetric INT8 RTN (per MuonQ Appendix E: NO SR on momentum).
+    # Deterministic symmetric INT8 IEEE-754 ties-to-even rint (per MuonQ Appendix E: NO SR on momentum).
     scaled = torch.clamp(m_blk / s_eff.view(rows, n_blk, 1), -127.0, 127.0)
-    q_blk = torch.clamp(torch.floor(scaled + 0.5), -127.0, 127.0).to(dtype=torch.int8)
+    q_blk = torch.clamp(torch.round(scaled), -127.0, 127.0).to(dtype=torch.int8)
     m_q.copy_(q_blk.reshape(rows, n_blk * block_size)[:, :cols].to(device=m_q.device))
 
     upd_in = (one_m_b * g_f32 + b * m_new) if nesterov else m_new
@@ -223,35 +229,49 @@ def _muon_int8_momentum_prepare_kernel(
     if IS_FIRST:
         m_prev = tl.zeros([BLOCK_C], dtype=tl.float32)
     else:
+        mq_prev = tl.load(mq_ptr + base_idx, mask=mask, other=0).to(tl.float32)
         if IS_E8M0:
             exp_u8 = tl.load(ms_ptr + s_idx, mask=(r < rows_64) & (bc < n_blk_64), other=127).to(
                 tl.int32
             )
-            s_prev = tl.math.exp2((exp_u8 - 127).to(tl.float32))
+            s_prev = tl.where(exp_u8 == 0, 1.0, tl.math.exp2((exp_u8 - 127).to(tl.float32)))
+            # Guard 2^-127 (subnormal) against CUDA ex2.approx.ftz.f32 / ROCm FTZ flush using normal 2^-126.
+            m_prev = tl.where(
+                exp_u8 == 0, (mq_prev * 1.1754943508222875e-38) * 0.5, mq_prev * s_prev
+            )
         else:
             s_prev = tl.load(ms_ptr + s_idx, mask=(r < rows_64) & (bc < n_blk_64), other=1.0).to(
                 tl.float32
             )
-        mq_prev = tl.load(mq_ptr + base_idx, mask=mask, other=0).to(tl.float32)
-        m_prev = mq_prev * s_prev
+            m_prev = mq_prev * s_prev
 
     m_new = beta * m_prev + one_m_beta * g_val
     abs_m = tl.where(mask, tl.abs(m_new), 0.0)
     amax = tl.max(abs_m, axis=0)
     is_zero = amax == 0.0
-    s_raw = tl.where(is_zero, 1.0, tl.maximum(amax / 127.0, 1e-30))
 
     if IS_E8M0:
-        exp_b = tl.minimum(tl.maximum(tl.ceil(tl.math.log2(s_raw)) + 127.0, 0.0), 254.0)
+        raw_s = amax / 127.0
+        s_normal = tl.maximum(raw_s, 1.1754943508222875e-38)
+        exp_normal = tl.minimum(tl.maximum(tl.ceil(tl.math.log2(s_normal)) + 127.0, 0.0), 254.0)
+        exp_b = tl.where(raw_s <= 5.877471754111438e-39, 0.0, exp_normal)
         exp_i = tl.where(is_zero, 127, exp_b.to(tl.int32))
-        s_eff = tl.where(is_zero, 1.0, tl.math.exp2((exp_i - 127).to(tl.float32)))
+        s_safe = tl.where(is_zero | (exp_i == 0), 1.0, tl.math.exp2((exp_i - 127).to(tl.float32)))
         tl.store(ms_ptr + s_idx, exp_i.to(tl.uint8), mask=(r < rows_64) & (bc < n_blk_64))
+        # Avoid dividing by subnormal 2^-127 under FTZ: multiply by normal 2^127 (0x7f000000).
+        raw_scaled = tl.where(exp_i == 0, m_new * 1.7014118346046923e38, m_new / s_safe)
     else:
-        s_eff = s_raw
+        s_eff = tl.where(is_zero, 1.0, tl.maximum(amax / 127.0, 1e-30))
         tl.store(ms_ptr + s_idx, s_eff.to(tl.float32), mask=(r < rows_64) & (bc < n_blk_64))
+        raw_scaled = m_new / s_eff
 
-    scaled = tl.minimum(tl.maximum(m_new / s_eff, -127.0), 127.0)
-    q_new = tl.minimum(tl.maximum(tl.floor(scaled + 0.5), -127.0), 127.0).to(tl.int8)
+    scaled = tl.minimum(tl.maximum(raw_scaled, -127.0), 127.0)
+    # Cross-backend pure-Triton IEEE-754 ties-to-even rint (avoids absent tl.math.rint & CUDA-only libdevice.rint).
+    f_val = tl.floor(scaled)
+    diff = scaled - f_val
+    is_odd = (f_val.to(tl.int32) & 1) != 0
+    r_val = tl.where((diff > 0.5) | ((diff == 0.5) & is_odd), f_val + 1.0, f_val)
+    q_new = tl.minimum(tl.maximum(r_val, -127.0), 127.0).to(tl.int8)
     tl.store(mq_ptr + base_idx, q_new, mask=mask)
 
     upd_in = (one_m_beta * g_val + beta * m_new) if NESTEROV else m_new

@@ -48,6 +48,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ZipSRMultimodalOptimizerCallback": (".ms_swift", "ZipSRMultimodalOptimizerCallback"),
     "ZipSROptimizerFactory": (".hf_trainer", "ZipSROptimizerFactory"),
     "ZipSRTRLConfig": (".trl", "ZipSRTRLConfig"),
+    "ZipSRTailSwitchCallback": (".tail_switch", "ZipSRTailSwitchCallback"),
     "ZipSRTitanConfig": (".torchtitan", "ZipSRTitanConfig"),
     "ZipSRTitanOptimizer": (".torchtitan", "ZipSRTitanOptimizer"),
     "ZipSRTrainerMixin": (".hf_trainer", "ZipSRTrainerMixin"),
