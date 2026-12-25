@@ -71,16 +71,71 @@ def choose_rank_for_energy(
     return max(1, r)
 
 
+def classify_energy_severity(rho_r: float, *, warn_threshold: float = 0.85) -> str:
+    """Classify squared Frobenius energy retention `rho_r` into PASS/INFO/WARN/RED."""
+    val = float(rho_r)
+    if val >= 0.95:
+        return "PASS"
+    if val >= float(warn_threshold):
+        return "INFO"
+    if val >= 0.70:
+        return "WARN"
+    return "RED"
+
+
+def _streaming_frobenius_sq_scaled(x: torch.Tensor, scale: float, *, row_chunk: int = 1024) -> float:
+    """Accumulate exact FP64 squared Frobenius norm of `x / scale` without full-matrix FP64 copy."""
+    if x.numel() == 0 or scale == 0.0:
+        return 0.0
+    s_f = float(scale)
+    acc = 0.0
+    n_rows = int(x.shape[0])
+    for r0 in range(0, n_rows, row_chunk):
+        blk = x[r0 : r0 + row_chunk].to(dtype=torch.float64) / s_f
+        acc += float((blk * blk).sum().item())
+    return acc
+
+
+def _compute_erank_bounds(
+    s_r_f64: torch.Tensor,
+    e_tot_scaled: float,
+    max_r: int,
+) -> tuple[float, float]:
+    """Return `(erank_top_r, erank_upper_bound)` using flat-tail energy residual (never mislabeled)."""
+    s_pos = torch.clamp(s_r_f64, min=0.0)
+    s_sum = float(s_pos.sum().item())
+    if s_sum <= 0.0 or e_tot_scaled <= 0.0:
+        return 0.0, 0.0
+    p_top = s_pos / s_sum
+    nz = p_top[p_top > 0.0]
+    erank_top_r = math.exp(float(-(nz * torch.log(nz)).sum().item()))
+    kept_e = float((s_pos * s_pos).sum().item())
+    e_tail = max(0.0, e_tot_scaled - kept_e)
+    rem = max(0, int(max_r) - int(s_pos.numel()))
+    if e_tail <= 0.0 or rem <= 0:
+        return erank_top_r, erank_top_r
+    sigma_tail = math.sqrt(e_tail / float(rem))
+    full_sum = s_sum + float(rem) * sigma_tail
+    p_head = s_pos / full_sum
+    nz_h = p_head[p_head > 0.0]
+    ent = float(-(nz_h * torch.log(nz_h)).sum().item())
+    p_t = sigma_tail / full_sum
+    if p_t > 0.0:
+        ent += -float(rem) * p_t * math.log(p_t)
+    return erank_top_r, math.exp(ent)
+
+
 def randomized_svd_lowrank(
     delta_w: torch.Tensor,
     rank: int,
     *,
-    oversampling: int = 8,
+    oversampling: int = 16,
     n_iter: int = 2,
     seed: int = 0,
     energy_threshold: float | None = None,
     snap_ranks: Sequence[int] | None = None,
     out_dtype: torch.dtype | None = None,
+    warn_energy_threshold: float = 0.85,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     """Compute low-rank factors `(A, B)` such that `B @ A ~= delta_w` (`lora_alpha == r`).
 
@@ -128,6 +183,13 @@ def randomized_svd_lowrank(
             {
                 "rank": r_zero,
                 "energy_captured": 1.0,
+                "rho_r": 1.0,
+                "eps_r": 0.0,
+                "sigma_1": 0.0,
+                "stable_rank": 0.0,
+                "erank_top_r": 0.0,
+                "erank_upper_bound": 0.0,
+                "severity": "PASS",
                 "kept_energy": 0.0,
                 "total_energy": 0.0,
                 "fro_norm": 0.0,
@@ -136,12 +198,11 @@ def randomized_svd_lowrank(
             },
         )
 
-    # Max-abs scaling prevents FP32 underflow at 1e-23 / overflow at 1e20 while avoiding
-    # redundant full-matrix FP64 scratch for large normal-range matrices (RT1-08, RT3-P0-2).
-    x_scaled = x_f64 / scale
-    fro_norm_scaled = float(torch.linalg.norm(x_scaled, ord="fro").item())
+    # Streaming FP64 exact E_tot = ||dW||_F^2 scaled by max-abs prevents overflow/underflow.
+    total_energy_scaled = _streaming_frobenius_sq_scaled(x_det, scale_raw)
+    fro_norm_scaled = math.sqrt(max(0.0, total_energy_scaled))
     fro_norm = fro_norm_scaled * scale
-    total_energy_scaled = fro_norm_scaled * fro_norm_scaled
+    x_scaled = x_f64 / scale
     x = x_scaled.to(dtype=torch.float32) if use_f64 else x_scaled
 
     q_dim = min(max_r, r_req + int(oversampling))
@@ -190,7 +251,13 @@ def randomized_svd_lowrank(
     fro_err = fro_err_scaled * scale
     rel_err = fro_err_scaled / fro_norm_scaled if fro_norm_scaled > 0.0 else 0.0
     kept_e_scaled = float((s_r * s_r).sum().item())
-    energy_cap = kept_e_scaled / total_energy_scaled if total_energy_scaled > 0.0 else 1.0
+    rho_r = min(1.0, max(0.0, kept_e_scaled / total_energy_scaled)) if total_energy_scaled > 0.0 else 1.0  # fmt: skip
+    eps_r = math.sqrt(max(0.0, 1.0 - rho_r))
+    s1_scaled = float(s_sub[0].to(dtype=torch.float64).item()) if s_sub.numel() > 0 else 0.0
+    sigma_1 = s1_scaled * scale
+    stable_rank = (total_energy_scaled / (s1_scaled * s1_scaled)) if s1_scaled > 0.0 else 0.0
+    erank_top_r, erank_upper = _compute_erank_bounds(s_r, total_energy_scaled, max_r)
+    energy_cap = rho_r
     scale_sq = scale * scale
     if math.isfinite(scale_sq) and scale_sq > 0.0:
         total_energy = total_energy_scaled * scale_sq
@@ -205,6 +272,13 @@ def randomized_svd_lowrank(
     stats: dict[str, Any] = {
         "rank": int(r_eff),
         "energy_captured": energy_cap,
+        "rho_r": rho_r,
+        "eps_r": eps_r,
+        "sigma_1": sigma_1,
+        "stable_rank": stable_rank,
+        "erank_top_r": erank_top_r,
+        "erank_upper_bound": erank_upper,
+        "severity": classify_energy_severity(rho_r, warn_threshold=warn_energy_threshold),
         "kept_energy": kept_energy,
         "total_energy": total_energy,
         "fro_norm": fro_norm,

@@ -28,7 +28,9 @@ import torch
 
 from ..core.kernels.shells import (
     _MOE3D_CUSTOM_OP_MODE,
+    _register_triton_or_custom_op,
     _step_moe3d_captured_impl,
+    _wrap_launch,
     check_epilogue_supported,
 )
 from ..core.kernels.shells import (
@@ -102,6 +104,26 @@ def _apply_lazy_wd_catchup_kernel(
         tl.store(kahan_ptr + base, k_new, mask=m)
     else:
         tl.store(p_ptr + base, (w * c).to(p_ptr.dtype.element_ty), mask=m)
+
+
+def _apply_lazy_wd_catchup_impl(
+    p_2d: torch.Tensor, kahan_arg: torch.Tensor, eff_mask: torch.Tensor,
+    catchup_t: torch.Tensor, expert_numel: int, has_kahan: bool,
+) -> None:  # fmt: skip
+    n_slots = int(p_2d.shape[0])
+    _wrap_launch(_apply_lazy_wd_catchup_kernel)[(n_slots, triton.cdiv(expert_numel, 256))](
+        p_2d, kahan_arg, eff_mask, catchup_t, expert_numel, HAS_KAHAN=has_kahan, BLOCK=256
+    )
+
+
+_LAZY_WD_OP_MODE: str = _register_triton_or_custom_op(
+    [(
+        "zipsr_adamw::moe3d_lazy_wd_catchup",
+        _apply_lazy_wd_catchup_impl,
+        ("p_2d", "kahan_arg"),
+        lambda p_2d, kahan_arg, eff_mask, catchup_t, expert_numel, has_kahan: None,
+    )]
+)
 
 
 _WARNED_MOE3D_CPU_FALLBACK: bool = False
@@ -188,7 +210,7 @@ def launch_zipsr_moe3d_step(
     check_epilogue_supported(epilogue)
     if int(epilogue) == 4:
         raise NotImplementedError(
-            "Use kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
+            "Use runtime.kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
         )
     use_captured = bool(
         capturable or isinstance(state.get("step"), torch.Tensor) or isinstance(lr, torch.Tensor)
@@ -295,22 +317,24 @@ def launch_zipsr_moe3d_step(
 
     lr_t = _get_moe3d_lr_tensor(dev, lr) if use_captured else None
     expert_steps = state["expert_steps"]
+    eff_lr_t: torch.Tensor | None = None
+    eff_sc_ok: torch.Tensor | None = None
+    safe_lr_sc_t = lr_sc_t
     if has_lr_scale:
-        sc_active = ((lr_sc_t.abs() < FP32_MAX) & (lr_sc_t > 0.0)).to(dtype=torch.int64)
-        if lr_t is not None:
-            sc_active = sc_active * torch.isfinite(lr_t).to(dtype=torch.int64)
-        elif not math.isfinite(float(lr)):
-            sc_active = sc_active * 0
-        expert_steps.add_(eff_mask.to(dtype=torch.int64) * sc_active)
-    elif math.isfinite(float(lr)):
+        eff_lr_t = lr_t if lr_t is not None else torch.full((), float(lr), dtype=torch.float32, device=dev)  # fmt: skip
+        lr_ok_t = torch.isfinite(eff_lr_t) & (eff_lr_t >= 0.0) & (eff_lr_t.abs() < FP32_MAX)
+        sc_ok_t = torch.isfinite(lr_sc_t) & (lr_sc_t > 0.0) & (lr_sc_t.abs() < FP32_MAX)
+        eff_prod_t = eff_lr_t * torch.where(lr_ok_t & sc_ok_t, lr_sc_t, torch.zeros_like(lr_sc_t))
+        eff_sc_ok = lr_ok_t & sc_ok_t & torch.isfinite(eff_prod_t) & (eff_prod_t >= 0.0) & (eff_prod_t.abs() < FP32_MAX)  # fmt: skip
+        safe_lr_sc_t = torch.where(eff_sc_ok, lr_sc_t, torch.zeros_like(lr_sc_t))
+        expert_steps.add_(eff_mask.to(dtype=torch.int64) * eff_sc_ok.to(dtype=torch.int64))
+    elif math.isfinite(float(lr)) and 0.0 <= float(lr) < FP32_MAX:
         expert_steps.add_(eff_mask.to(dtype=torch.int64))
     kahan_buf = state.get("kahan_i8")
     if kahan_buf is None and int(weight_mode) == WEIGHT_MODE_BF16_INT8_KAHAN:
         kahan_buf = torch.zeros_like(p_2d, dtype=torch.int8)
         state["kahan_i8"] = kahan_buf
-    kahan_arg = (
-        kahan_buf if kahan_buf is not None else dummies["dummy_i8"] if use_captured else p_2d
-    )
+    kahan_arg = kahan_buf if kahan_buf is not None else dummies["dummy_i8"]
 
     use_lazy_wd = (
         eff_policy == "lazy_exact"
@@ -327,9 +351,14 @@ def launch_zipsr_moe3d_step(
         if use_captured or has_lr_scale or isinstance(l_raw, torch.Tensor):
             l_acc_t = l_raw if isinstance(l_raw, torch.Tensor) else torch.tensor(float(l_raw or 0.0), dtype=torch.float32, device=dev)  # fmt: skip
             state["log_decay_acc"] = l_acc_t
-            eff_lr_t = lr_t if lr_t is not None else torch.full((), float(lr), dtype=torch.float32, device=dev)  # fmt: skip
-            eff_sc_ok = (lr_sc_t.abs() < FP32_MAX) & (lr_sc_t > 0.0) & torch.isfinite(eff_lr_t)
-            prod_t = eff_lr_t * torch.where(eff_sc_ok, lr_sc_t, torch.zeros_like(lr_sc_t)) * float(weight_decay)  # fmt: skip
+            if eff_lr_t is None or eff_sc_ok is None:
+                eff_lr_t = lr_t if lr_t is not None else torch.full((), float(lr), dtype=torch.float32, device=dev)  # fmt: skip
+                lr_ok_t = torch.isfinite(eff_lr_t) & (eff_lr_t >= 0.0) & (eff_lr_t.abs() < FP32_MAX)
+                sc_ok_t = torch.isfinite(lr_sc_t) & (lr_sc_t > 0.0) & (lr_sc_t.abs() < FP32_MAX)
+                eff_prod_t = eff_lr_t * torch.where(lr_ok_t & sc_ok_t, lr_sc_t, torch.zeros_like(lr_sc_t))  # fmt: skip
+                eff_sc_ok = lr_ok_t & sc_ok_t & torch.isfinite(eff_prod_t) & (eff_prod_t >= 0.0) & (eff_prod_t.abs() < FP32_MAX)  # fmt: skip
+                safe_lr_sc_t = torch.where(eff_sc_ok, lr_sc_t, torch.zeros_like(lr_sc_t))
+            prod_t = eff_lr_t * safe_lr_sc_t * float(weight_decay)
             step_ld_t = torch.where(eff_sc_ok & (prod_t > 0.0), torch.log1p(-torch.clamp(prod_t, min=0.0, max=1.0 - 1e-7)), torch.zeros_like(prod_t))  # fmt: skip
             l_prev_t, l_next_t = l_acc_t.clone(), l_acc_t + step_ld_t
             catchup_t = torch.where(
@@ -341,14 +370,22 @@ def launch_zipsr_moe3d_step(
             e_acc.copy_(torch.where((eff_mask > 0) & eff_sc_ok, l_next_t, e_acc))
         else:
             l_prev_f = float(l_raw or 0.0)
-            lr_ok_f = math.isfinite(float(lr))
+            lr_ok_f = math.isfinite(float(lr)) and 0.0 <= float(lr) < FP32_MAX
             l_next_f = l_prev_f + (compute_step_log_decay(float(lr), float(weight_decay)) if lr_ok_f else 0.0)  # fmt: skip
             catchup_t = torch.exp(torch.clamp(l_prev_f - e_acc, max=0.0)) if lr_ok_f else torch.ones_like(e_acc)  # fmt: skip
-            state["log_decay_acc"] = l_next_f
+            if isinstance(l_raw, torch.Tensor):
+                l_raw.fill_(l_next_f)
+            else:
+                state["log_decay_acc"] = torch.tensor(l_next_f, dtype=torch.float32, device=dev)
             if lr_ok_f:
                 e_acc.copy_(torch.where(eff_mask > 0, torch.full_like(e_acc, l_next_f), e_acc))
         has_kahan_cu = kahan_buf is not None and p_2d.dtype == torch.bfloat16
-        _apply_lazy_wd_catchup_kernel[(n_slots, triton.cdiv(expert_numel, 256))](p_2d, kahan_arg, eff_mask, catchup_t, expert_numel, HAS_KAHAN=has_kahan_cu, BLOCK=256)  # fmt: skip
+        catchup_fn = (
+            torch.ops.zipsr_adamw.moe3d_lazy_wd_catchup
+            if _LAZY_WD_OP_MODE in ("triton_op", "custom_op")
+            else _apply_lazy_wd_catchup_impl
+        )
+        catchup_fn(p_2d, kahan_arg, eff_mask, catchup_t, int(expert_numel), has_kahan_cu)
     has_id_map = expert_id_map is not None
     id_map_arg = (
         expert_id_map.to(device=dev, dtype=torch.int64).contiguous()
@@ -373,7 +410,7 @@ def launch_zipsr_moe3d_step(
         )
         cap_fn(
             p_2d, g_2d, state["m_q"], state["m_scale"], state["v_q"], state["v_scale"],
-            kahan_arg, eff_mask, expert_steps, id_map_arg, lr_sc_t, lr_t,
+            kahan_arg, eff_mask, expert_steps, id_map_arg, safe_lr_sc_t, lr_t,
             packed_tbl, sqrt_pair_u64, mon_row_arg, mon_cnt_arg,
             int(expert_numel), int(blocks_per_expert),
             float(beta1), float(beta2), float(eps), float(weight_decay),
@@ -396,7 +433,7 @@ def launch_zipsr_moe3d_step(
     ep_id = EPILOGUE_MONITOR if has_monitor else int(epilogue)
     zipsr_adamw_4bit_moe3d_v3_kernel[grid](
         p_2d, g_2d, state["m_q"], state["m_scale"], state["v_q"], state["v_scale"],
-        kahan_arg, eff_mask, expert_steps, id_map_arg, lr_sc_t,
+        kahan_arg, eff_mask, expert_steps, id_map_arg, safe_lr_sc_t,
         expert_numel, blocks_per_expert, float(lr),
         float(beta1), float(beta2), float(eps), float(weight_decay),
         float(eco_ef_gain), float(eco_ef_cap), int(to_signed_i64(base_seed)),

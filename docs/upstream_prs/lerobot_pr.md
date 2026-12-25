@@ -6,6 +6,7 @@
   - `src/lerobot/optim/optimizers.py` (`@OptimizerConfig.register_subclass("zipsr_adamw")`, mirroring merged **`PraxisAdamWConfig`** precedent at `src/lerobot/optim/optimizers.py:238-267` — *"AdamW for the bfloat16 Praxis-1 weights, with stochastic rounding"*)
   - `src/lerobot/optim/factory.py` (optional factory dispatch if not handled via `build()`)
 - **Reference Package & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.5`, `arXiv:2612.32866` [`cs.LG`])
+- **Sync Note (2026-12-26)**: Current codebase baseline is `v0.2.8` patch `5` (`arXiv:2612.32866` `v2`; historical benchmarks below measured on `v0.2.5`). Upstream status: draft PR package (unsubmitted). `profile=` (`llm_pretrain` / `llm_sft` / `vla_continuous` / `rlvr_colocated` / `moe_sparse`) and `Keep-7-Default` (`philox_rounds=7`) landed in `v0.2.8` patch `5`; update API examples to `profile=` before opening.
 
 ## Human-Review & Governance Gate (`.github/PULL_REQUEST_TEMPLATE.md:165`)
 

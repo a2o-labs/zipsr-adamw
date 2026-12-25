@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
 import warnings
 from typing import Any
@@ -201,17 +202,28 @@ def validate_state_tensor_dtypes(state_map: dict[Any, dict[str, Any]]) -> None:
                 )
 
 
+def _assert_no_dataclasses(obj: Any, ctx: str) -> None:
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        raise ValueError(f"Custom dataclass {type(obj).__name__} forbidden inside {ctx}.")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_no_dataclasses(v, f"{ctx}[{k!r}]")
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            _assert_no_dataclasses(v, f"{ctx}[{i}]")
+
+
 def serialize_state_dict(optimizer: Any, sd: dict[str, Any]) -> dict[str, Any]:
-    """Attach Schema v2 `zipsr_meta`, `ema_world_size`, and logical `param_shape` metadata."""
+    """Attach Schema v2 `zipsr_meta`, `ema_world_size`, and JSON-safe `param_shapes` metadata."""
     meta = optimizer._build_meta()
-    sd["zipsr_meta"] = meta
     ws = int(meta["ema_world_size"])
-    pid_to_shape: dict[Any, tuple[int, ...]] = {}
+    pid_to_shape: dict[Any, list[int]] = {}
     for g_live, g_saved in zip(optimizer.param_groups, sd.get("param_groups", []), strict=False):
         for p_live, pid_saved in zip(
             g_live.get("params", ()), g_saved.get("params", ()), strict=False
         ):
-            pid_to_shape[pid_saved] = resolve_logical_param_shape(p_live)
+            pid_to_shape[pid_saved] = [int(d) for d in resolve_logical_param_shape(p_live)]
+    param_shapes: dict[str, list[int]] = {}
     for pid, st in list(sd.get("state", {}).items()):
         if not isinstance(st, dict):
             continue
@@ -221,18 +233,29 @@ def serialize_state_dict(optimizer: Any, sd: dict[str, Any]) -> dict[str, Any]:
             st_copy = dict(st_copy)
             st_copy["ema_world_size"] = ws
             needs_copy = True
-        cur_ps = st_copy.get("param_shape")
-        if (
-            "m_q" in st_copy
-            and (cur_ps is None or tuple(int(d) for d in cur_ps) == (0,))
-            and pid in pid_to_shape
-        ):
-            if not needs_copy:
-                st_copy = dict(st_copy)
-                needs_copy = True
-            st_copy["param_shape"] = pid_to_shape[pid]
+        cur_ps = st.get("param_shape")
+        if "param_shape" in st:
+            st_copy = dict(st_copy) if needs_copy else dict(st)
+            st_copy.pop("param_shape", None)
+            needs_copy = True
+        if "m_q" in st_copy:
+            if cur_ps is not None and tuple(int(d) for d in cur_ps) != (0,):
+                param_shapes[str(pid)] = [int(d) for d in cur_ps]
+            elif pid in pid_to_shape:
+                param_shapes[str(pid)] = pid_to_shape[pid]
+        for k, v in st_copy.items():
+            if not isinstance(v, (torch.Tensor, int, float)):
+                raise ValueError(
+                    f"Non-DCP-safe state leaf for param {pid}[{k}]: got {type(v).__name__}; "
+                    "expected torch.Tensor, int, or float."
+                )
         if needs_copy:
             sd["state"][pid] = st_copy
+    if param_shapes:
+        meta["param_shapes"] = param_shapes
+    _assert_no_dataclasses(meta, "zipsr_meta")
+    _assert_no_dataclasses(sd.get("param_groups", ()), "param_groups")
+    sd["zipsr_meta"] = meta
     return sd
 
 
@@ -326,6 +349,7 @@ def deserialize_load_state_dict(
     saved_state = state_dict["state"]
     optimizer._validate_state_tensor_dtypes(saved_state)
 
+    meta_shapes = meta.get("param_shapes", {}) if isinstance(meta, dict) else {}
     new_state: dict[nn.Parameter, dict[str, Any]] = {}
     for saved_pid, st_dict in saved_state.items():
         p_live = id_map.get(saved_pid)
@@ -333,6 +357,20 @@ def deserialize_load_state_dict(
             continue
         p_local = unwrap_local(p_live)
         logical_shape = resolve_logical_param_shape(p_live)
+        raw_meta_sh = (
+            meta_shapes.get(str(saved_pid), meta_shapes.get(saved_pid))
+            if isinstance(meta_shapes, dict)
+            else None
+        )
+        if p_local.numel() == 0:
+            ms_tup = tuple(int(d) for d in raw_meta_sh) if raw_meta_sh is not None else ()
+            ls_tup = tuple(int(d) for d in st_dict["param_shape"]) if st_dict.get("param_shape") is not None else ()  # fmt: skip
+            if ms_tup and ms_tup != (0,):
+                logical_shape = ms_tup
+            elif ls_tup and ls_tup != (0,):
+                logical_shape = ls_tup
+            elif not logical_shape or logical_shape == (0,):
+                raise ValueError(f"Missing logical shape for empty/offloaded param {saved_pid}; supply zipsr_meta['param_shapes'] or logical-shape registry (DCP stripped? check allow_dcp_stripped=False).")  # fmt: skip
         p_numel = int(math.prod(logical_shape))
         target_dev = p_local.device if _map_device is None else torch.device(_map_device)
         cached_info = optimizer._param_index_cache.get(id(p_live))

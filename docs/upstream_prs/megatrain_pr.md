@@ -3,6 +3,7 @@
 - **Status**: Draft PR package — **Tier 3** (low upstream velocity: `DLYuanGod/MegaTrain` has had no commits since `2026-08-31`; for human review BEFORE opening)
 - **Upstream Target**: `DLYuanGod/MegaTrain` (audited ref `9d88c6898d83da6a`, `2026-08-31`, `Apache-2.0`; files: `infinity/optimizer.py`, `infinity/model/cpu_master.py`, `examples/sft/train.py`)
 - **Reference Package & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.5`, `arXiv:2612.32866` [`cs.LG`])
+- **Sync Note (2026-12-26)**: Current codebase baseline is `v0.2.8` patch `5` (`arXiv:2612.32866` `v2`; historical benchmarks below measured on `v0.2.5`). Upstream status: draft PR package (Tier 3; unsubmitted). `profile=` (`llm_pretrain` / `llm_sft` / `vla_continuous` / `rlvr_colocated` / `moe_sparse`) and `Keep-7-Default` (`philox_rounds=7`) landed in `v0.2.8` patch `5`; update API examples to `profile=` before opening.
 
 ## Summary
 

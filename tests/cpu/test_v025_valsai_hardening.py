@@ -35,7 +35,7 @@ from zipsr_adamw.grouping import split_zipsr_named_params
 def test_fnv64_signed_zero_canonicalization_and_integer_preservation() -> None:
     import zipsr_adamw
 
-    assert zipsr_adamw.__version__ == "0.2.8.4"
+    assert zipsr_adamw.__version__ == "0.2.8.5"
     # BF16 / FP16: 8 signed zeros (-0.0 = 0x8000) vs +0.0 (0x0000).
     for dt in (torch.bfloat16, torch.float16):
         t_pos = torch.zeros(128, dtype=dt)
@@ -309,7 +309,7 @@ def test_qwen36_mtp_norms_adaln_builder_and_calc_specs() -> None:
         if id(m_dit.transformer_blocks[0].norm1.linear.weight) in {id(p) for p in g["params"]}
     )
     assert grp_q["fp32_state"] is False
-    assert grp_q["cautious_exempt"] is True
+    assert grp_q["cautious_exempt"] is False
 
     # Calculator entries for Qwen3.5-4B and Qwen3.6-35B-A3B.
     r35 = calc.evaluate_config(
@@ -433,7 +433,7 @@ def test_redteam_v025_regressions() -> None:
     )
     assert ada_grp["fp32_state"] is False
     assert ada_grp["zipsr_norm"] is False
-    assert ada_grp["cautious_exempt"] is True
+    assert ada_grp["cautious_exempt"] is False
 
     # RT2-3 & RT2-4: dual-paged Kahan stale residual clearing + wise_ft_blend flush/cache invalidation.
     class _CacheStub:

@@ -34,6 +34,42 @@ import torch.nn as nn
 from .._dtensor import unwrap_local as _unwrap_local
 
 CONV_MODULES = (nn.Conv1d, nn.Conv2d, nn.Conv3d)
+_NORM_TYPES: tuple[type[nn.Module], ...] = tuple(
+    t
+    for t in (
+        nn.LayerNorm,
+        getattr(nn, "RMSNorm", None),
+        nn.GroupNorm,
+        nn.BatchNorm1d,
+        nn.BatchNorm2d,
+        nn.BatchNorm3d,
+        nn.InstanceNorm1d,
+        nn.InstanceNorm2d,
+        nn.InstanceNorm3d,
+    )
+    if t is not None
+)
+_ADALN_CLASS_SUBSTRINGS: tuple[str, ...] = (
+    "AdaLayerNorm",
+    "AdaRMSNorm",
+    "AdaGroupNorm",
+    "LayerNormZero",
+    "RMSNormZero",
+    "LayerNormContinuous",
+)
+
+
+def _orig_class_names(module: nn.Module) -> tuple[str, ...]:
+    """Unwrap FSDP2 dynamic `FSDP<Orig>` subclasses by walking `__mro__`."""
+    out: list[str] = []
+    for cls in type(module).__mro__:
+        cname = cls.__name__
+        if cls in (object, nn.Module) or cname == "FSDPModule":
+            continue
+        if cname.startswith("FSDP") and any(b.__name__ == "FSDPModule" for b in cls.__bases__):
+            continue
+        out.append(cname)
+    return tuple(out) or (type(module).__name__,)
 
 
 def _dedup_tuple(*parts: Sequence[str]) -> tuple[str, ...]:
@@ -91,23 +127,12 @@ class ArchProfile:
             raise ValueError("ArchProfile JSON must be an object containing 'name'.")
         fset_fields = {"norm_class_names", "repeating_block_tokens", "moe_grouped_leaf_tokens"}
         tup_fields = {
-            "embed_module_tokens",
-            "direct_embed_param_tokens",
-            "norm_name_tokens",
-            "norm_suffixes",
-            "conv_name_tokens",
-            "conv_suffixes",
-            "always_fp32_conv_tokens",
-            "patch_embed_tokens",
-            "ssm_fp32_tokens",
-            "modality_fp32_tokens",
-            "head_only_modality_fp32_tokens",
-            "adaln_class_prefixes",
-            "moe_grouped_name_tokens",
-            "moe_grouped_prefixes",
-            "non_moe_3d_reject_tokens",
-            "cautious_exempt_tokens",
-        }
+            "embed_module_tokens", "direct_embed_param_tokens", "norm_name_tokens", "norm_suffixes",
+            "conv_name_tokens", "conv_suffixes", "always_fp32_conv_tokens", "patch_embed_tokens",
+            "ssm_fp32_tokens", "modality_fp32_tokens", "head_only_modality_fp32_tokens",
+            "adaln_class_prefixes", "moe_grouped_name_tokens", "moe_grouped_prefixes",
+            "non_moe_3d_reject_tokens", "cautious_exempt_tokens",
+        }  # fmt: skip
         kw: dict[str, Any] = {"name": str(data["name"])}
         for key in fset_fields:
             if key in data:
@@ -149,201 +174,11 @@ def merge_arch_profiles(name: str, profiles: Sequence[ArchProfile]) -> ArchProfi
     )
 
 
-_EMBED_CORE = (
-    "wte", "wpe", "embed_tokens", "embeddings", "embed_tokens_per_layer",
-    "ngram_embedding", "position_embedding_table", "tok_embeddings", "tok_emb",
-    "word_embeddings", "position_embeddings", "token_embedding", "pos_embedding", "pos_emb",
-)  # fmt: skip
-_NORM_CORE = (
-    "norm", "norm1", "norm2", "ln_1", "ln_2", "ln_f", "ln1", "ln2", "lnf",
-    "layernorm", "layer_norm", "rmsnorm", "rms_norm", "input_layernorm",
-    "post_attention_layernorm", "final_layernorm", "pre_feedforward_layernorm",
-    "post_feedforward_layernorm", "post_feedforward_layernorm_1",
-    "post_feedforward_layernorm_2", "pre_norm", "post_norm", "hc_norm",
-    "norm_conv", "norm_key", "norm_query", "operator_norm", "post_operator_norm",
-    "post_ffn_norm", "embedding_norm", "q_layernorm", "k_layernorm", "q_a_layernorm",
-    "kv_a_layernorm", "norm_f", "enorm", "hnorm", "q_norm", "k_norm", "qk_norm", "o_norm", "g_norm",
-    "attn_norm", "ffn_norm", "vlln", "per_layer_projection_norm",
-    "pre_fc_norm_embedding", "pre_fc_norm_hidden",
-)  # fmt: skip
-_LLM_DENSE_PROFILE = ArchProfile(
-    name="llm_dense",
-    embed_module_tokens=_EMBED_CORE,
-    direct_embed_param_tokens=_EMBED_CORE,
-    norm_class_names=frozenset(
-        {
-            "LayerNorm",
-            "RMSNorm",
-            "GroupNorm",
-            "BatchNorm1d",
-            "BatchNorm2d",
-            "BatchNorm3d",
-            "InstanceNorm1d",
-            "InstanceNorm2d",
-            "LlamaRMSNorm",
-            "GemmaRMSNorm",
-            "Qwen2RMSNorm",
-        }  # fmt: skip
-    ),
-    norm_name_tokens=_NORM_CORE,
-    modality_fp32_tokens=("block_inject_weight", "index_qk_proj"),
-    repeating_block_tokens=frozenset({"blocks", "layers", "decoder_layers", "encoder_layers"}),
-    cautious_exempt_tokens=(
-        "lm_head",
-        "embed_tokens",
-        "embeddings",
-        "embed_tokens_per_layer",
-        "ngram_embedding",
-        "position_embedding_table",
-        "wte",
-        "wpe",
-        "tok_embeddings",
-        "word_embeddings",
-        "position_embeddings",
-        "per_layer_input_gate",
-        "block_inject_weight",
-        "input_mix_weight_down",
-        "input_mix_weight_up",
-        "index_qk_proj",
-        "o_norm",
-        "g_norm",
-    ),  # fmt: skip
+_BUILTIN_PROFILES_DATA: dict[str, dict[str, Any]] = json.loads(
+    Path(__file__).with_name("arch_profiles.json").read_text(encoding="utf-8")
 )
-_VLM_PROFILE = ArchProfile(
-    name="vlm",
-    direct_embed_param_tokens=(
-        "pos_embed",
-        "cls_token",
-        "register_tokens",
-        "mask_token",
-        "mask_tokens",
-        "spatial_pos_embed",
-        "temporal_pos_embed",
-        "predictor_pos_embed",
-        "encoder_1d_feature_pos_embed",
-        "decoder_pos_embed",
-        "img_mod_embed",
-        "video_mod_embed",
-        "position_embedding",
-        "storage_tokens",
-    ),  # fmt: skip
-    patch_embed_tokens=("patch_embed", "patch_embedder", "patch_embedding", "patch_embed_img"),
-    always_fp32_conv_tokens=("patch_embed", "patch_embedder", "patch_embedding", "patch_embed_img"),
-    modality_fp32_tokens=("deepstack_merger_list",),
-    non_moe_3d_reject_tokens=(
-        "patch_embed",
-        "patch_embedder",
-        "patch_embedding",
-        "patch_embed_img",
-        "position_embedding_table",
-        "ngram_embedding",
-        "attn",
-        "self_attn",
-    ),  # fmt: skip
-)
-_DIT_PROFILE = ArchProfile(
-    name="dit_diffusion",
-    modality_fp32_tokens=(
-        "t_embedder",
-        "time_embed",
-        "timestep_embedder",
-        "timestep_encoder",
-        "diffusion_step_encoder",
-        "time_text_embed",
-        "condition_embedder",
-        "time_mlp_in",
-        "time_mlp_out",
-        "adaln_modulation",
-        "sigma_embed",
-        "guidance_in",
-        "guidance_embedder",
-        "scale_shift_table",
-        "time_guidance_embed",
-        "double_stream_modulation_img",
-        "double_stream_modulation_txt",
-        "single_stream_modulation",
-    ),  # fmt: skip
-    head_only_modality_fp32_tokens=("proj_out", "proj_out_1", "proj_out_2", "norm_out"),
-    always_fp32_conv_tokens=("final_conv",),
-    repeating_block_tokens=frozenset(
-        {
-            "double_blocks",
-            "single_blocks",
-            "joint_blocks",
-            "down_blocks",
-            "up_blocks",
-            "mid_block",
-            "transformer_blocks",
-            "single_transformer_blocks",
-        }  # fmt: skip
-    ),
-    adaln_class_prefixes=("AdaLayerNorm", "AdaRMSNorm"),
-)
-_VLA_PROFILE = ArchProfile(
-    name="vla_robotics",
-    direct_embed_param_tokens=("action_queries",),
-    modality_fp32_tokens=(
-        "action_in_proj",
-        "action_out_proj",
-        "action_head",
-        "action_encoder",
-        "action_decoder",
-        "action_time_mlp_in",
-        "action_time_mlp_out",
-        "state_proj",
-        "state_encoder",
-        "proprio_proj",
-        "final_layer",
-        "encoder_robot_state_input_proj",
-        "encoder_env_state_input_proj",
-        "encoder_latent_input_proj",
-        "vae_encoder_robot_state_input_proj",
-        "vae_encoder_action_input_proj",
-        "vae_encoder_latent_output_proj",
-    ),  # fmt: skip
-)
-_MOE_PROFILE = ArchProfile(
-    name="moe",
-    moe_grouped_name_tokens=("experts", "routed_experts", "moe_experts", "moe"),
-    moe_grouped_prefixes=("expert_", "experts_"),
-    moe_grouped_leaf_tokens=frozenset({"w13", "w2", "gate_up_proj", "down_proj"}),
-    cautious_exempt_tokens=("router", "mlp.gate", "gate", "shared_expert_gate"),
-)
-_SSM_PROFILE = ArchProfile(
-    name="ssm",
-    conv_name_tokens=("conv", "conv1d", "short_conv", "dconv", "causal_conv"),
-    conv_suffixes=("_conv", "_conv1d", "_short_conv", "_dconv", "_causal_conv"),
-    always_fp32_conv_tokens=("short_conv", "causal_conv", "dconv"),
-    non_moe_3d_reject_tokens=("conv1d", "conv", "short_conv", "dconv", "causal_conv"),
-    ssm_fp32_tokens=("a_log", "dt_bias"),
-    cautious_exempt_tokens=(
-        "conv",
-        "conv1d",
-        "q_conv1d",
-        "k_conv1d",
-        "v_conv1d",
-        "short_conv",
-        "dconv",
-        "causal_conv",
-        "a_log",
-        "dt_bias",
-        "in_proj_a",
-        "in_proj_b",
-        "a_proj",
-        "b_proj",
-    ),  # fmt: skip
-)
-
 _PROFILE_REGISTRY: dict[str, ArchProfile] = {
-    p.name: p
-    for p in (
-        _LLM_DENSE_PROFILE,
-        _VLM_PROFILE,
-        _DIT_PROFILE,
-        _VLA_PROFILE,
-        _MOE_PROFILE,
-        _SSM_PROFILE,
-    )
+    name: ArchProfile.from_json(spec) for name, spec in _BUILTIN_PROFILES_DATA.items()
 }
 _DEFAULT_PROFILE = merge_arch_profiles("default", tuple(_PROFILE_REGISTRY.values()))
 _PROFILE_REGISTRY["default"] = _DEFAULT_PROFILE
@@ -464,6 +299,20 @@ def is_moe_router_param_name(name: str) -> bool:
     return bool(len(segs) >= 3 and segs[-2] == "gate" and segs[-1] in ("weight", "bias") and any(s in _MOE_ROUTER_CONTEXT_TOKENS for s in segs[:-2]))  # fmt: skip
 
 
+def is_moe_router_2d_param(name: str, param: torch.Tensor) -> bool:
+    """Match 2D `[E, d]` MoE `gate`/`router` weights for FP32 promotion and Cautious exemption."""
+    if param.ndim != 2 or min(int(param.shape[0]), int(param.shape[1])) > 256:
+        return False
+    segs = tuple(s for s in str(name).lower().split(".") if s)
+    if not segs:
+        return False
+    if len(segs) >= 2 and segs[-2] == "router" and segs[-1] in ("weight", "bias"):
+        return True
+    if segs[-1] == "router" or (segs[-1] == "gate" and any(s in _MOE_ROUTER_CONTEXT_TOKENS for s in segs[:-1])):  # fmt: skip
+        return True
+    return is_moe_router_param_name(name)
+
+
 def is_ssm_tier2_param_name(name: str) -> bool:
     """Match Tier-2 SSM conv1d / narrow gating projections (default FP32 state, opt-in FP32 weight)."""
     return name_matches_segments(name, _SSM_TIER2_TOKENS)
@@ -493,16 +342,17 @@ def is_inside_repeating_block(name: str, profile: ArchProfile = _DEFAULT_PROFILE
 
 
 def is_adaln_module(module: nn.Module, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
-    return type(module).__name__.startswith(profile.adaln_class_prefixes)
+    toks = _dedup_tuple(_ADALN_CLASS_SUBSTRINGS, profile.adaln_class_prefixes)
+    return any(cname.lstrip("_").startswith(tok) for cname in _orig_class_names(module) for tok in toks)  # fmt: skip
 
 
 def is_1d_norm_module(module: nn.Module, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
-    cls_name = type(module).__name__
-    if cls_name in profile.norm_class_names or "RMSNorm" in cls_name or "LayerNorm" in cls_name:
+    if isinstance(module, _NORM_TYPES):
         return True
-    return isinstance(
-        module, (nn.LayerNorm, nn.GroupNorm, nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)
-    )
+    for cls_name in _orig_class_names(module):
+        if cls_name in profile.norm_class_names or "RMSNorm" in cls_name or "LayerNorm" in cls_name:
+            return True
+    return False
 
 
 def is_embedding_module(
@@ -582,7 +432,7 @@ def is_moe_grouped_tensor(
             is_conv_segment(seg, profile) for seg in segs
         ):
             return False
-    if module is not None and type(module).__name__.endswith("Experts"):
+    if module is not None and any(cn.endswith("Experts") for cn in _orig_class_names(module)):
         return True
     if not name:
         return False
@@ -698,33 +548,13 @@ def resolve_preset(
 
 
 __all__ = [
-    "CONV_MODULES",
-    "EMB_ROWV_BLOCK_C",
-    "EMB_STATE_MODE_ALIASES",
-    "RLVR_PRESET_DEFAULTS",
-    "SUPPORTED_EMB_STATE_MODES",
-    "SUPPORTED_PRESETS",
-    "ArchProfile",
-    "GroupingPolicy",
-    "collect_module_maps",
-    "get_arch_profile",
-    "is_1d_norm_module",
-    "is_adaln_module",
-    "is_conv_param_name",
-    "is_conv_segment",
-    "is_embedding_module",
-    "is_inside_repeating_block",
-    "is_modality_fp32_param_name",
-    "is_moe_grouped_tensor",
-    "is_moe_router_param_name",
-    "is_norm_param_name",
-    "is_ssm_fp32_param_name",
-    "is_ssm_tier2_param_name",
-    "list_arch_profiles",
-    "merge_arch_profiles",
-    "name_matches_exempt_cautious",
-    "name_matches_segments",
-    "normalize_emb_state_mode",
-    "register_arch_profile",
-    "resolve_preset",
-]
+    "CONV_MODULES", "EMB_ROWV_BLOCK_C", "EMB_STATE_MODE_ALIASES", "RLVR_PRESET_DEFAULTS",
+    "SUPPORTED_EMB_STATE_MODES", "SUPPORTED_PRESETS", "ArchProfile", "GroupingPolicy",
+    "_orig_class_names", "collect_module_maps", "get_arch_profile", "is_1d_norm_module",
+    "is_adaln_module", "is_conv_param_name", "is_conv_segment", "is_embedding_module",
+    "is_inside_repeating_block", "is_modality_fp32_param_name", "is_moe_grouped_tensor",
+    "is_moe_router_2d_param", "is_moe_router_param_name", "is_norm_param_name",
+    "is_ssm_fp32_param_name", "is_ssm_tier2_param_name", "list_arch_profiles",
+    "merge_arch_profiles", "name_matches_exempt_cautious", "name_matches_segments",
+    "normalize_emb_state_mode", "register_arch_profile", "resolve_preset",
+]  # fmt: skip

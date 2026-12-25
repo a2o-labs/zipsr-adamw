@@ -133,7 +133,7 @@
     },
     {
       "cast_to_bf16_candidate": true,
-      "cautious_exempt": true,
+      "cautious_exempt": false,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": false,
@@ -565,7 +565,7 @@
     },
     {
       "cast_to_bf16_candidate": true,
-      "cautious_exempt": true,
+      "cautious_exempt": false,
       "emb_row_v_int8_m": false,
       "emb_state_mode": null,
       "fp32_state": false,

@@ -445,7 +445,7 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
         pin_memory=False,
     )
     assert _ws_pager.page_mode == "weights_and_states"
-    with pytest.raises(NotImplementedError, match="BF16 cold weights"):
+    with pytest.raises(ValueError, match="BF16 cold weights"), pytest.warns(FutureWarning, match="v0.4"):
         ExpertPagedZipSR(
             ZipSRAdamW(
                 [nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))],
@@ -455,7 +455,7 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
             page_mode="weights_and_states",
             cold_weight_dtype="fp8_e4m3",
         )
-    with pytest.raises(NotImplementedError, match="nvme_spill_dir"):
+    with pytest.raises(ValueError, match="nvme_spill_dir"), pytest.warns(FutureWarning, match="v0.4"):
         ExpertPagedZipSR(
             ZipSRAdamW(
                 [nn.Parameter(torch.randn(4, 64, 64, dtype=torch.bfloat16))],
@@ -481,7 +481,7 @@ def test_expert_paged_zipsr_cold_skip_and_30b_80b_budget() -> None:
 
 
 def test_rt12_fixes_and_public_graduation() -> None:
-    assert zipsr_adamw.__version__ == "0.2.8.4"
+    assert zipsr_adamw.__version__ == "0.2.8.5"
     assert "HostPolyakEMA" in zipsr_adamw.__all__, "Missing public export: HostPolyakEMA"
     for sym in (
         "ExpertPagedZipSR",

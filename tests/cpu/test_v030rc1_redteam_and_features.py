@@ -1080,4 +1080,4 @@ def test_scope_b_host_polyak_ema_restore_row_rms() -> None:
 
 
 def test_version_is_030rc1() -> None:
-    assert zipsr_adamw.__version__ == "0.2.8.4"
+    assert zipsr_adamw.__version__ == "0.2.8.5"

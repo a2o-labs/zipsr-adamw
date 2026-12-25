@@ -6,6 +6,7 @@
   - **v1 plugin (preferred minimal PR, `~35 LOC`)**: `src/llamafactory/v1/plugins/trainer_plugins/optimizers/optimizer.py:132-167` (`@OptimizerPlugin("zipsr_adamw").register()`, matching `create_muon_optimizer(model: HFModel, optim_config: PluginConfig)`)
   - **v0 fallback (separate PR if desired, `~45 LOC`)**: `src/llamafactory/hparams/finetuning_args.py`, `src/llamafactory/train/trainer_utils.py:527-550` (`create_custom_optimizer`), `src/llamafactory/extras/packages.py`
 - **Reference Package & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.5`, `arXiv:2612.32866` [`cs.LG`])
+- **Sync Note (2026-12-26)**: Current codebase baseline is `v0.2.8` patch `5` (`arXiv:2612.32866` `v2`; historical benchmarks below measured on `v0.2.5`). Upstream status: draft PR package (unsubmitted). `profile=` (`llm_pretrain` / `llm_sft` / `vla_continuous` / `rlvr_colocated` / `moe_sparse`) and `Keep-7-Default` (`philox_rounds=7`) landed in `v0.2.8` patch `5`; update API examples to `profile=` before opening.
 
 ## Human-Review & Governance Gate (`.github/CONTRIBUTING.md:53`)
 

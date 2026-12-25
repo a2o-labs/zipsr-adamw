@@ -154,13 +154,13 @@ def test_rt1_subclass_dcp_schema_convert_and_epilogue_guards() -> None:
     with pytest.raises(ValueError, match="m_codebook"):
         ot.load_state_dict(sd_bad, strict_meta=False, allow_dcp_stripped=True)
 
-    # RT1-P1-3: FP8/TE/TargetEMA fail closed upfront on dyn_signed.
+    # RT1-P1-3: FP8/TE/TargetEMA fail closed upfront with ValueError on dyn_signed.
     m_tgt = nn.Linear(128, 128, bias=False)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError, match="nf4"):
         attach_torchao_fp8_epilogue(m1, o1)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError, match="nf4"):
         attach_te_fp8_epilogue(m1, o1)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError, match="nf4"):
         attach_target_encoder_ema_epilogue(m1, m_tgt, o1)
 
 

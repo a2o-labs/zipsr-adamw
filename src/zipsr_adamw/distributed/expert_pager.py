@@ -168,7 +168,12 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
         if norm_cold_dtype == "bfloat16":
             norm_cold_dtype = "bf16"
         if norm_cold_dtype != "bf16":
-            raise NotImplementedError(
+            warnings.warn(
+                "ExpertPagedZipSR(cold_weight_dtype=...) placeholder parameter is deprecated and will be removed in v0.4; only 'bf16' is supported.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            raise ValueError(
                 f"cold_weight_dtype={cold_weight_dtype!r} is intentionally blocked as a masterless-SR "
                 "safety guardrail: BF16 cold weights preserve exact theta_t == q_t updates "
                 "(MiniCPM5-15B ~44.1-45.9 GB, Qwen3-30B-A3B ~91.9-93.5 GB inside 128 GB RAM). "
@@ -176,7 +181,12 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
                 "(zipsr_adamw.integrations.fp8_cache) instead."
             )
         if nvme_spill_dir is not None:
-            raise NotImplementedError(
+            warnings.warn(
+                "ExpertPagedZipSR(nvme_spill_dir=...) placeholder parameter is deprecated and will be removed in v0.4; NVMe spill is an explicit non-goal.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            raise ValueError(
                 "ExpertPagedZipSR nvme_spill_dir offloading is an explicit low-priority non-goal "
                 "(3.0625 B/p already fits 50B models in 143.8 GiB RAM and Qwen3-30B-A3B in 93.5 GB); "
                 "pass nvme_spill_dir=None."

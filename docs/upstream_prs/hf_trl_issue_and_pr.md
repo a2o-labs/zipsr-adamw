@@ -5,6 +5,7 @@
 - **Companion Target**: `huggingface/transformers` (`docs/upstream_prs/transformers_pr.md`, audited ref `d21dedb0b9e270a2`; `0` duplicate optimizer dispatch LOC in `trl`)
 - **Key Verified `trl` Seam**: `trl/trainer/sft_config.py:25-31` & `grpo_trainer.py:329,1100` inherit `TrainingArguments.optim` directly; `trl/trainer/sft_trainer.py:708` accepts `optimizer_cls_and_kwargs`! Note live `trl/trainer/sft_trainer.py:1282-1285` deprecated `use_liger_kernel=True` in favor of Hub kernels (`use_kernels=True`), reinforcing external optional packages over in-tree trainer forks.
 - **Reference Package & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.5`, `arXiv:2612.32866` [`cs.LG`])
+- **Sync Note (2026-12-26)**: Current codebase baseline is `v0.2.8` patch `5` (`arXiv:2612.32866` `v2`; historical benchmarks below measured on `v0.2.5`). Upstream status: draft Issue + recipe PR sketch (unsubmitted). `profile=` (`llm_pretrain` / `llm_sft` / `vla_continuous` / `rlvr_colocated` / `moe_sparse`) and `Keep-7-Default` (`philox_rounds=7`) landed in `v0.2.8` patch `5`; update API examples to `profile=` before opening.
 
 ## Hard `huggingface/trl` Governance & Compliance Gates
 

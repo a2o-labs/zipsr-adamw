@@ -673,8 +673,11 @@ def attach_torchao_fp8_epilogue(
     upstream `torchao` cannot consume `_zipsr_cached_fp8`; fails closed with `ValueError` unless
     `allow_shadow_cache=True` is explicitly set (Live SM120 fix + `RT030-16`).
     """
-    if str(getattr(optimizer, "m_codebook", "nf4")) != "nf4":
-        raise NotImplementedError("FP8/MXFP8 epilogue supports m_codebook='nf4' only.")
+    from ..core.config import validate_config_matrix
+
+    validate_config_matrix(
+        m_codebook=str(getattr(optimizer, "m_codebook", "nf4")), fp8_epilogue=True
+    )
     if mode not in SUPPORTED_FP8_EPILOGUE_MODES:
         raise ValueError(
             f"Unsupported fp8 epilogue mode {mode!r}; expected one of {SUPPORTED_FP8_EPILOGUE_MODES}"
@@ -1020,8 +1023,11 @@ def attach_te_fp8_epilogue(
     """
     if swizzle_te_scales and unswizzle_te_scales:
         raise ValueError("Cannot pass both swizzle_te_scales=True and unswizzle_te_scales=True.")
-    if str(getattr(optimizer, "m_codebook", "nf4")) != "nf4":
-        raise NotImplementedError("TE MXFP8 epilogue supports m_codebook='nf4' only.")
+    from ..core.config import validate_config_matrix
+
+    validate_config_matrix(
+        m_codebook=str(getattr(optimizer, "m_codebook", "nf4")), fp8_epilogue=True
+    )
     if mode not in _TE_SUPPORTED_MODES:
         raise ValueError(
             f"attach_te_fp8_epilogue supports exact block-scaled modes {_TE_SUPPORTED_MODES} only "

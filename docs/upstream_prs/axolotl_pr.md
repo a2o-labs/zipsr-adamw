@@ -6,6 +6,7 @@
 - **Status**: Draft PR package — **ON HOLD pending Axolotl PR `#4372`** (audited ref `223ddf4e5d86bb68`, `2026-12-17`, `Apache-2.0`)
 - **Upstream Target**: `axolotl-ai-cloud/axolotl` (`src/axolotl/utils/schemas/enums.py:129-151` **`CustomSupportedOptimizers`**, `src/axolotl/core/optim` post-`#4372` or `src/axolotl/core/builders/base.py:471-545`, `src/axolotl/integrations/zipsr_adamw/`, `docs/optimizers.qmd`, `tests/integrations/zipsr_adamw/`)
 - **Reference Package & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `v0.2.5` / `zipsr-adamw==0.2.5`, `arXiv:2612.32866` [`cs.LG`])
+- **Sync Note (2026-12-26)**: Current codebase baseline is `v0.2.8` patch `5` (`arXiv:2612.32866` `v2`; historical benchmarks below measured on `v0.2.5`). Upstream status: draft (ON HOLD pending Axolotl PR `#4372`; unsubmitted). `profile=` (`llm_pretrain` / `llm_sft` / `vla_continuous` / `rlvr_colocated` / `moe_sparse`) and `Keep-7-Default` (`philox_rounds=7`) landed in `v0.2.8` patch `5`; update API examples to `profile=` before opening.
 
 ## Human-Review & Governance Gate (`.github/CONTRIBUTING.md:193-210` & `PULL_REQUEST_TEMPLATE.md:10-28`)
 

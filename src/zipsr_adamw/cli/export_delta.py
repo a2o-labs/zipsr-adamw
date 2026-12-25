@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections.abc import Sequence
 
 _DELTA_FORMATS: tuple[str, ...] = (
@@ -57,6 +58,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional adaptive SVD energy threshold in (0, 1], e.g. 0.99.",
+    )
+    p.add_argument(
+        "--warn-energy-threshold",
+        type=float,
+        default=0.85,
+        help="Squared Frobenius energy warning threshold (default: 0.85).",
     )
     p.add_argument(
         "--sparse-ratio",
@@ -182,7 +189,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         n_iter=args.n_iter,
         allow_unsafe_pickle=args.allow_unsafe_pickle,
+        warn_energy_threshold=args.warn_energy_threshold,
     )
+    if "rho_r_global" in summary:
+        print(
+            f"[zipsr-export-delta] rho_r_global={summary['rho_r_global']:.4f} "
+            f"eps_r_global={summary['eps_r_global']:.4f} "
+            f"min={summary['rho_r_min']:.4f} p10={summary['rho_r_p10']:.4f} "
+            f"median={summary['rho_r_median']:.4f} severity={summary['energy_severity']}",
+            file=sys.stderr,
+        )
     print(json.dumps(summary, indent=2))
     return 0
 

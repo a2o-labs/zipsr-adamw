@@ -35,7 +35,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from ..kernels.triton_delta_epilogue import (
+from .kernels.triton_delta_epilogue import (
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,
 )

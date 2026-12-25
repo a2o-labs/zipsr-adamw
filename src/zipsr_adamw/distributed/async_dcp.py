@@ -838,7 +838,7 @@ class AsyncZipSRCheckpointAdapter:
                             loc, slot, non_blocking=is_cuda, dev_streams=dev_streams
                         )
                         ref_t = v if is_dtensor(v) else p
-                        if k == "expert_steps":
+                        if k in ("expert_steps", "expert_log_decay_acc"):
                             e_glob = int(p_meta["num_experts_global"] or loc.shape[0])
                             if is_dtensor(p):
                                 from torch.distributed.tensor import Shard
@@ -1081,7 +1081,7 @@ class AsyncZipSRCheckpointAdapter:
                     elif isinstance(loc, torch.Tensor):
                         t_dst = loc.detach().to(device="cpu").clone()
                         ref_t = v if is_dtensor(v) else p
-                        if k == "expert_steps" and is_dtensor(p):
+                        if k in ("expert_steps", "expert_log_decay_acc") and is_dtensor(p):
                             from torch.distributed.tensor import Shard
 
                             e_glob = int(p_meta["num_experts_global"] or loc.shape[0])

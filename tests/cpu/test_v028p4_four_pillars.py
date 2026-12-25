@@ -638,6 +638,7 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
         "scalar_abi": "plugin_0d",
         "scalar_abi_known": True,
         "supports_flat_arena": False,
+        "supports_prepare_flat_arena": False,
     }
 
     calls: list[dict[str, Any]] = []
@@ -646,6 +647,22 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
         name = "mock_v2"
         supports_pdl = False
         scalar_abi = "sleek"
+
+        def prepare_flat_arena(
+            self,
+            m_items: list[dict[str, Any]],
+            *,
+            device: torch.device | str,
+            is_cap: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, Any | None]:
+            del m_items, is_cap
+            return (
+                torch.zeros(4, dtype=torch.int64, device=device),
+                torch.zeros(8, dtype=torch.float32, device=device),
+                None,
+                None,
+                None,
+            )
 
         def step_flat_arena(
             self,
@@ -676,6 +693,7 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
         "scalar_abi": "sleek",
         "scalar_abi_known": True,
         "supports_flat_arena": True,
+        "supports_prepare_flat_arena": True,
     }
     v2.step_flat_arena(
         torch.zeros(4, dtype=torch.int64),

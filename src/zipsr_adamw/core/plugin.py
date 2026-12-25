@@ -188,6 +188,7 @@ def get_emb_rowv_ops() -> tuple[Callable[..., dict[str, Any]], Callable[..., str
 
 _FP8_EPILOGUE_LAUNCHER: Callable[..., str] | None = None
 _TARGET_EMA_LAUNCHER: Callable[..., tuple[str, Any]] | None = None
+_DELTA_EPILOGUE_LAUNCHER: Callable[..., Any] | None = None
 
 
 def register_fp8_epilogue_launcher(fn: Callable[..., str]) -> None:
@@ -224,6 +225,22 @@ def get_target_ema_launcher() -> Callable[..., tuple[str, Any]]:
     return _TARGET_EMA_LAUNCHER
 
 
+def register_delta_epilogue_launcher(fn: Callable[..., Any]) -> None:
+    """Register `runtime.kernels.triton_delta_epilogue` launcher without `core -> runtime` imports."""
+    global _DELTA_EPILOGUE_LAUNCHER
+    _DELTA_EPILOGUE_LAUNCHER = fn
+
+
+def get_delta_epilogue_launcher() -> Callable[..., Any]:
+    """Return registered `launch_zipsr_delta_epilogue_step` wrapper."""
+    if _DELTA_EPILOGUE_LAUNCHER is None:
+        raise RuntimeError(
+            "Delta epilogue launcher is not registered. Import "
+            "`zipsr_adamw.runtime.kernels.triton_delta_epilogue` or `zipsr_adamw.runtime.delta_sync`."
+        )
+    return _DELTA_EPILOGUE_LAUNCHER
+
+
 __all__ = [
     "MonitorHookProtocol",
     "ParamStepStats",
@@ -234,10 +251,12 @@ __all__ = [
     "begin_opt_monitor",
     "finish_opt_monitor",
     "get_active_monitor_provider",
+    "get_delta_epilogue_launcher",
     "get_emb_rowv_ops",
     "get_fp8_epilogue_launcher",
     "get_target_ema_launcher",
     "record_optimizer_step_stats",
+    "register_delta_epilogue_launcher",
     "register_emb_rowv_ops",
     "register_fp8_epilogue_launcher",
     "register_target_ema_launcher",

@@ -29,11 +29,13 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 # Or RLVR preset (row-FP32 v + INT8 m embeddings): build_zipsr_adamw(model, preset="rlvr", lr=5e-6)
 ```
 
+> **Typed Config & `profile=` API (`v0.2.8.5`)**: Configure via `5` modality profiles — `llm_pretrain`, `llm_sft`, `vla_continuous`, `rlvr_colocated`, and `moe_sparse` — e.g. `build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4)`, or typed `PrecisionConfig` / `KernelConfig` / `MoEConfig` objects (all legacy kwargs stay supported until `v0.4`). Global PRNG default stays **`Keep-7-Default`** (`philox_rounds=7`; `philox_rounds=5` fails strict avalanche by `+43.02` sigma on `w3` low bits).
+
 > **ROCm / Intel XPU**: On ROCm, keep the Triton wheel bundled with ROCm PyTorch. On Intel XPU (`torch>=2.10+xpu`), install `triton-xpu` from the PyTorch `/whl/xpu` index.
 
 ## Benchmarks
 
-Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1–v0.2.8.4`; defaults unchanged from `v0.2.8.2` except `cold_wd_policy="lazy_exact"`):
+Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1` through `v0.2.8.5`; defaults unchanged with `DEFAULT_PHILOX_ROUNDS=7` and `cold_wd_policy="lazy_exact"`):
 
 | Optimizer | 2D Persistent `B/p` | A100 1.5B (VRAM / Step) | A100 3.5B (VRAM / Step) | OLMoE 6.92B (A100) | RX 7800 XT ROCm 6.4 (`124M`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -42,6 +44,11 @@ Core comparison across persistent 2D footprint (`B/p`) and historical verified G
 | **`ZipSR-AdamW`** | **`3.0625`** | **`6.678 GiB` / `6.49×`** | **`16.247 GiB` / `3.29×`** | **`33.51` (res.) / `26.81 GiB` (paged)** | **`3.59 ms` (`2.52×`) / `0.75 GiB` / `0` spills** |
 
 *A100 `1.5B`/`3.5B` speedups are isolated `opt.step()` microbenchmarks vs `torchao.optim.AdamW4bit(bf16_stochastic_round=True)` (`1.00×` baseline); conservative in-loop `124M` speedup is `2.24×` (see [`pytorch_ao_rfc.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/docs/upstream_prs/pytorch_ao_rfc.md)).*
+
+| Supplemental Anchor | Baseline / Comparator | ZipSR / Variant | Key Delta & Hardware Scope |
+| :--- | :---: | :---: | :--- |
+| **A100 `124M` 4k WSD** (`HostPolyakEMA`, `0 B` GPU) | FP32 LAMBADA `115.23` / FineWeb `3.5221` | `113.94` PPL (`+16` hits) / `3.5151` (`kahan raw`) | `-1.29` PPL, `-3.60 GiB` VRAM ([`bench_gpt2_124m_wsd_4k.py`](https://github.com/a2o-labs/zipsr-adamw/blob/main/benchmarks/bench_gpt2_124m_wsd_4k.py)) |
+| **Modal B200 `67.11M` Dual-Track** (`128 MB` L2 flush) | `torch_fused_adamw_fp32` `309.28 us` | `sleek_zipsr_v4_hw` `202.72 us` / `v4_sw` `206.82 us` / `official_zipsr` `489.47 us` | `cvt.rs.bf16x2.f32` is `4.10 us` (`2.0%`), `sm_100a`/`sm_103a` only (unsupported on `sm_120a`) |
 
 On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K dev_100` base `64%`), `preset="rlvr"` reaches **`85%`** (vs `89%` FP32, `74%` BF16 RTN; 2-seed mean parity `85.5%` vs `85.5%`) at **`6.252` vs `34.486 GiB`** optimizer state (`5.52×` smaller) and **`48.39` vs `89.79 ms`** (`1.86×` faster).
 
@@ -55,7 +62,13 @@ On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K d
 
 </details>
 
-## Latest Release (`v0.2.8.4`)
+## Latest Release (`v0.2.8.5`)
+
+`v0.2.8.5` is the API & reliability de-roughening release (`core_total_loc = 11,813 / 12,200`, `core_non_kernels_loc = 7,971 / 8,000`, `NotImplementedError` sites `16 -> 7`): it adds frozen/slotted `PrecisionConfig` / `KernelConfig` / `MoEConfig` + `5` modality `profile=` presets (`Keep-7-Default` `philox_rounds=7`, `rlvr_colocated` banning `row_v_int8_m` default), fixes PyTorch `2.6` `weights_only=True` and DCP `flatten_optimizer_state_dict=True` (`param_shape` moved to `zipsr_meta["param_shapes"]`), hardens `grouping_policy` (`nn.RMSNorm`, `FSDP2` MRO unwrapping, full `diffusers` AdaLN, 2D MoE router FP32 + cautious exemption, `fp32_non_emb_2d_ratio <= 0.05` guard, Rank-0 `3`-line startup summary), adds streaming FP64 + HMT `rSVD` delta spectrum diagnostics (`rho_r`, `stable_rank`, labeled `erank_top_r` + flat-tail upper bound), adds `1x` Host RAM tail-weighted `HostPolyakEMA` (`tail_uniform` / `poly_suffix` / `inv_lr`) + Host RAM precheck, relocates `triton_delta_epilogue.py` to `runtime/kernels/`, and fixes MoE3D negative/overflow Tensor `lr` + `triton_op` `fullgraph` wrapping + `_KwMultiTensorBridge` Kahan passthrough + `lazy_exact` `state_dict()` auto-flush.
+
+See [`RELEASE_NOTES_v0.2.8.5.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/RELEASE_NOTES_v0.2.8.5.md) and [`CHANGELOG.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md).
+
+### Previous Release (`v0.2.8.4`)
 
 `v0.2.8.4` bundles the surgical core/EMA refactor (`394a440`: removed `_epilogue_launch.py`, relocated FP8/Target-EMA epilogue launchers to `runtime/kernels/`, stateful `ShadowAggregator` ownership shrinking `engine.py` `975 → 648` LOC, `core_total_loc = 12,134 / 13,000`), Four-Pillar features **F1–F4** (`bd1dfb3`: fail-closed MoE expert layout signature guard against `NeMo-RL #5846/#5885`, SSM/GDN/Mamba2/MoE router precision islands + `looped_tied` VLA preset, zero-scan `active_expert_mask` + `cold_wd_policy="lazy_exact"` with overflow-skip guard, and v2 `ZipSRFlatArenaKernelBackend` / safe `is_triton_pdl_safe()` ABI), and immutable `tla2tools.jar v1.7.4` CI pinning (`9/9` TLC checks). Verified on CPU (`537 passed, 3 skipped`), dual offline `mypy 2.5.0` (`101` source files), `ruff` (`189` files), and AMD RX 7800 XT ROCm `6.4` live smoke (`0` spills); live SM90+/SM100/SM120/CDNA3 silicon validation, multi-node IB/RoCE, and enterprise NVMe FDP WAF remain reserved for `v0.3.0`.
 

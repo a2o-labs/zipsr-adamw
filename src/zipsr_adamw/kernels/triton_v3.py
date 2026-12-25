@@ -181,7 +181,7 @@ def launch_zipsr_single_step(
         epilogue = EPILOGUE_NONE
     if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
         raise NotImplementedError(
-            "Use kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
+            "Use runtime.kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
         )
     if not TRITON_ZIPSR_AVAILABLE:
         raise RuntimeError("Triton is not installed; use the PyTorch CPU/eager fallback.")
@@ -343,7 +343,7 @@ def launch_zipsr_multitensor_step(
         epilogue = EPILOGUE_NONE
     if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
         raise NotImplementedError(
-            "Use kernels.triton_delta_epilogue.launch_zipsr_multitensor_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
+            "Use runtime.kernels.triton_delta_epilogue.launch_zipsr_multitensor_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
         )
     if _is_compiling():
         for entry in bucket["entries"]:

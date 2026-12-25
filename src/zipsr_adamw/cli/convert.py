@@ -770,12 +770,16 @@ def _filter_dedup_model_params(
     return out
 
 
-def _state_entry_shape_hint(st: Any) -> tuple[tuple[int, ...] | None, int | None]:
+def _state_entry_shape_hint(
+    st: Any, meta_shape: Any = None
+) -> tuple[tuple[int, ...] | None, int | None]:
     if not isinstance(st, dict):
         return None, None
-    if "param_shape" in st:
-        sh = tuple(int(d) for d in st["param_shape"])
-        return sh, int(math.prod(sh))
+    raw_ps = meta_shape if meta_shape is not None else st.get("param_shape")
+    if raw_ps is not None:
+        sh = tuple(int(d) for d in raw_ps)
+        if sh and sh != (0,):
+            return sh, int(math.prod(sh))
     for k in ("exp_avg", "state1"):
         t = st.get(k)
         if isinstance(t, ZipSRState4Bit):
@@ -806,7 +810,13 @@ def _match_model_names_to_flat_order(
 
     # Ordered subsequence matching against shape / numel hints skips arbitrary user buffers.
     opt_state = opt_sd.get("state") or {}
-    hints = [_state_entry_shape_hint(opt_state.get(pid)) for pid, _ in flat_order]
+    meta_shapes = (opt_sd.get("zipsr_meta") or {}).get("param_shapes") or {}
+    hints = [
+        _state_entry_shape_hint(
+            opt_state.get(pid), meta_shapes.get(str(pid), meta_shapes.get(pid))
+        )
+        for pid, _ in flat_order
+    ]
     matched: dict[Any, str] = {}
     cursor = 0
     for (pid, _), (sh_hint, numel_hint) in zip(flat_order, hints, strict=True):
@@ -1298,12 +1308,19 @@ def _to_adamw_cmd(args: argparse.Namespace) -> int:
     out_state: dict[Any, dict[str, Any]] = {}
     kahan_map: dict[Any, torch.Tensor] = {}
     src_state = src_sd["state"]
+    meta_shapes = (src_sd.get("zipsr_meta") or {}).get("param_shapes") or {}
     for pid in list(src_state.keys()):
         st_in = src_state.pop(pid) if args.streaming else src_state[pid]
+        fb_sh = fallback_shapes.get(pid)
+        raw_ms = meta_shapes.get(str(pid), meta_shapes.get(pid)) if isinstance(meta_shapes, dict) else None  # fmt: skip
+        if fb_sh is None and raw_ms is not None:
+            ms_t = tuple(int(d) for d in raw_ms)
+            if ms_t and ms_t != (0,):
+                fb_sh = ms_t
         m_f32, v_f32, step, kahan_i8 = _dequantize_zipsr_state_entry(
             st_in,
             block_size=block_size,
-            fallback_shape=fallback_shapes.get(pid),
+            fallback_shape=fb_sh,
             m_codebook=m_codebook,
         )
         out_state[pid] = {

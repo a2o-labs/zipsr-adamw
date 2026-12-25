@@ -29,7 +29,14 @@ from ._device import get_device_module, is_accelerator_tensor, is_triton_device
 from ._dtensor import has_non_dim0_shard, wrap_like_dtensor
 from ._dtensor import is_dtensor as _is_dtensor
 from ._dtensor import unwrap_local as _unwrap_local
-from .core.grouping_policy import normalize_emb_state_mode, resolve_preset
+from .core.config import (
+    KernelConfig,
+    MoEConfig,
+    PrecisionConfig,
+    emit_startup_summary,
+    resolve_optimizer_configs,
+)
+from .core.grouping_policy import resolve_preset
 from .core.plugin import (
     StepContext,
     StepControllerProtocol,
@@ -109,7 +116,6 @@ from .kernels.triton_v3 import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
-from .quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL, DEFAULT_PHILOX_ROUNDS
 from .seed import compute_ddp_sr_step_seed, derive_hsdp_sr_seed, extract_dtensor_shard_coord
 
 __all__ = [
@@ -118,6 +124,9 @@ __all__ = [
     "_apply_cautious_block128", "_is_zero_lr", "_unwrap_local", "_validate_group_hparams",
     "migrate_v1_state_dict",
 ]  # fmt: skip
+
+
+_UNSET: Any = object()
 
 
 class ZipSRAdamW(Optimizer):
@@ -129,24 +138,29 @@ class ZipSRAdamW(Optimizer):
         lr: float | torch.Tensor = 1e-3,
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
-        weight_decay: float = 0.01,
+        weight_decay: float = _UNSET,
         *,
+        profile: str | None = None,
+        precision: PrecisionConfig | None = None,
+        kernel: KernelConfig | None = None,
+        moe: MoEConfig | None = None,
+        quiet_startup_summary: bool = False,
         mode: str | None = None,
-        block_size: int = ADAMW4BIT_BLOCK_SIZE,
-        min_numel: int = ADAMW4BIT_MIN_NUMEL,
+        block_size: int = _UNSET,
+        min_numel: int = _UNSET,
         use_cautious: bool | None = None,
-        cautious_2d_only: bool = True,
+        cautious_2d_only: bool = _UNSET,
         exempt_cautious_param_ids: set[int] | None = None,
-        m_nf4_sr: bool = False,
-        m_codebook: str = "nf4",
+        m_nf4_sr: bool = _UNSET,
+        m_codebook: str = _UNSET,
         emb_state_fp32: bool = False,
         emb_state_mode: str | None = None,
         preset: str | None = None,
         eco_ef_gain: float | None = None,
-        eco_ef_cap: float = 0.15,
-        philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
-        use_triton: bool = True,
-        use_l1_lut: bool = True,
+        eco_ef_cap: float = _UNSET,
+        philox_rounds: int = _UNSET,
+        use_triton: bool = _UNSET,
+        use_l1_lut: bool = _UNSET,
         triton_kernel_version: str = "v3",
         triton_num_warps: int | None = None,
         triton_num_stages: int | None = None,
@@ -154,8 +168,9 @@ class ZipSRAdamW(Optimizer):
         triton_waves_per_eu: int | None = None,
         blocks_per_program: int | None = None,
         mt_max_numel: int | None = None,
-        mt_cache_max_entries: int = 128,
-        capturable: bool = False,
+        mt_cache_max_entries: int = _UNSET,
+        use_hw_bf16_sr: str | bool = _UNSET,
+        capturable: bool = _UNSET,
         global_seed: int = 0,
         sharded_optimizer: bool = False,
         rank: int = 0,
@@ -164,46 +179,52 @@ class ZipSRAdamW(Optimizer):
         monitor: Any | None = None,
         warn_untagged_params: bool = True,
         warn_non_multiple: str = "summary",
-        expert_chunked_3d: bool = False,
-        lazy_expert_step: bool = False,
-        cold_wd_policy: str = "lazy_exact",
+        expert_chunked_3d: bool = _UNSET,
+        lazy_expert_step: bool = _UNSET,
+        cold_wd_policy: str = _UNSET,
         kernel_backend: str | ZipSRKernelBackend | None = None,
     ) -> None:  # fmt: skip
         if warn_non_multiple not in ("summary", "once", "per_param", "silent"):
             raise ValueError(f"Invalid warn_non_multiple={warn_non_multiple!r}")
-        mode, use_cautious, emb_raw = resolve_preset(preset, mode=mode, use_cautious=use_cautious, emb_state_mode=emb_state_mode)  # fmt: skip
-        canon_emb_mode, emb_state_fp32 = normalize_emb_state_mode(emb_raw, emb_state_fp32=emb_state_fp32)  # fmt: skip
-        if mode not in SUPPORTED_MODES:
-            raise ValueError(f"Unsupported mode={mode!r}; expected one of {SUPPORTED_MODES}")
-        if int(block_size) != ADAMW4BIT_BLOCK_SIZE:
-            raise ValueError(f"ZipSRAdamW currently supports block_size={ADAMW4BIT_BLOCK_SIZE} only, got {block_size}")  # fmt: skip
         if state_format not in ("packed", "subclass", "auto"):
             raise ValueError(f"state_format must be 'packed', 'subclass', or 'auto', got {state_format!r}")  # fmt: skip
-        eff_eco_gain = (0.5 if mode == "bf16_rtn_eco050" else 0.0) if eco_ef_gain is None else float(eco_ef_gain)  # fmt: skip
-        if mode == "bf16_sr_noeco" and eff_eco_gain > 0.0:
-            raise ValueError(f"eco_ef_gain={eff_eco_gain} (> 0.0) is incompatible with mode='bf16_sr_noeco'; use mode='bf16_rtn_eco050' for ECO feedback or set eco_ef_gain=0.0.")  # fmt: skip
-        if float(eco_ef_cap) < 0.0:
-            raise ValueError(f"eco_ef_cap must be >= 0.0, got {eco_ef_cap}")
-
-        self.mode, self.weight_mode = mode, _MODE_TO_INT[mode]
-        self.block_size, self.min_numel = int(block_size), int(min_numel)
-        self.use_cautious, self.cautious_2d_only = bool(use_cautious), bool(cautious_2d_only)
+        p_cfg, k_cfg, m_cfg, prof_name, eff_wd, emb_state_fp32 = resolve_optimizer_configs(
+            profile=profile, preset=preset, precision=precision, kernel=kernel, moe=moe,
+            flat={
+                "weight_decay": weight_decay, "mode": mode, "block_size": block_size, "min_numel": min_numel,
+                "use_cautious": use_cautious, "cautious_2d_only": cautious_2d_only,
+                "m_nf4_sr": m_nf4_sr, "m_codebook": m_codebook, "emb_state_fp32": emb_state_fp32,
+                "emb_state_mode": emb_state_mode, "eco_ef_gain": eco_ef_gain, "eco_ef_cap": eco_ef_cap,
+                "philox_rounds": philox_rounds, "use_triton": use_triton, "use_l1_lut": use_l1_lut,
+                "triton_num_warps": triton_num_warps, "triton_num_stages": triton_num_stages,
+                "triton_maxnreg": triton_maxnreg, "triton_waves_per_eu": triton_waves_per_eu,
+                "blocks_per_program": blocks_per_program, "mt_max_numel": mt_max_numel,
+                "mt_cache_max_entries": mt_cache_max_entries, "use_hw_bf16_sr": use_hw_bf16_sr,
+                "capturable": capturable, "expert_chunked_3d": expert_chunked_3d,
+                "lazy_expert_step": lazy_expert_step, "cold_wd_policy": cold_wd_policy,
+                "kernel_backend": kernel_backend if kernel_backend is not None else _UNSET,
+            },
+            unset_token=_UNSET, lr=lr, resolve_legacy_preset=resolve_preset,
+        )  # fmt: skip
+        self.precision_config, self.kernel_config, self.moe_config = p_cfg, k_cfg, m_cfg
+        self.profile_name = prof_name
+        self.mode, self.weight_mode = p_cfg.mode, _MODE_TO_INT[p_cfg.mode]
+        self.block_size, self.min_numel = p_cfg.block_size, p_cfg.min_numel
+        self.use_cautious, self.cautious_2d_only = p_cfg.use_cautious, p_cfg.cautious_2d_only
         self.exempt_cautious_param_ids = set(exempt_cautious_param_ids) if exempt_cautious_param_ids is not None else set()  # fmt: skip
-        self.m_nf4_sr = bool(m_nf4_sr)
-        self.m_codebook = validate_m_codebook(m_codebook, m_nf4_sr=self.m_nf4_sr)
-        self.emb_state_fp32, self.emb_state_mode = bool(emb_state_fp32), canon_emb_mode
-        self.eco_ef_gain, self.eco_ef_cap = eff_eco_gain, float(eco_ef_cap)
-        self.philox_rounds = int(philox_rounds)
-        self.use_triton, self.use_l1_lut = bool(use_triton), bool(use_l1_lut)
+        self.m_nf4_sr = p_cfg.m_nf4_sr
+        self.m_codebook = validate_m_codebook(p_cfg.m_codebook, m_nf4_sr=self.m_nf4_sr)
+        self.emb_state_fp32, self.emb_state_mode = bool(emb_state_fp32), p_cfg.emb_state_mode
+        self.eco_ef_gain, self.eco_ef_cap = float(p_cfg.eco_ef_gain or 0.0), p_cfg.eco_ef_cap
+        self.philox_rounds = p_cfg.philox_rounds
+        self.use_triton, self.use_l1_lut = k_cfg.use_triton, k_cfg.use_l1_lut
         self.triton_kernel_version = str(triton_kernel_version)
-        self.triton_num_warps = triton_num_warps
-        self.triton_num_stages = int(triton_num_stages) if triton_num_stages is not None else None
-        self.triton_maxnreg = triton_maxnreg
-        self.triton_waves_per_eu = int(triton_waves_per_eu) if triton_waves_per_eu is not None else None  # fmt: skip
-        self.blocks_per_program = int(blocks_per_program) if blocks_per_program is not None else None  # fmt: skip
-        self.mt_max_numel = int(mt_max_numel) if mt_max_numel is not None else None
-        self._mt_cache_max_entries = max(1, int(mt_cache_max_entries))
-        self.capturable, self.global_seed = bool(capturable), int(global_seed)
+        self.triton_num_warps, self.triton_num_stages = k_cfg.num_warps, k_cfg.num_stages
+        self.triton_maxnreg, self.triton_waves_per_eu = k_cfg.maxnreg, k_cfg.waves_per_eu
+        self.blocks_per_program, self.mt_max_numel = k_cfg.blocks_per_program, k_cfg.mt_max_numel
+        self._mt_cache_max_entries = k_cfg.mt_cache_max_entries
+        self.use_hw_bf16_sr = k_cfg.use_hw_bf16_sr
+        self.capturable, self.global_seed = k_cfg.capturable, int(global_seed)
         self.sharded_optimizer, self.rank = bool(sharded_optimizer), int(rank)
         self._step_controller: StepControllerProtocol | None = step_controller
         self._plugins: dict[str, ZipSRPlugin] = OrderedDict()
@@ -216,8 +237,8 @@ class ZipSRAdamW(Optimizer):
         self._param_step_host: dict[int, int] = {}
         self._fp8_epilogue_targets: dict[int, Any] = {}
         self._target_ema_targets: dict[int, Any] = {}
-        self.expert_chunked_3d, self.lazy_expert_step = bool(expert_chunked_3d), bool(lazy_expert_step)  # fmt: skip
-        self.cold_wd_policy: str = validate_cold_wd_policy(cold_wd_policy)
+        self.expert_chunked_3d, self.lazy_expert_step = m_cfg.expert_chunked_3d, m_cfg.lazy_expert_step  # fmt: skip
+        self.cold_wd_policy: str = validate_cold_wd_policy(m_cfg.cold_wd_policy)
         self._active_expert_masks: dict[int, torch.Tensor] = {}
 
         self._warned_non_multiple_ids: set[int] = set()
@@ -236,15 +257,16 @@ class ZipSRAdamW(Optimizer):
         self._transient_grad_overrides: dict[int, torch.Tensor] = {}
         self._plugin_mt_handles: dict[Any, Any] = {}
         self._plugin_scalar_bufs: dict[Any, Any] = {}
-        init_kernel_backend_state(self, kernel_backend)
+        eff_kb = kernel_backend if kernel_backend is not None else (k_cfg.backend if kernel is not None else None)  # fmt: skip
+        init_kernel_backend_state(self, eff_kb)
 
         resolved_params, warned = resolve_init_param_groups(
-            params, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps,
+            params, lr=lr, weight_decay=eff_wd, betas=betas, eps=eps,
             emb_state_fp32=self.emb_state_fp32, emb_state_mode=self.emb_state_mode,
             warn_untagged_params=warn_untagged_params,
         )  # fmt: skip
         self._warned_untagged_params = warned
-        defaults = {"lr": lr, "betas": tuple(float(b) for b in betas), "eps": float(eps), "weight_decay": float(weight_decay), "capturable": bool(capturable)}  # fmt: skip
+        defaults = {"lr": lr, "betas": tuple(float(b) for b in betas), "eps": float(eps), "weight_decay": eff_wd, "capturable": self.capturable}  # fmt: skip
         super().__init__(resolved_params, defaults)
         if state_format == "auto":
             self.state_format = "subclass" if any(_is_dtensor(p) for g in self.param_groups for p in g["params"]) else "packed"  # fmt: skip
@@ -253,6 +275,7 @@ class ZipSRAdamW(Optimizer):
         self._rebuild_param_index_cache()
         for g in self.param_groups:
             _validate_group_hparams(g)
+        emit_startup_summary(self, profile_name=self.profile_name, quiet=bool(quiet_startup_summary))
 
     def _policy_kw(self, p_local: torch.Tensor, group: dict[str, Any] | None) -> dict[str, Any]:
         return {
@@ -309,8 +332,19 @@ class ZipSRAdamW(Optimizer):
     def _validate_state_tensor_dtypes(self, state_map: dict[Any, dict[str, Any]]) -> None:
         validate_state_tensor_dtypes(state_map)
 
+    def flush_lazy_wd(self) -> int:
+        """Alias for `flush_lazy_expert_decay()`."""
+        return self.flush_lazy_expert_decay()
+
     def state_dict(self) -> dict[str, Any]:
-        """Return Schema v2 `state_dict` preserving exact dtypes and invoking PyTorch hooks."""
+        """Return Schema v2 `state_dict` preserving exact dtypes and flushing pending lazy WD."""
+        if self.lazy_expert_step and self.cold_wd_policy == "lazy_exact":
+            for st in self.state.values():
+                if isinstance(st, dict) and "expert_log_decay_acc" in st and "log_decay_acc" in st:
+                    if any(_is_cuda_capturing(_unwrap_local(p).device) for g in self.param_groups for p in g["params"]):  # fmt: skip
+                        raise RuntimeError("Cannot flush lazy_exact WD in state_dict() during active CUDA Graph capture.")  # fmt: skip
+                    self.flush_lazy_expert_decay()
+                    break
         return serialize_state_dict(self, super().state_dict())
 
     def load_state_dict(

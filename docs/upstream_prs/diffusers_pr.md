@@ -5,6 +5,7 @@
   - `examples/dreambooth/train_dreambooth_flux.py` (`--optimizer zipsr_adamw` branch for full-parameter DiT fine-tuning; **do not** modify all ~45 LoRA scripts in one PR)
   - `docs/source/en/training/overview.md` (memory-optimization table/pointer)
 - **Reference Package & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.5`, `torch>=2.4` only, `arXiv:2612.32866` [`cs.LG`])
+- **Sync Note (2026-12-26)**: Current codebase baseline is `v0.2.8` patch `5` (`arXiv:2612.32866` `v2`; historical benchmarks below measured on `v0.2.5`). Upstream status: draft Discussion/Issue (unsubmitted). `profile=` (`llm_pretrain` / `llm_sft` / `vla_continuous` / `rlvr_colocated` / `moe_sparse`) and `Keep-7-Default` (`philox_rounds=7`) landed in `v0.2.8` patch `5`; update API examples to `profile=` before opening.
 
 ## Pre-Submission Governance Gate (`.github/PULL_REQUEST_TEMPLATE.md:21-27`)
 

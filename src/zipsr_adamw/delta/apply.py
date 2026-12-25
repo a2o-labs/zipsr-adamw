@@ -41,7 +41,7 @@ from .formats import (
     unpack_ulp_diff_bytes,
     validate_vllm_rank,
 )
-from .svd import randomized_svd_lowrank
+from .svd import classify_energy_severity, randomized_svd_lowrank
 
 _DTYPE_MAP: dict[str, torch.dtype] = {
     "bf16": torch.bfloat16,
@@ -272,35 +272,75 @@ def _load_tensor_bundle(
 
 def _aggregate_energy_metrics(
     entries: Sequence[tuple[str, float, float, float, float]],
+    *,
+    layer_stats: Mapping[str, Mapping[str, Any]] | None = None,
+    warn_energy_threshold: float = 0.85,
 ) -> dict[str, Any]:
-    """Compute Frobenius-squared weighted global energy and worst-layer diagnostics."""
+    """Compute Frobenius-squared weighted global energy and worst-layer spectrum diagnostics."""
     if not entries:
         return {
             "global_energy_captured": 1.0,
+            "rho_r_global": 1.0,
+            "eps_r_global": 0.0,
+            "rho_r_min": 1.0,
+            "rho_r_p10": 1.0,
+            "rho_r_median": 1.0,
             "min_layer_energy_captured": 1.0,
             "min_layer_energy_key": "",
+            "worst_layers_top5": [],
+            "energy_severity": "PASS",
         }
     min_key, min_cap, _, _, _ = min(entries, key=lambda item: (item[1], item[0]))
     all_finite_sq = all(math.isfinite(ke) and math.isfinite(te) for _, _, ke, te, _ in entries)
     sum_te = sum(te for _, _, _, te, _ in entries)
     if all_finite_sq and sum_te > 0.0 and math.isfinite(sum_te):
-        global_e = sum(ke for _, _, ke, _, _ in entries) / sum_te
+        global_e = min(1.0, max(0.0, sum(ke for _, _, ke, _, _ in entries) / sum_te))
     else:
-        max_fro = max(fn for _, _, _, _, fn in entries)
-        if max_fro == 0.0:
-            global_e = 1.0
-        else:
-            weights = [(fn / max_fro) ** 2 for _, _, _, _, fn in entries]
+        if any(not math.isfinite(fn) for _, _, _, _, fn in entries):
+            weights = [1.0 if not math.isfinite(fn) else 0.0 for _, _, _, _, fn in entries]
             w_sum = sum(weights)
             global_e = (
-                sum(w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True)) / w_sum
+                min(1.0, max(0.0, sum(w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True)) / w_sum))
                 if w_sum > 0.0
                 else 1.0
             )
+        else:
+            max_fro = max(fn for _, _, _, _, fn in entries)
+            if max_fro == 0.0:
+                global_e = 1.0
+            else:
+                weights = [(fn / max_fro) ** 2 for _, _, _, _, fn in entries]
+                w_sum = sum(weights)
+                global_e = (
+                    min(1.0, max(0.0, sum(w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True)) / w_sum))
+                    if w_sum > 0.0
+                    else 1.0
+                )
+    sorted_rhos = sorted(float(ec) for _, ec, _, _, _ in entries)
+    n_e = len(sorted_rhos)
+    p10 = sorted_rhos[min(n_e - 1, max(0, int(math.floor(0.10 * (n_e - 1)))))]
+    med = sorted_rhos[n_e // 2] if (n_e % 2 == 1) else 0.5 * (sorted_rhos[n_e // 2 - 1] + sorted_rhos[n_e // 2])  # fmt: skip
+    worst_5 = []
+    for k, ec, _, _, _ in sorted(entries, key=lambda it: (it[1], it[0]))[:5]:
+        ls = (layer_stats or {}).get(k, {})
+        worst_5.append({
+            "key": str(k),
+            "rho_r": float(ec),
+            "eps_r": float(ls.get("eps_r", math.sqrt(max(0.0, 1.0 - float(ec))))),
+            "stable_rank": float(ls.get("stable_rank", 0.0)),
+            "severity": str(ls.get("severity", classify_energy_severity(ec, warn_threshold=warn_energy_threshold))),
+        })  # fmt: skip
     return {
         "global_energy_captured": float(global_e),
+        "rho_r_global": float(global_e),
+        "eps_r_global": math.sqrt(max(0.0, 1.0 - float(global_e))),
+        "rho_r_min": float(min_cap),
+        "rho_r_p10": float(p10),
+        "rho_r_median": float(med),
         "min_layer_energy_captured": float(min_cap),
         "min_layer_energy_key": str(min_key),
+        "worst_layers_top5": worst_5,
+        "energy_severity": classify_energy_severity(global_e, warn_threshold=warn_energy_threshold),
     }
 
 
@@ -402,6 +442,7 @@ def export_delta(
     n_iter: int = 2,
     per_row_bitdelta: bool = True,
     allow_unsafe_pickle: bool = False,
+    warn_energy_threshold: float = 0.85,
 ) -> dict[str, Any]:
     """Export the difference `(ft_source - base_source)` into one of 6 supported delta formats."""
     norm_fmt = str(fmt).strip().lower()
@@ -456,6 +497,7 @@ def export_delta(
             seed=seed,
             n_iter=n_iter,
             per_row_bitdelta=per_row_bitdelta,
+            warn_energy_threshold=warn_energy_threshold,
         )
 
 
@@ -478,6 +520,7 @@ def _export_delta_from_sources(
     seed: int,
     n_iter: int,
     per_row_bitdelta: bool,
+    warn_energy_threshold: float = 0.85,
 ) -> dict[str, Any]:
     common_keys = sorted(k for k in ft_sd.keys() if k in base_sd)
     if not common_keys:
@@ -532,6 +575,7 @@ def _export_delta_from_sources(
                 energy_threshold=energy_threshold,
                 snap_ranks=snap_ranks,
                 out_dtype=out_dtype,
+                warn_energy_threshold=warn_energy_threshold,
             )
             del delta_w
             k_a, k_b, k_alpha = format_lora_keys(key, norm_fmt, arch_prefix=arch_prefix)
@@ -560,7 +604,9 @@ def _export_delta_from_sources(
 
         if not out_tensors:
             raise ValueError("export_delta matched 0 2D layers for LoRA export.")
-        energy_metrics = _aggregate_energy_metrics(energy_entries)
+        energy_metrics = _aggregate_energy_metrics(
+            energy_entries, layer_stats=layer_stats, warn_energy_threshold=warn_energy_threshold
+        )
 
         if norm_fmt == "peft-lora":
             # Preserve unique non-colliding module suffixes when leaf names collide across branches.
@@ -624,7 +670,7 @@ def _export_delta_from_sources(
             },
         )
         delta_bytes = int(saved.stat().st_size)
-        return {
+        summary_out = {
             "format": norm_fmt,
             "arch_prefix": str(arch_prefix),
             "n_tensors": len(layer_stats),
@@ -634,8 +680,23 @@ def _export_delta_from_sources(
             "compression_ratio": (delta_bytes / base_bytes) if base_bytes > 0 else 1.0,
             "mean_rel_fro_error": sum(rel_errors) / len(rel_errors),
             **energy_metrics,
+            "layers": layer_stats,
             "out_path": str(saved),
         }
+        def _json_safe(obj: Any) -> Any:
+            if isinstance(obj, float):
+                return obj if math.isfinite(obj) else None
+            if isinstance(obj, dict):
+                return {k: _json_safe(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_json_safe(v) for v in obj]
+            return obj
+
+        _atomic_write_bytes(
+            saved.with_suffix(saved.suffix + ".spectrum.json"),
+            json.dumps(_json_safe(summary_out), indent=2, allow_nan=False).encode("utf-8"),
+        )
+        return summary_out
 
     if norm_fmt == "bitdelta":
         meta_keys: dict[str, dict[str, Any]] = {}

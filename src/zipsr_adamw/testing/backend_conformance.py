@@ -37,9 +37,9 @@ from ..kernels.plugin_api import (
     ZipSRMultiTensorKernelBackend,
     make_step_scalars_0d,
 )
-from ..kernels.triton_delta_epilogue import allocate_delta_buffers
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from ..runtime.delta_sync import SparseTensorDelta, apply_xor_delta_inplace
+from ..runtime.kernels.triton_delta_epilogue import allocate_delta_buffers
 
 
 @dataclass

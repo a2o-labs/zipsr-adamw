@@ -73,7 +73,7 @@ class _DummyVLA(nn.Module):
 
 
 def test_version_and_wave1_exports_and_rowv_alias() -> None:
-    assert zipsr_adamw.__version__ == "0.2.8.4"
+    assert zipsr_adamw.__version__ == "0.2.8.5"
     assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     assert normalize_emb_state_mode("row_fp32_v_int8_m") == ("row_v_int8_m", False)
     assert normalize_emb_state_mode("row_v_fp32_m_int8") == ("row_v_int8_m", False)
@@ -402,7 +402,7 @@ def test_v025_flux_block_proj_out_adaln_size_gate_pusht_and_qwen4_tokens() -> No
     ):
         assert by_nm[q4_nm]["cautious_exempt"] is True
 
-    # 2. Repeating-block giant AdaLayerNorm* 2D linear (>= 1M) quantized + cautious_exempt;
+    # 2. Repeating-block giant AdaLayerNorm* 2D linear (>= 1M) quantized without cautious_exempt;
     #    its 1D bias and small (< 1M) or top-level AdaLN stay FP32.
     class _FluxStub(nn.Module):
         def __init__(self) -> None:
@@ -428,7 +428,7 @@ def test_v025_flux_block_proj_out_adaln_size_gate_pusht_and_qwen4_tokens() -> No
 
     assert by2["transformer_blocks.0.norm1.linear.weight"]["bucket"] == "quant"
     assert by2["transformer_blocks.0.norm1.linear.weight"]["fp32_state"] is False
-    assert by2["transformer_blocks.0.norm1.linear.weight"]["cautious_exempt"] is True
+    assert by2["transformer_blocks.0.norm1.linear.weight"]["cautious_exempt"] is False
     assert by2["transformer_blocks.0.norm1.linear.bias"]["fp32_state"] is True
     assert by2["transformer_blocks.0.norm_small.linear.weight"]["fp32_state"] is True
     assert by2["norm_out.linear.weight"]["fp32_state"] is True

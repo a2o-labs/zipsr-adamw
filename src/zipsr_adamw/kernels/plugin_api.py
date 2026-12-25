@@ -86,6 +86,10 @@ class ZipSRFlatArenaKernelBackend(ZipSRKernelBackend, Protocol):
     supports_pdl: bool
     scalar_abi: str
 
+    def prepare_flat_arena(
+        self, m_items: list[dict[str, Any]], *, device: torch.device | str, is_cap: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, Any | None]: ...  # fmt: skip
+
     def step_flat_arena(
         self, descriptor_buf: torch.Tensor, scalar_arena_buf: torch.Tensor, n_tensors: int, *,
         seed_ptr_0d: torch.Tensor | None = None, active_mask_buf: torch.Tensor | None = None,
@@ -100,6 +104,7 @@ def get_backend_v2_capabilities(bk: Any) -> dict[str, Any]:
         "supports_pdl": bool(getattr(bk, "supports_pdl", False)),
         "scalar_abi": abi, "scalar_abi_known": abi in SUPPORTED_SCALAR_ABIS,
         "supports_flat_arena": isinstance(bk, ZipSRFlatArenaKernelBackend),
+        "supports_prepare_flat_arena": callable(getattr(bk, "prepare_flat_arena", None)),
     }  # fmt: skip
 
 
@@ -137,20 +142,17 @@ class TritonZipSRKernelBackend:
         eff_seed = (int(seed_u64) ^ (int(param_id) * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
         eco_gain = 0.5 if int(weight_mode) == WEIGHT_MODE_BF16_RTN_ECO050 else 0.0
         if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
-            from .triton_delta_epilogue import (  # fmt: skip
-                DELTA_MODE_OVERWRITE_U16,
-                launch_zipsr_delta_epilogue_step,
-            )
+            from ..core.plugin import get_delta_epilogue_launcher
 
             st: dict[str, torch.Tensor] = {"m_q": m_q, "v_q": v_q, "m_scale": m_scale, "v_scale": v_scale}  # fmt: skip
             if kahan_i8 is not None:
                 st["kahan_i8"] = kahan_i8
-            d_mode = int(getattr(epilogue_buffers, "delta_mode", DELTA_MODE_OVERWRITE_U16))
+            d_mode = int(getattr(epilogue_buffers, "delta_mode", 0))
             bufs = getattr(epilogue_buffers, "buffers", epilogue_buffers)
             if bufs is None:
                 raise ValueError("EPILOGUE_DIRTY_XOR_DELTA requires epilogue_buffers.")
             # Clone required: launch_zipsr_delta_epilogue_step increments st_step in-place.
-            launch_zipsr_delta_epilogue_step(
+            get_delta_epilogue_launcher()(
                 param, grad, st, bufs, lr=lr_t, beta1=beta1, beta2=beta2, eps=eps, weight_decay=wd,
                 eco_ef_gain=eco_gain, eco_ef_cap=0.15, base_seed=eff_seed, step_t=step_t.clone(),
                 weight_mode=weight_mode, use_cautious=bool(use_cautious), m_nf4_sr=bool(m_nf4_sr),
@@ -305,6 +307,9 @@ class _KwMultiTensorBridge:
         states: list[dict[str, torch.Tensor]],
         grads: list[torch.Tensor] | None,
         param_ids: list[int],
+        *,
+        weight_mode: int | None = None,
+        use_cautious: bool = True,
     ) -> Any:
         if params:
             self._check_not_capturing(
@@ -312,15 +317,22 @@ class _KwMultiTensorBridge:
                 "Plugin MT prepare_multi missed during CUDA Graph capture; run an eager warmup step first.",
             )
         eff_grads = [torch.empty_like(p) for p in params] if grads is None else grads
-        return self._inner.prepare_multi(
-            params=params,
-            grads=eff_grads,
-            m_qs=[s["m_q"] for s in states],
-            v_qs=[s["v_q"] for s in states],
-            m_scales=[s["m_scale"] for s in states],
-            v_scales=[s["v_scale"] for s in states],
-            param_ids=param_ids,
-        )
+        prep_kw: dict[str, Any] = {
+            "params": params,
+            "grads": eff_grads,
+            "m_qs": [s["m_q"] for s in states],
+            "v_qs": [s["v_q"] for s in states],
+            "m_scales": [s["m_scale"] for s in states],
+            "v_scales": [s["v_scale"] for s in states],
+            "kahan_i8s": [s.get("kahan_i8") for s in states],
+            "param_ids": param_ids,
+            "weight_mode": weight_mode,
+            "use_cautious": bool(use_cautious),
+        }
+        ps = inspect.signature(self._inner.prepare_multi).parameters
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values()):
+            prep_kw = {k: v for k, v in prep_kw.items() if k in ps}
+        return self._inner.prepare_multi(**prep_kw)
 
     def prepare_multi(
         self,
@@ -378,7 +390,8 @@ class _KwMultiTensorBridge:
             sub_g = [grads[i] for i in idxs]
             sub_pids = [pids_all[i] for i in idxs]
             g_ptrs = tuple(int(g.data_ptr()) for g in sub_g)
-            group_key = (wd_val, seed_val, tuple(sub_pids))
+            k_sig = tuple(int(s["kahan_i8"].data_ptr()) if s.get("kahan_i8") is not None else 0 for s in sub_s)  # fmt: skip
+            group_key = (wd_val, seed_val, tuple(sub_pids), int(weight_mode), bool(use_cautious), k_sig)  # fmt: skip
             cached_entry = plans.get(group_key)
             if cached_entry is not None and cached_entry[0] == g_ptrs:
                 plan = cached_entry[1]
@@ -387,7 +400,10 @@ class _KwMultiTensorBridge:
                     sub_p[0].device,
                     "Plugin MT plan cache miss (grad ptr or wd/seed changed) during CUDA Graph capture.",
                 )
-                plan = self._call_inner_prepare(sub_p, sub_s, sub_g, sub_pids)
+                plan = self._call_inner_prepare(
+                    sub_p, sub_s, sub_g, sub_pids,
+                    weight_mode=int(weight_mode), use_cautious=bool(use_cautious),
+                )  # fmt: skip
                 plans[group_key] = (g_ptrs, plan)
             call_kw: dict[str, Any] = {
                 "params": sub_p,

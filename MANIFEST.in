@@ -10,5 +10,6 @@ include CODEOWNERS
 include AI_POLICY.md
 include RELEASE_NOTES_*.md
 include assets/*.svg
+include src/zipsr_adamw/core/arch_profiles.json
 recursive-include tests *
 global-exclude __pycache__ *.py[cod] *.so *.pt *.pth *.ckpt *.bin *.safetensors *.whl *.pkl

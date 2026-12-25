@@ -735,11 +735,17 @@ def flush_lazy_expert_decay_state(param: torch.Tensor, state: dict[str, Any]) ->
     l_raw = state["log_decay_acc"]
     l_cur = float(l_raw.detach().item() if isinstance(l_raw, torch.Tensor) else l_raw)
     l_cmp = float(torch.tensor(l_cur, dtype=torch.float32).item())
-    p_2d, num_experts, _ = view_moe_experts_2d(unwrap_local(param))
+    p_loc = unwrap_local(param)
+    if p_loc.numel() == 0 or p_loc.ndim < 3:
+        return 0
+    p_2d, num_experts, _ = view_moe_experts_2d(p_loc)
     k_raw = state.get("kahan_i8")
     k_buf = unwrap_local(k_raw) if isinstance(k_raw, torch.Tensor) else None
     acc_loc, flushed = unwrap_local(acc), 0
-    for e_id in range(min(num_experts, int(acc_loc.numel()))):
+    n_check = min(num_experts, int(acc_loc.numel()))
+    if n_check == 0 or l_cmp == 0.0 or not bool((acc_loc[:n_check] > l_cmp).any().item()):
+        return 0
+    for e_id in range(n_check):
         delta = l_cmp - float(acc_loc[e_id].item())
         if delta < 0.0:
             _apply_lazy_wd_to_row(p_2d[e_id], math.exp(delta), k_buf[e_id] if k_buf is not None else None)  # fmt: skip
@@ -821,6 +827,8 @@ def init_moe3d_expert_state(
             (num_experts, blocks_per_expert), GUARDED_ABSMAX_EPS, dtype=torch.float32, device=dev
         ),
         "expert_steps": torch.zeros(num_experts, dtype=torch.int64, device=dev),
+        "expert_log_decay_acc": torch.zeros(num_experts, dtype=torch.float32, device=dev),
+        "log_decay_acc": torch.zeros((), dtype=torch.float32, device=dev),
         "step": 0,
     }
     if weight_mode == WEIGHT_MODE_BF16_INT8_KAHAN and param.dtype == torch.bfloat16:
@@ -1011,105 +1019,101 @@ def _moe3d_expert_step_math(
 
 @torch.no_grad()
 def _step_moe3d_cpu_ref_capturable(
-    p_2d: torch.Tensor,
-    g_src: torch.Tensor,
-    g_2d: torch.Tensor,
-    state: dict[str, Any],
-    *,
-    num_experts: int,
-    expert_numel: int,
-    lr: float | torch.Tensor,
-    beta1: float,
-    beta2: float,
-    eps: float,
-    weight_decay: float,
-    eco_ef_gain: float,
-    eco_ef_cap: float,
-    base_seed: int,
-    weight_mode: int,
-    use_cautious: bool,
-    m_stochastic: bool,
-    m_codebook: str = "nf4",
-    lazy_expert_step: bool,
-    active_expert_mask: torch.Tensor | None,
-    lr_scale: torch.Tensor | float | None,
-    philox_rounds: int,
-    cold_wd_policy: str = "lazy_exact",
-) -> torch.Tensor:
+    p_2d: torch.Tensor, g_src: torch.Tensor, g_2d: torch.Tensor, state: dict[str, Any], *,
+    num_experts: int, expert_numel: int, lr: float | torch.Tensor, beta1: float, beta2: float,
+    eps: float, weight_decay: float, eco_ef_gain: float, eco_ef_cap: float, base_seed: int,
+    weight_mode: int, use_cautious: bool, m_stochastic: bool, m_codebook: str = "nf4",
+    lazy_expert_step: bool, active_expert_mask: torch.Tensor | None,
+    lr_scale: torch.Tensor | float | None, philox_rounds: int, cold_wd_policy: str = "lazy_exact",
+) -> torch.Tensor:  # fmt: skip
     """Zero-`.item()` pure-tensor reference matching `CAPTURED_TENSORS=True` MoE3D semantics."""
+    return cast(torch.Tensor, _run_moe3d_cpu_ref(
+        p_2d, g_src, g_2d, state, num_experts=num_experts, expert_numel=expert_numel,
+        lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=weight_decay,
+        eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, base_seed=base_seed,
+        weight_mode=weight_mode, use_cautious=use_cautious, m_stochastic=m_stochastic,
+        m_codebook=m_codebook, lazy_expert_step=lazy_expert_step,
+        active_expert_mask=active_expert_mask, expert_id_map=None, lr_scale=lr_scale,
+        sparse_pg_indexing=False, philox_rounds=philox_rounds, use_cap=True,
+        cold_wd_policy=cold_wd_policy,
+    ))
+
+
+def _run_moe3d_cpu_ref(
+    p_2d: torch.Tensor, g_src: torch.Tensor, g_2d: torch.Tensor, state: dict[str, Any], *,
+    num_experts: int, expert_numel: int, lr: float | torch.Tensor, beta1: float, beta2: float,
+    eps: float, weight_decay: float, eco_ef_gain: float, eco_ef_cap: float, base_seed: int,
+    weight_mode: int, use_cautious: bool, m_stochastic: bool, m_codebook: str,
+    lazy_expert_step: bool, active_expert_mask: torch.Tensor | None,
+    expert_id_map: torch.Tensor | None, lr_scale: torch.Tensor | float | None,
+    sparse_pg_indexing: bool, philox_rounds: int, use_cap: bool, cold_wd_policy: str,
+) -> int | torch.Tensor:  # fmt: skip
     eff_policy = validate_cold_wd_policy(cold_wd_policy)
     dev = p_2d.device
-    lr_t = (
-        lr.detach().to(device=dev, dtype=torch.float32).reshape(())
-        if isinstance(lr, torch.Tensor)
-        else torch.tensor(float(lr), dtype=torch.float32, device=dev)
-    )
-    lr_sc_t = (
-        lr_scale.detach().to(device=dev, dtype=torch.float32).reshape(())
-        if isinstance(lr_scale, torch.Tensor)
-        else (
-            torch.tensor(float(lr_scale), dtype=torch.float32, device=dev)
-            if lr_scale is not None
-            else torch.ones((), dtype=torch.float32, device=dev)
-        )
-    )
-    sc_active = (lr_sc_t.abs() < FP32_MAX) & (lr_sc_t > 0.0) & torch.isfinite(lr_t)
-    lr_f = lr_t * torch.where(sc_active, lr_sc_t, torch.zeros_like(lr_sc_t))
-    decay_f = 1.0 - lr_f * float(weight_decay)
-    nz_lr = torch.isfinite(lr_f) & (lr_f.abs() < FP32_MAX) & (lr_f != 0.0)
-
-    blocks_per_expert = (expert_numel + ADAMW4BIT_BLOCK_SIZE - 1) // ADAMW4BIT_BLOCK_SIZE
-    padded_numel = blocks_per_expert * ADAMW4BIT_BLOCK_SIZE
-    pad_len = padded_numel - expert_numel
     m_q, m_scale, v_q, v_scale = state["m_q"], state["m_scale"], state["v_q"], state["v_scale"]
     expert_steps = state["expert_steps"]
     kahan_buf = state.get("kahan_i8")
     if weight_mode == WEIGHT_MODE_BF16_INT8_KAHAN and kahan_buf is None:
         kahan_buf = torch.zeros((num_experts, expert_numel), dtype=torch.int8, device=dev)
         state["kahan_i8"] = kahan_buf
-
+    n_slots = num_experts if use_cap else (int(m_q.shape[0]) if sparse_pg_indexing else num_experts)
+    if use_cap:
+        lr_t = lr.detach().to(device=dev, dtype=torch.float32).reshape(()) if isinstance(lr, torch.Tensor) else torch.tensor(float(lr), dtype=torch.float32, device=dev)  # fmt: skip
+        lr_sc_t = lr_scale.detach().to(device=dev, dtype=torch.float32).reshape(()) if isinstance(lr_scale, torch.Tensor) else (torch.tensor(float(lr_scale), dtype=torch.float32, device=dev) if lr_scale is not None else torch.ones((), dtype=torch.float32, device=dev))  # fmt: skip
+        lr_ok = torch.isfinite(lr_t) & (lr_t >= 0.0) & (lr_t.abs() < FP32_MAX)
+        sc_ok = torch.isfinite(lr_sc_t) & (lr_sc_t > 0.0) & (lr_sc_t.abs() < FP32_MAX)
+        eff_prod = lr_t * torch.where(lr_ok & sc_ok, lr_sc_t, torch.zeros_like(lr_sc_t))
+        sc_active = lr_ok & sc_ok & torch.isfinite(eff_prod) & (eff_prod >= 0.0) & (eff_prod.abs() < FP32_MAX)  # fmt: skip
+        lr_f_t = torch.where(sc_active, eff_prod, torch.zeros_like(eff_prod))
+        decay_f_t = 1.0 - lr_f_t * float(weight_decay)
+        lr_f: float | torch.Tensor = lr_f_t
+        decay_f: float | torch.Tensor = decay_f_t
+        nz_lr: torch.Tensor | None = sc_active & (lr_f_t != 0.0)
+        skip_kahan: torch.Tensor | None = (lr_f_t == 0.0) & (decay_f_t == 1.0)
+    else:
+        sc_f = float(cast(float, lr_scale.detach().reshape(()).tolist())) if isinstance(lr_scale, torch.Tensor) else (float(lr_scale) if lr_scale is not None else 1.0)  # fmt: skip
+        eff_prod_f = float(lr) * sc_f
+        if not (math.isfinite(sc_f) and 0.0 < sc_f < FP32_MAX and math.isfinite(float(lr)) and 0.0 <= float(lr) < FP32_MAX and math.isfinite(eff_prod_f) and 0.0 <= eff_prod_f < FP32_MAX):  # fmt: skip
+            state["step"] = int(state.get("step", 0)) + 1
+            return 0
+        sc_active, lr_f, decay_f, nz_lr, skip_kahan = None, eff_prod_f, 1.0 - eff_prod_f * float(weight_decay), None, None  # fmt: skip
+    blocks_per_expert = (expert_numel + ADAMW4BIT_BLOCK_SIZE - 1) // ADAMW4BIT_BLOCK_SIZE
+    padded_numel = blocks_per_expert * ADAMW4BIT_BLOCK_SIZE
+    pad_len = padded_numel - expert_numel
     eff_mask = (
-        (
-            detect_active_expert_mask(g_src)
-            if lazy_expert_step
-            else torch.ones(num_experts, dtype=torch.uint8, device=dev)
-        )
+        (detect_active_expert_mask(g_src) if (lazy_expert_step and not sparse_pg_indexing) else torch.ones(n_slots, dtype=torch.uint8, device=dev))
         if active_expert_mask is None
-        else normalize_active_expert_mask(active_expert_mask, num_experts, dev)
-    )
-    active_and_sc = (eff_mask > 0) & sc_active
-    expert_steps.add_(active_and_sc.to(dtype=expert_steps.dtype))
-
-    use_lazy_wd = (
-        eff_policy == "lazy_exact"
-        and float(weight_decay) != 0.0
-        and (lazy_expert_step or active_expert_mask is not None)
-    )
-    l_acc_t: torch.Tensor | None = None
-    e_acc_t: torch.Tensor | None = None
-    l_prev_t: torch.Tensor | None = None
-    l_next_t: torch.Tensor | None = None
+        else normalize_active_expert_mask(active_expert_mask, n_slots, dev)
+    )  # fmt: skip
+    active_and_sc = ((eff_mask > 0) & sc_active) if use_cap else None
+    if use_cap:
+        assert active_and_sc is not None
+        expert_steps.add_(active_and_sc.to(dtype=expert_steps.dtype))
+    use_lazy_wd = eff_policy == "lazy_exact" and not sparse_pg_indexing and float(weight_decay) != 0.0 and (lazy_expert_step or active_expert_mask is not None)  # fmt: skip
+    l_acc_t = e_acc_t = l_prev_t = l_next_t = None
+    l_prev_f = l_next_f = 0.0
     if use_lazy_wd:
         l_raw = state.get("log_decay_acc")
-        if not isinstance(l_raw, torch.Tensor):
-            l_acc_t = torch.tensor(float(l_raw or 0.0), dtype=torch.float32, device=dev)
-            state["log_decay_acc"] = l_acc_t
-        else:
-            l_acc_t = l_raw
         e_acc_t = state.get("expert_log_decay_acc")
         if not isinstance(e_acc_t, torch.Tensor):
-            e_acc_t = torch.zeros(num_experts, dtype=torch.float32, device=dev)
+            e_acc_t = torch.zeros(n_slots, dtype=torch.float32, device=dev)
             state["expert_log_decay_acc"] = e_acc_t
-        l_prev_t = l_acc_t.clone()
-        prod_t = lr_f * float(weight_decay)
-        step_ld = torch.where(
-            sc_active & (prod_t > 0.0),
-            torch.log1p(-torch.clamp(prod_t, min=0.0, max=1.0 - 1e-7)),
-            torch.zeros_like(lr_f),
-        )
-        l_next_t = l_prev_t + step_ld
-        l_acc_t.copy_(l_next_t)
-
+        if use_cap:
+            assert isinstance(lr_f, torch.Tensor) and sc_active is not None
+            l_acc_t = l_raw if isinstance(l_raw, torch.Tensor) else torch.tensor(float(l_raw or 0.0), dtype=torch.float32, device=dev)  # fmt: skip
+            state["log_decay_acc"] = l_acc_t
+            l_prev_t = l_acc_t.clone()
+            prod_t = lr_f * float(weight_decay)
+            step_ld = torch.where(sc_active & (prod_t > 0.0), torch.log1p(-torch.clamp(prod_t, min=0.0, max=1.0 - 1e-7)), torch.zeros_like(lr_f))  # fmt: skip
+            l_next_t = l_prev_t + step_ld
+            l_acc_t.copy_(l_next_t)
+        else:
+            l_prev_f = float(l_raw.detach().item() if isinstance(l_raw, torch.Tensor) else (l_raw or 0.0))  # fmt: skip
+            l_next_f = l_prev_f + compute_step_log_decay(float(lr_f), float(weight_decay))
+            if isinstance(l_raw, torch.Tensor):
+                l_raw.fill_(l_next_f)
+            else:
+                state["log_decay_acc"] = l_next_f
     nf4_tbl = make_codebook_tensor(m_codebook_levels(m_codebook), dev)
     dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, dev)
     pair_offs = torch.arange(padded_numel // 2, device=dev, dtype=torch.int64)
@@ -1117,250 +1121,102 @@ def _step_moe3d_cpu_ref_capturable(
     valid_1d = torch.ones(padded_numel, dtype=torch.float32, device=dev)
     if pad_len > 0:
         valid_1d[expert_numel:] = 0.0
-    skip_kahan = (lr_f == 0.0) & (decay_f == 1.0)
-
-    for e_id in range(num_experts):
-        upd_e = active_and_sc[e_id]
-        t_e_t = expert_steps[e_id]
-        t_e_safe = torch.clamp(t_e_t, min=1)
-        is_first_e = t_e_t <= 1
-        bc1 = torch.clamp(1.0 - (float(beta1) ** t_e_safe.to(dtype=torch.float32)), min=1e-30)
-        bc2 = torch.clamp(1.0 - (float(beta2) ** t_e_safe.to(dtype=torch.float32)), min=1e-30)
-        m_dec, v_dec = _deq_expert_mv(
-            m_q[e_id], m_scale[e_id], v_q[e_id], v_scale[e_id], nf4_tbl, dyn4_tbl, padded_numel
-        )
-        catchup_e: float | torch.Tensor = (
-            torch.exp(torch.clamp(l_prev_t - e_acc_t[e_id], max=0.0))
-            if (use_lazy_wd and l_prev_t is not None and e_acc_t is not None)
-            else 1.0
-        )
+    updated = 0
+    for e_id in range(n_slots):
+        if use_cap:
+            assert active_and_sc is not None
+            upd_e = active_and_sc[e_id]
+            t_e_t = expert_steps[e_id]
+            t_e_safe = torch.clamp(t_e_t, min=1)
+            bc1: float | torch.Tensor = torch.clamp(1.0 - (float(beta1) ** t_e_safe.to(dtype=torch.float32)), min=1e-30)  # fmt: skip
+            bc2: float | torch.Tensor = torch.clamp(1.0 - (float(beta2) ** t_e_safe.to(dtype=torch.float32)), min=1e-30)  # fmt: skip
+            m_dec, v_dec = _deq_expert_mv(m_q[e_id], m_scale[e_id], v_q[e_id], v_scale[e_id], nf4_tbl, dyn4_tbl, padded_numel)  # fmt: skip
+            is_first_e = t_e_t <= 1
+            m_prev, v_prev = torch.where(is_first_e, zeros_pad, m_dec), torch.where(is_first_e, zeros_pad, v_dec)  # fmt: skip
+            catchup_e: float | torch.Tensor = torch.exp(torch.clamp(l_prev_t - e_acc_t[e_id], max=0.0)) if (use_lazy_wd and l_prev_t is not None and e_acc_t is not None) else 1.0  # fmt: skip
+            orig_e_id, pg_e_id, step_arg, inv_sbc2 = e_id, e_id, t_e_safe, torch.rsqrt(bc2)
+        else:
+            if int(eff_mask[e_id].item()) == 0:
+                continue
+            t_e = int(expert_steps[e_id].item()) + 1
+            expert_steps[e_id] = t_e
+            bc1, bc2 = max(1.0 - (float(beta1) ** t_e), 1e-30), max(1.0 - (float(beta2) ** t_e), 1e-30)  # fmt: skip
+            orig_e_id = int(expert_id_map[e_id].item()) if expert_id_map is not None else e_id
+            pg_e_id = orig_e_id if (sparse_pg_indexing and expert_id_map is not None) else e_id
+            m_prev, v_prev = (zeros_pad, zeros_pad) if t_e == 1 else _deq_expert_mv(m_q[e_id], m_scale[e_id], v_q[e_id], v_scale[e_id], nf4_tbl, dyn4_tbl, padded_numel)  # fmt: skip
+            catchup_e = math.exp(min(0.0, l_prev_f - float(e_acc_t[e_id].item()))) if (use_lazy_wd and e_acc_t is not None) else 1.0  # fmt: skip
+            step_arg, inv_sbc2 = t_e, 1.0 / math.sqrt(float(bc2))
         w_out, m_q_new, v_q_new, m_sc_new, v_sc_new, k_new = _moe3d_expert_step_math(
-            p_2d[e_id].to(dtype=torch.float32),
-            g_2d[e_id].to(dtype=torch.float32),
-            torch.where(is_first_e, zeros_pad, m_dec),
-            torch.where(is_first_e, zeros_pad, v_dec),
-            kahan_buf[e_id] if kahan_buf is not None else None,
-            valid_1d,
-            pair_offs,
-            blocks_per_expert=blocks_per_expert,
-            expert_numel=expert_numel,
-            pad_len=pad_len,
-            out_dtype=p_2d.dtype,
-            e_seed=to_signed_i64(derive_expert_seed(base_seed, e_id)),
-            step_arg=t_e_safe,
-            lr_f=lr_f,
-            decay_f=decay_f,
-            bc1=bc1,
-            inv_bc1=1.0 / bc1,
-            inv_sqrt_bc2=torch.rsqrt(bc2),
-            beta1=float(beta1),
-            beta2=float(beta2),
-            eps=float(eps),
-            weight_decay=float(weight_decay),
-            eco_ef_gain=float(eco_ef_gain),
-            eco_ef_cap=float(eco_ef_cap),
-            weight_mode=weight_mode,
-            use_cautious=use_cautious,
-            m_stochastic=m_stochastic,
-            m_codebook=m_codebook,
-            philox_rounds=philox_rounds,
-            nz_lr_t=nz_lr,
-            catchup_f=catchup_e,
-        )
-        if k_new is not None and kahan_buf is not None:
-            kahan_buf[e_id].copy_(torch.where(upd_e & (~skip_kahan), k_new, kahan_buf[e_id]))
-        p_2d[e_id].copy_(torch.where(upd_e, w_out, p_2d[e_id]))
-        m_q[e_id].copy_(torch.where(upd_e, m_q_new, m_q[e_id]))
-        v_q[e_id].copy_(torch.where(upd_e, v_q_new, v_q[e_id]))
-        m_scale[e_id].copy_(torch.where(upd_e, m_sc_new, m_scale[e_id]))
-        v_scale[e_id].copy_(torch.where(upd_e, v_sc_new, v_scale[e_id]))
-        if use_lazy_wd and e_acc_t is not None and l_next_t is not None:
-            e_acc_t[e_id].copy_(torch.where(upd_e, l_next_t, e_acc_t[e_id]))
-
+            p_2d[pg_e_id].to(dtype=torch.float32), g_2d[pg_e_id].to(dtype=torch.float32),
+            m_prev, v_prev, kahan_buf[e_id] if kahan_buf is not None else None,
+            valid_1d, pair_offs, blocks_per_expert=blocks_per_expert, expert_numel=expert_numel,
+            pad_len=pad_len, out_dtype=p_2d.dtype, e_seed=to_signed_i64(derive_expert_seed(base_seed, orig_e_id)),
+            step_arg=step_arg, lr_f=lr_f, decay_f=decay_f, bc1=bc1, inv_bc1=1.0 / bc1,
+            inv_sqrt_bc2=inv_sbc2, beta1=float(beta1), beta2=float(beta2), eps=float(eps),
+            weight_decay=float(weight_decay), eco_ef_gain=float(eco_ef_gain), eco_ef_cap=float(eco_ef_cap),
+            weight_mode=weight_mode, use_cautious=use_cautious, m_stochastic=m_stochastic,
+            m_codebook=m_codebook, philox_rounds=philox_rounds, nz_lr_t=nz_lr, catchup_f=catchup_e,
+        )  # fmt: skip
+        if use_cap:
+            assert skip_kahan is not None
+            if k_new is not None and kahan_buf is not None:
+                kahan_buf[e_id].copy_(torch.where(upd_e & (~skip_kahan), k_new, kahan_buf[e_id]))
+            for dst, src in ((p_2d, w_out), (m_q, m_q_new), (v_q, v_q_new), (m_scale, m_sc_new), (v_scale, v_sc_new)):
+                dst[e_id].copy_(torch.where(upd_e, src, dst[e_id]))
+            if use_lazy_wd and e_acc_t is not None and l_next_t is not None:
+                e_acc_t[e_id].copy_(torch.where(upd_e, l_next_t, e_acc_t[e_id]))
+        else:
+            if k_new is not None and kahan_buf is not None:
+                kahan_buf[e_id].copy_(k_new)
+            p_2d[pg_e_id].copy_(w_out)
+            m_q[e_id].copy_(m_q_new)
+            v_q[e_id].copy_(v_q_new)
+            m_scale[e_id].copy_(m_sc_new)
+            v_scale[e_id].copy_(v_sc_new)
+            if use_lazy_wd and e_acc_t is not None:
+                e_acc_t[e_id] = l_next_f
+            updated += 1
     step_cur = state.get("step")
-    if isinstance(step_cur, torch.Tensor):
-        step_cur.add_(1)
-    else:
-        state["step"] = torch.tensor(float(step_cur or 0) + 1.0, dtype=torch.float32, device=dev)
-    return active_and_sc.sum()
+    if use_cap:
+        assert active_and_sc is not None
+        if isinstance(step_cur, torch.Tensor):
+            step_cur.add_(1)
+        else:
+            state["step"] = torch.tensor(float(step_cur or 0) + 1.0, dtype=torch.float32, device=dev)  # fmt: skip
+        return active_and_sc.sum()
+    state["step"] = int(step_cur or 0) + 1
+    return updated
 
 
 @torch.no_grad()
 def step_moe3d_cpu_ref(
-    param: torch.Tensor,
-    grad: torch.Tensor,
-    state: dict[str, Any],
-    *,
-    lr: float | torch.Tensor,
-    beta1: float = 0.9,
-    beta2: float = 0.999,
-    eps: float = 1e-8,
-    weight_decay: float = 0.0,
-    eco_ef_gain: float = 0.0,
-    eco_ef_cap: float = 0.15,
-    base_seed: int = 0,
-    weight_mode: int = WEIGHT_MODE_BF16_SR_NOECO,
-    use_cautious: bool = True,
-    m_stochastic: bool = False,
-    m_codebook: str = "nf4",
-    lazy_expert_step: bool = True,
-    active_expert_mask: torch.Tensor | None = None,
-    expert_id_map: torch.Tensor | None = None,
-    lr_scale: torch.Tensor | float | None = None,
-    sparse_pg_indexing: bool = False,
-    philox_rounds: int = 7,
-    capturable: bool = False,
-    cold_wd_policy: str = "lazy_exact",
-) -> int | torch.Tensor:
+    param: torch.Tensor, grad: torch.Tensor, state: dict[str, Any], *,
+    lr: float | torch.Tensor, beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8,
+    weight_decay: float = 0.0, eco_ef_gain: float = 0.0, eco_ef_cap: float = 0.15,
+    base_seed: int = 0, weight_mode: int = WEIGHT_MODE_BF16_SR_NOECO, use_cautious: bool = True,
+    m_stochastic: bool = False, m_codebook: str = "nf4", lazy_expert_step: bool = True,
+    active_expert_mask: torch.Tensor | None = None, expert_id_map: torch.Tensor | None = None,
+    lr_scale: torch.Tensor | float | None = None, sparse_pg_indexing: bool = False,
+    philox_rounds: int = 7, capturable: bool = False, cold_wd_policy: str = "lazy_exact",
+) -> int | torch.Tensor:  # fmt: skip
     """Single CPU source of truth matching `zipsr_moe3d_shell_kernel` (`0` drift on cold experts)."""
-    eff_policy = validate_cold_wd_policy(cold_wd_policy)
     p_2d, num_experts, expert_numel = view_moe_experts_2d(param)
     g_src = grad if grad.is_contiguous() else grad.contiguous()
     g_2d, g_e, g_ne = view_moe_experts_2d(g_src)
     if not sparse_pg_indexing and (g_e != num_experts or g_ne != expert_numel):
-        raise ValueError(
-            f"MoE shape mismatch: param={tuple(param.shape)} vs grad={tuple(grad.shape)}"
-        )
+        raise ValueError(f"MoE shape mismatch: param={tuple(param.shape)} vs grad={tuple(grad.shape)}")  # fmt: skip
     if sparse_pg_indexing and g_ne != expert_numel:
         raise ValueError(f"MoE expert_numel mismatch: param={expert_numel} vs grad={g_ne}")
-
-    if capturable or isinstance(lr, torch.Tensor) or isinstance(state.get("step"), torch.Tensor):
-        if sparse_pg_indexing or expert_id_map is not None:
-            raise ValueError(
-                "capturable=True on MoE3D does not support sparse_pg_indexing=True or "
-                "expert_id_map (host scatter/gather cannot execute inside CUDA Graph capture)."
-            )
-        return _step_moe3d_cpu_ref_capturable(
-            p_2d, g_src, g_2d, state, num_experts=num_experts, expert_numel=expert_numel,
-            lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=weight_decay,
-            eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, base_seed=base_seed,
-            weight_mode=weight_mode, use_cautious=use_cautious, m_stochastic=m_stochastic, m_codebook=m_codebook,
-            lazy_expert_step=lazy_expert_step, active_expert_mask=active_expert_mask,
-            lr_scale=lr_scale, philox_rounds=philox_rounds, cold_wd_policy=eff_policy,
-        )  # fmt: skip
-
-    sc_f = (
-        float(cast(float, lr_scale.detach().reshape(()).tolist()))
-        if isinstance(lr_scale, torch.Tensor)
-        else (float(lr_scale) if lr_scale is not None else 1.0)
+    use_cap = bool(capturable or isinstance(lr, torch.Tensor) or isinstance(state.get("step"), torch.Tensor))  # fmt: skip
+    if use_cap and (sparse_pg_indexing or expert_id_map is not None):
+        raise ValueError("capturable=True on MoE3D does not support sparse_pg_indexing=True or expert_id_map.")  # fmt: skip
+    return _run_moe3d_cpu_ref(
+        p_2d, g_src, g_2d, state, num_experts=num_experts, expert_numel=expert_numel,
+        lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=weight_decay,
+        eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, base_seed=base_seed,
+        weight_mode=weight_mode, use_cautious=use_cautious, m_stochastic=m_stochastic,
+        m_codebook=m_codebook, lazy_expert_step=lazy_expert_step,
+        active_expert_mask=active_expert_mask, expert_id_map=expert_id_map, lr_scale=lr_scale,
+        sparse_pg_indexing=sparse_pg_indexing, philox_rounds=philox_rounds, use_cap=use_cap,
+        cold_wd_policy=cold_wd_policy,
     )
-    if not math.isfinite(sc_f) or sc_f <= 0.0 or sc_f >= FP32_MAX or not math.isfinite(float(lr)):
-        state["step"] = int(state.get("step", 0)) + 1
-        return 0
-
-    blocks_per_expert = (expert_numel + ADAMW4BIT_BLOCK_SIZE - 1) // ADAMW4BIT_BLOCK_SIZE
-    padded_numel = blocks_per_expert * ADAMW4BIT_BLOCK_SIZE
-    pad_len = padded_numel - expert_numel
-    dev = param.device
-    m_q, m_scale, v_q, v_scale = state["m_q"], state["m_scale"], state["v_q"], state["v_scale"]
-    expert_steps = state["expert_steps"]
-    kahan_buf = state.get("kahan_i8")
-    if weight_mode == WEIGHT_MODE_BF16_INT8_KAHAN and kahan_buf is None:
-        kahan_buf = torch.zeros((num_experts, expert_numel), dtype=torch.int8, device=dev)
-        state["kahan_i8"] = kahan_buf
-    n_slots = int(m_q.shape[0]) if sparse_pg_indexing else num_experts
-    eff_mask = (
-        (
-            detect_active_expert_mask(g_src)
-            if (lazy_expert_step and not sparse_pg_indexing)
-            else torch.ones(n_slots, dtype=torch.uint8, device=dev)
-        )
-        if active_expert_mask is None
-        else normalize_active_expert_mask(active_expert_mask, n_slots, dev)
-    )
-
-    nf4_tbl = make_codebook_tensor(m_codebook_levels(m_codebook), dev)
-    dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, dev)
-    pair_offs = torch.arange(padded_numel // 2, device=dev, dtype=torch.int64)
-    valid_1d = torch.ones(padded_numel, dtype=torch.float32, device=dev)
-    if pad_len > 0:
-        valid_1d[expert_numel:] = 0.0
-    updated = 0
-    lr_f = float(lr) * sc_f
-    decay_f = 1.0 - lr_f * float(weight_decay)
-    use_lazy_wd = (
-        eff_policy == "lazy_exact"
-        and not sparse_pg_indexing
-        and float(weight_decay) != 0.0
-        and (lazy_expert_step or active_expert_mask is not None)
-    )
-    l_prev = 0.0
-    l_next = 0.0
-    e_acc: torch.Tensor | None = None
-    if use_lazy_wd:
-        l_raw = state.get("log_decay_acc", 0.0)
-        l_prev = float(l_raw.detach().item() if isinstance(l_raw, torch.Tensor) else l_raw)
-        l_next = l_prev + compute_step_log_decay(lr_f, float(weight_decay))
-        e_acc_raw = state.get("expert_log_decay_acc")
-        if not isinstance(e_acc_raw, torch.Tensor):
-            e_acc_raw = torch.zeros(n_slots, dtype=torch.float32, device=dev)
-            state["expert_log_decay_acc"] = e_acc_raw
-        e_acc = e_acc_raw
-        state["log_decay_acc"] = l_next
-
-    for e_id in range(n_slots):
-        if int(eff_mask[e_id].item()) == 0:
-            continue
-        t_e = int(expert_steps[e_id].item()) + 1
-        expert_steps[e_id] = t_e
-        bc1 = max(1.0 - (float(beta1) ** t_e), 1e-30)
-        bc2 = max(1.0 - (float(beta2) ** t_e), 1e-30)
-        orig_e_id = int(expert_id_map[e_id].item()) if expert_id_map is not None else e_id
-        pg_e_id = orig_e_id if (sparse_pg_indexing and expert_id_map is not None) else e_id
-        if t_e == 1:
-            m_prev = torch.zeros(padded_numel, dtype=torch.float32, device=dev)
-            v_prev = torch.zeros(padded_numel, dtype=torch.float32, device=dev)
-        else:
-            m_prev, v_prev = _deq_expert_mv(
-                m_q[e_id], m_scale[e_id], v_q[e_id], v_scale[e_id], nf4_tbl, dyn4_tbl, padded_numel
-            )
-        catchup_e = (
-            math.exp(min(0.0, l_prev - float(e_acc[e_id].item())))
-            if (use_lazy_wd and e_acc is not None)
-            else 1.0
-        )
-        w_out, m_q_new, v_q_new, m_sc_new, v_sc_new, k_new = _moe3d_expert_step_math(
-            p_2d[pg_e_id].to(dtype=torch.float32),
-            g_2d[pg_e_id].to(dtype=torch.float32),
-            m_prev,
-            v_prev,
-            kahan_buf[e_id] if kahan_buf is not None else None,
-            valid_1d,
-            pair_offs,
-            blocks_per_expert=blocks_per_expert,
-            expert_numel=expert_numel,
-            pad_len=pad_len,
-            out_dtype=p_2d.dtype,
-            e_seed=to_signed_i64(derive_expert_seed(base_seed, orig_e_id)),
-            step_arg=t_e,
-            lr_f=lr_f,
-            decay_f=decay_f,
-            bc1=bc1,
-            inv_bc1=1.0 / bc1,
-            inv_sqrt_bc2=1.0 / math.sqrt(bc2),
-            beta1=float(beta1),
-            beta2=float(beta2),
-            eps=float(eps),
-            weight_decay=float(weight_decay),
-            eco_ef_gain=float(eco_ef_gain),
-            eco_ef_cap=float(eco_ef_cap),
-            weight_mode=weight_mode,
-            use_cautious=use_cautious,
-            m_stochastic=m_stochastic,
-            m_codebook=m_codebook,
-            philox_rounds=philox_rounds,
-            catchup_f=catchup_e,
-        )
-        if k_new is not None and kahan_buf is not None:
-            kahan_buf[e_id].copy_(k_new)
-        p_2d[pg_e_id].copy_(w_out)
-        m_q[e_id].copy_(m_q_new)
-        v_q[e_id].copy_(v_q_new)
-        m_scale[e_id].copy_(m_sc_new)
-        v_scale[e_id].copy_(v_sc_new)
-        if use_lazy_wd and e_acc is not None:
-            e_acc[e_id] = l_next
-        updated += 1
-
-    state["step"] = int(state.get("step", 0)) + 1
-    return updated

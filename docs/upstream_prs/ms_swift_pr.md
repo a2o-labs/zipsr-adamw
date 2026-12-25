@@ -7,6 +7,7 @@
   - `swift/optimizers/mapping.py:9-16` (`optimizers_map["zipsr"] = ZipSROptimizerCallback`)
   - Optional v2 registration: `swift/dev/builder/optimizer_plugins.py` (`PARAM_GROUPS`)
 - **Reference Package & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.5`, `arXiv:2612.32866` [`cs.LG`]; ships `zipsr_adamw.integrations.ms_swift`)
+- **Sync Note (2026-12-26)**: Current codebase baseline is `v0.2.8` patch `5` (`arXiv:2612.32866` `v2`; historical benchmarks below measured on `v0.2.5`). Upstream status: draft PR package (unsubmitted). `profile=` (`llm_pretrain` / `llm_sft` / `vla_continuous` / `rlvr_colocated` / `moe_sparse`) and `Keep-7-Default` (`philox_rounds=7`) landed in `v0.2.8` patch `5`; update API examples to `profile=` before opening.
 
 ## Human-Review & Governance Gate (`.github/PULL_REQUEST_TEMPLATE.md:229-230`)
 

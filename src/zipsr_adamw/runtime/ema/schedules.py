@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 EMAMode = Literal["ema", "polyak_window", "swa", "edm2_power"]
 DecaySchedule = Literal["fixed", "linear_warmup", "diffusers_power", "edm2_power"]
-SWAWeightMode = Literal["uniform", "linear", "quadratic"]
+SWAWeightMode = Literal["uniform", "linear", "quadratic", "tail_uniform", "poly_suffix", "inv_lr"]
 
 EDM2_MAX_SIGMA_REL: float = 12.0**-0.5
 _DEFAULT_UPDATE_EVERY: int = 10
@@ -31,7 +31,15 @@ _VALID_DECAY_SCHEDULES: tuple[str, ...] = (
     "diffusers_power",
     "edm2_power",
 )
-_VALID_SWA_WEIGHT_MODES: tuple[str, ...] = ("uniform", "linear", "quadratic")
+_VALID_SWA_WEIGHT_MODES: tuple[str, ...] = (
+    "uniform",
+    "linear",
+    "quadratic",
+    "tail_uniform",
+    "poly_suffix",
+    "inv_lr",
+)
+_TAIL_SWA_MODES: frozenset[str] = frozenset({"tail_uniform", "poly_suffix", "inv_lr"})
 
 
 def edm2_exp_to_std(gamma: float) -> float:
@@ -260,17 +268,99 @@ def effective_ema_decay(
     return decay
 
 
+def check_host_ram_for_ema(required_bytes: int, *, safety_fraction: float = 0.90) -> None:
+    """Fail fast before allocating 1x Host RAM FP32 EMA shadow buffers."""
+    if required_bytes <= 0:
+        return
+    from .. import host_dma
+
+    avail = host_dma.read_proc_mem_available_bytes()
+    cg = host_dma._read_cgroup_remaining_bytes()
+    cands = [v for v in (avail, cg) if v is not None]
+    if not cands:
+        return
+    limit = int(min(cands) * float(safety_fraction))
+    if int(required_bytes) > limit:
+        raise MemoryError(
+            f"HostPolyakEMA requires {required_bytes / float(1024**3):.2f} GiB host RAM "
+            f"exceeding {int(safety_fraction * 100)}% of available {min(cands) / float(1024**3):.2f} GiB."
+        )
+
+
+def _req_unit_progress(mode: str, progress: float | None) -> float:
+    if progress is None or isinstance(progress, bool):
+        raise ValueError(f"swa_weight_mode={mode!r} requires finite progress in [0.0, 1.0], got {progress!r}.")  # fmt: skip
+    p_f = float(progress)
+    if not (math.isfinite(p_f) and 0.0 <= p_f <= 1.0):
+        raise ValueError(f"swa_weight_mode={mode!r} requires finite progress in [0.0, 1.0], got {progress!r}.")  # fmt: skip
+    return p_f
+
+
 def swa_effective_weight(
-    swa_weight_mode: SWAWeightMode, update_idx: int, sample_weight: float | None
+    swa_weight_mode: SWAWeightMode,
+    update_idx: int,
+    sample_weight: float | None,
+    *,
+    progress: float | None = None,
+    lr: float | None = None,
+    lr_max: float | None = None,
 ) -> float:
-    """Compute per-update SWA weight for uniform, linear, quadratic, or explicit weighting."""
+    """Compute per-update online SWA weight (incl. `tail_uniform`, `poly_suffix`, `inv_lr`)."""
     if sample_weight is not None:
-        return float(sample_weight)
-    if swa_weight_mode == "linear":
-        return float(update_idx)
-    if swa_weight_mode == "quadratic":
-        return float(update_idx * update_idx)
-    return 1.0
+        out = float(sample_weight)
+    elif swa_weight_mode == "linear":
+        out = float(update_idx)
+    elif swa_weight_mode == "quadratic":
+        out = float(update_idx * update_idx)
+    elif swa_weight_mode == "tail_uniform":
+        out = 1.0 if _req_unit_progress(swa_weight_mode, progress) >= 0.75 else 0.0
+    elif swa_weight_mode == "poly_suffix":
+        out = _req_unit_progress(swa_weight_mode, progress) ** 4
+    elif swa_weight_mode == "inv_lr":
+        p_f = _req_unit_progress(swa_weight_mode, progress)
+        if lr is None or lr_max is None or isinstance(lr, bool) or isinstance(lr_max, bool):
+            raise ValueError("swa_weight_mode='inv_lr' requires finite lr >= 0.0 and lr_max > 0.0.")  # fmt: skip
+        lr_f, lrm_f = float(lr), float(lr_max)
+        if not (math.isfinite(lr_f) and lr_f >= 0.0 and math.isfinite(lrm_f) and lrm_f > 0.0):
+            raise ValueError(f"swa_weight_mode='inv_lr' requires finite lr >= 0.0 and lr_max > 0.0, got lr={lr!r}, lr_max={lr_max!r}.")  # fmt: skip
+        if p_f < 0.50:
+            return 0.0
+        denom = lr_f + 0.05 * lrm_f
+        if not (math.isfinite(denom) and denom > 0.0):
+            raise ValueError(f"swa_weight_mode='inv_lr' denominator invalid: {denom!r}.")
+        out = 1.0 / denom
+    else:
+        out = 1.0
+    if not math.isfinite(out):
+        raise ValueError(f"swa_effective_weight produced non-finite value {out!r} for mode={swa_weight_mode!r}.")  # fmt: skip
+    return out
+
+
+def resolve_update_weight(
+    mode: EMAMode,
+    swa_weight_mode: SWAWeightMode,
+    *,
+    weight: float | None,
+    progress: float | None,
+    lr: float | None,
+    lr_max: float | None,
+    update_idx: int,
+) -> float | None:
+    """Validate explicit `weight` or compute online tail-weighted SWA weight (`0.0` skips)."""
+    if weight is not None:
+        if isinstance(weight, bool):
+            raise TypeError(f"HostPolyakEMA.update(weight=...) must be a positive finite float, got bool {weight!r}")  # fmt: skip
+        if mode != "swa":
+            raise ValueError(f"HostPolyakEMA.update(weight=...) is supported only in mode='swa', got mode={mode!r}")  # fmt: skip
+        w_f = float(weight)
+        if not math.isfinite(w_f) or w_f <= 0.0:
+            raise ValueError(f"HostPolyakEMA.update(weight=...) must be finite and > 0.0, got {weight!r}")  # fmt: skip
+        return w_f
+    if mode == "swa" and swa_weight_mode in _TAIL_SWA_MODES:
+        return swa_effective_weight(
+            swa_weight_mode, update_idx, None, progress=progress, lr=lr, lr_max=lr_max
+        )
+    return None
 
 
 __all__ = [
@@ -279,13 +369,16 @@ __all__ = [
     "EMAMode",
     "SWAWeightMode",
     "_DEFAULT_UPDATE_EVERY",
+    "_TAIL_SWA_MODES",
     "_VALID_DECAY_SCHEDULES",
     "_VALID_EMA_MODES",
     "_VALID_SWA_WEIGHT_MODES",
     "_validate_edm2_pair",
     "_validate_hparams",
+    "check_host_ram_for_ema",
     "edm2_exp_to_std",
     "edm2_std_to_exp",
     "effective_ema_decay",
+    "resolve_update_weight",
     "swa_effective_weight",
 ]

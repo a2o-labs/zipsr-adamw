@@ -42,6 +42,7 @@ from ..kernels.backend import (
 )
 from ..kernels.plugin_api import (
     ENV_KERNEL_BACKEND,
+    ZipSRFlatArenaKernelBackend,
     ZipSRKernelBackend,
     ZipSRMultiTensorKernelBackend,
     _call_supports,
@@ -805,6 +806,24 @@ def _try_dispatch_plugin_mt(
             f"Plugin backend {bk.name!r} does not declare supports_negative_lr_skip=True; "
             "capturable=True is rejected to prevent invalid-LR optimizer state corruption."
         )
+    if isinstance(bk, ZipSRFlatArenaKernelBackend):
+        arena_desc, arena_scalars, arena_seed, arena_mask, ep_spec = bk.prepare_flat_arena(m_items, device=dev, is_cap=is_cap)  # fmt: skip
+        bk.step_flat_arena(
+            arena_desc, arena_scalars, len(m_items),
+            seed_ptr_0d=arena_seed, active_mask_buf=arena_mask,
+            launch_pdl=bool(getattr(bk, "supports_pdl", False)), fused_epilogue_spec=ep_spec,
+        )  # fmt: skip
+        m_step = active_monitor_step(optimizer)
+        for it in m_items:
+            if is_cap:
+                lr_v = it["lr_t"]
+                if isinstance(lr_v, torch.Tensor):
+                    lb = lr_v.to(device=dev, dtype=torch.float32).reshape(())
+                    it["step_t"].add_((torch.isfinite(lb) & (lb >= 0.0) & (lb < FP32_MAX)).to(dtype=it["step_t"].dtype))  # fmt: skip
+                elif math.isfinite(float(lr_v)) and 0.0 <= float(lr_v) < FP32_MAX:
+                    it["step_t"].add_(1.0)
+            record_optimizer_step_stats(optimizer.monitor, step=m_step, st=it.get("st"))
+        return True
     min_mt = max(1, int(getattr(bk, "min_mt", 2))) if isinstance(bk, ZipSRMultiTensorKernelBackend) else 999999999  # fmt: skip
     if len(m_items) < min_mt:
         for idx, it in enumerate(m_items):
@@ -991,7 +1010,7 @@ def maybe_dispatch_fp8_epilogue(
     if target.mode == "mxfp8_ue8m0_dual" and (target.col_data is None or target.col_scale is None):
         return False
     if optimizer.m_codebook != "nf4":
-        raise NotImplementedError("FP8/MXFP8 epilogue currently supports m_codebook='nf4' only.")
+        raise RuntimeError("Invariant violated: FP8/MXFP8 epilogue reached step_dispatch with m_codebook != 'nf4'.")  # fmt: skip
     launch_zipsr_fp8_epilogue_step = get_fp8_epilogue_launcher()
 
     kkw = _opt_kernel_kw(optimizer)
@@ -1074,7 +1093,7 @@ def maybe_dispatch_target_ema_epilogue(
     if target is None:
         return False
     if optimizer.m_codebook != "nf4":
-        raise NotImplementedError("Target-EMA epilogue currently supports m_codebook='nf4' only.")
+        raise RuntimeError("Invariant violated: Target-EMA epilogue reached step_dispatch with m_codebook != 'nf4'.")  # fmt: skip
     launch_zipsr_target_ema_step = get_target_ema_launcher()
 
     kkw = _opt_kernel_kw(optimizer)

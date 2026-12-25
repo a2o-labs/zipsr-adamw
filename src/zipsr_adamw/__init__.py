@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from .runtime.builder import build_zipsr_adamw as build_zipsr_adamw
     from .runtime.presets import build_zipsr_preset as build_zipsr_preset
 
-__version__ = "0.2.8.4"
+__version__ = "0.2.8.5"
 
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "HostAnchorW0": (".anchor", "HostAnchorW0"),

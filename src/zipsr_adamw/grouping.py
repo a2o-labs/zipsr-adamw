@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -37,6 +38,7 @@ from .core.grouping_policy import (
     is_embedding_module,
     is_modality_fp32_param_name,
     is_moe_grouped_tensor,
+    is_moe_router_2d_param,
     is_moe_router_param_name,
     is_ssm_fp32_param_name,
     is_ssm_tier2_param_name,
@@ -45,7 +47,6 @@ from .core.grouping_policy import (
 )
 from .core.grouping_policy import collect_module_maps as _collect_module_maps
 from .core.grouping_policy import is_conv_param_name as _is_conv_param_name
-from .core.grouping_policy import is_inside_repeating_block as _is_inside_repeating_block
 from .core.grouping_policy import is_norm_param_name as _is_norm_param_name
 from .core.grouping_policy import name_matches_exempt_cautious as _name_matches_exempt_cautious
 from .core.grouping_policy import name_matches_segments as _name_matches_patterns
@@ -245,19 +246,14 @@ def promote_embeddings_and_norms_to_fp32(
         if promote_embeddings and isinstance(module, nn.Embedding):
             target, params_iter = emb_ids, module.parameters(recurse=False)
         elif promote_norms and is_adaln_module(module, prof):
-            in_block = _is_inside_repeating_block(mod_name, prof)
+            emb_desc = {id(ep) for sub in module.modules() if isinstance(sub, nn.Embedding) for ep in sub.parameters(recurse=False)} if promote_embeddings else set()  # fmt: skip
             for p in module.parameters(recurse=True):
                 pid = id(p)
-                if not p.requires_grad or pid in seen:
+                if not p.requires_grad or pid in seen or pid in emb_desc:
+                    continue
+                if adaln_fp32_max_numel is not None and p.ndim >= 2 and int(p.numel()) >= int(adaln_fp32_max_numel):  # fmt: skip
                     continue
                 seen.add(pid)
-                if (
-                    adaln_fp32_max_numel is not None
-                    and in_block
-                    and p.ndim >= 2
-                    and int(p.numel()) >= int(adaln_fp32_max_numel)
-                ):
-                    continue
                 _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
                 norm_ids.add(pid)
             continue
@@ -293,7 +289,9 @@ def promote_embeddings_and_norms_to_fp32(
                 _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
                 norm_ids.add(pid)
             elif promote_norms and (
-                is_ssm_fp32_param_name(param_name, prof) or is_moe_router_param_name(param_name)
+                is_ssm_fp32_param_name(param_name, prof)
+                or is_moe_router_param_name(param_name)
+                or is_moe_router_2d_param(param_name, p)
             ):
                 seen.add(pid)
                 _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
@@ -384,6 +382,7 @@ def _build_groups_from_named_params(
     extra_group_meta: Mapping[str, Any] | None = None,
     preserve_user_decay_1d: bool = False,
     promote_ssm_conv_fp32: bool = False,
+    promote_norms: bool = True,
     profile: ArchProfile | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     from .core.grouping_policy import normalize_emb_state_mode
@@ -405,17 +404,22 @@ def _build_groups_from_named_params(
         seen_ids.add(pid)
         mod = param_module_map.get(pid) if param_module_map is not None else None
         is_emb = pid in emb_ids
-        is_ssm = is_ssm_fp32_param_name(name, prof) or is_moe_router_param_name(name)
+        is_ssm = (
+            is_ssm_fp32_param_name(name, prof)
+            or is_moe_router_param_name(name)
+            or is_moe_router_2d_param(name, p)
+        )
         is_ssm_tier2 = is_ssm_tier2_param_name(name)
         is_adaln = adaln_ids is not None and pid in adaln_ids
         is_large_block_adaln_2d = bool(
             is_adaln
             and adaln_fp32_max_numel is not None
-            and _is_inside_repeating_block(name, prof)
             and p.ndim >= 2
             and int(p.numel()) >= int(adaln_fp32_max_numel)
         )
-        is_norm = (pid in norm_ids) or is_ssm or (is_adaln and not is_large_block_adaln_2d)
+        eff_ssm = promote_norms and is_ssm
+        eff_adaln = promote_norms and is_adaln
+        is_norm = (pid in norm_ids) or eff_ssm or (eff_adaln and not is_large_block_adaln_2d)
         is_modality_fp32 = is_modality_fp32_param_name(name, prof)
         is_conv = (
             (conv_ids is not None and pid in conv_ids)
@@ -441,9 +445,9 @@ def _build_groups_from_named_params(
         is_exempt = (
             is_emb
             or is_conv
-            or is_ssm
+            or eff_ssm
             or is_ssm_tier2
-            or is_adaln
+            or (eff_adaln and not is_large_block_adaln_2d)
             or is_modality_fp32
             or (pid in exempt_ids)
             or _name_matches_exempt_cautious(name, pats, prof)
@@ -458,7 +462,7 @@ def _build_groups_from_named_params(
         is_fp32_state = bool(
             is_norm
             or is_conv_always_fp32
-            or is_ssm
+            or eff_ssm
             or is_ssm_tier2
             or is_modality_fp32
             or p.ndim < 2
@@ -468,7 +472,7 @@ def _build_groups_from_named_params(
         is_1d_or_bias = p.ndim < 2 or name.endswith(".bias")
         use_decay = (
             (not is_norm)
-            and (not is_ssm)
+            and (not eff_ssm)
             and (preserve_user_decay_1d or not (no_decay_1d and is_1d_or_bias))
         )
         eff_wd = base_wd if use_decay else 0.0
@@ -484,14 +488,14 @@ def _build_groups_from_named_params(
                 eff_wd=eff_wd, eff_betas=eff_betas, eff_eps=eff_eps, eff_mode=eff_mode,
                 is_fp32_state=is_fp32_state, is_exempt=is_exempt,
                 protected_fp32=bool(
-                    p.ndim < 2 or is_emb or is_norm or is_ssm or is_conv_always_fp32 or is_modality_fp32
+                    p.ndim < 2 or is_emb or is_norm or eff_ssm or is_conv_always_fp32 or is_modality_fp32
                 ),
-                no_decay_target=bool(is_norm or is_ssm or is_1d_or_bias),
+                no_decay_target=bool(is_norm or eff_ssm or is_1d_or_bias),
             )  # fmt: skip
         is_fp32_grp = bool(
             is_emb
             or is_norm
-            or is_ssm
+            or eff_ssm
             or (is_ssm_tier2 and promote_ssm_conv_fp32)
             or is_modality_fp32
             or (is_conv_always_fp32 and is_fp32_state)
@@ -547,6 +551,46 @@ def _build_groups_from_named_params(
     return quant_groups, fp32_groups
 
 
+def _check_fp32_non_emb_2d_guard(
+    groups: Sequence[Mapping[str, Any]],
+    *,
+    max_ratio: float = 0.05,
+    action: str = "warn",
+) -> float:
+    if action not in ("warn", "raise", "ignore"):
+        raise ValueError(f"fp32_guard_action must be 'warn', 'raise', or 'ignore'; got {action!r}")
+    seen: set[int] = set()
+    tot_2d = f32_2d = 0
+    pats: dict[str, int] = {}
+    for g in groups:
+        is_emb = bool(g.get("zipsr_emb", False))
+        is_f32 = bool(g.get("fp32_state", False))
+        names = list(g.get("param_names") or ())
+        names += [""] * (len(g["params"]) - len(names))
+        for nm, p in zip(names, g["params"], strict=False):
+            pid = id(p)
+            if pid in seen or is_emb:
+                continue
+            seen.add(pid)
+            if p.ndim < 2:
+                continue
+            ne = int(p.numel())
+            tot_2d += ne
+            if is_f32:
+                f32_2d += ne
+                pat = ".".join("N" if s.isdigit() else s for s in str(nm or "<unnamed>").split("."))
+                pats[pat] = pats.get(pat, 0) + ne
+    ratio = float(f32_2d) / float(max(1, tot_2d))
+    if tot_2d > 0 and ratio > float(max_ratio) and action != "ignore":
+        top3 = sorted(pats.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+        detail = ", ".join(f"{k}({100.0 * v / float(tot_2d):.1f}%)" for k, v in top3)
+        msg = f"fp32_non_emb_2d_ratio={100.0 * ratio:.1f}% exceeds guard {100.0 * max_ratio:.1f}%; top 2D FP32 patterns: {detail}"
+        if action == "raise":
+            raise ValueError(msg)
+        warnings.warn(msg, UserWarning, stacklevel=3)
+    return ratio
+
+
 def split_zipsr_named_params(
     named_parameters: Iterable[tuple[str, torch.Tensor]],
     *,
@@ -600,7 +644,9 @@ def split_zipsr_named_params(
         elif promote_norms and p.ndim <= 1 and _is_norm_param_name(name, prof):
             norm_ids.add(pid)
         elif promote_norms and (
-            is_ssm_fp32_param_name(name, prof) or is_moe_router_param_name(name)
+            is_ssm_fp32_param_name(name, prof)
+            or is_moe_router_param_name(name)
+            or is_moe_router_2d_param(name, p)
         ):
             norm_ids.add(pid)
             exempt_ids.add(pid)
@@ -611,7 +657,7 @@ def split_zipsr_named_params(
         conv_fp32_max_numel=conv_fp32_max_numel, adaln_ids=adaln_ids,
         adaln_fp32_max_numel=adaln_fp32_max_numel, param_module_map=param_module_map,
         conv_ids=conv_ids, override_rules=_coerce_override_rules(lr_rules, param_overrides),
-        promote_ssm_conv_fp32=promote_ssm_conv_fp32, profile=prof,
+        promote_ssm_conv_fp32=promote_ssm_conv_fp32, promote_norms=promote_norms, profile=prof,
     )  # fmt: skip
     return q_grps, f_grps, emb_ids, norm_ids
 
@@ -641,6 +687,8 @@ def split_zipsr_param_groups(
     param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     promote_ssm_conv_fp32: bool = False,
     profile: ArchProfile | None = None,
+    max_fp32_non_emb_2d_ratio: float = 0.05,
+    fp32_guard_action: str = "warn",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
     """Split model parameters into serializable ZipSR parameter groups."""
     prof = _DEFAULT_PROF if profile is None else profile
@@ -655,7 +703,7 @@ def split_zipsr_param_groups(
         promote_ssm_conv_fp32=promote_ssm_conv_fp32, profile=prof,
     )  # fmt: skip
     param_module_map, conv_ids, adaln_ids = _collect_module_maps(model, prof)
-    exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats) | adaln_ids
+    exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats)
     q_grps, f_grps = _build_groups_from_named_params(
         model.named_parameters(), emb_ids, norm_ids, exempt_ids, lr=lr,
         weight_decay=weight_decay, betas=betas, eps=eps, emb_state_fp32=emb_state_fp32,
@@ -663,9 +711,10 @@ def split_zipsr_param_groups(
         param_module_map=param_module_map, conv_ids=conv_ids, block_size=block_size,
         conv_fp32_max_numel=conv_fp32_max_numel,
         override_rules=_coerce_override_rules(lr_rules, param_overrides),
-        adaln_ids=adaln_ids, adaln_fp32_max_numel=adaln_fp32_max_numel,
-        promote_ssm_conv_fp32=promote_ssm_conv_fp32, profile=prof,
+        adaln_ids=adaln_ids if promote_norms else None, adaln_fp32_max_numel=adaln_fp32_max_numel,
+        promote_ssm_conv_fp32=promote_ssm_conv_fp32, promote_norms=promote_norms, profile=prof,
     )  # fmt: skip
+    _check_fp32_non_emb_2d_guard(q_grps + f_grps, max_ratio=max_fp32_non_emb_2d_ratio, action=fp32_guard_action)  # fmt: skip
     return q_grps, f_grps, emb_ids, norm_ids
 
 
@@ -698,7 +747,7 @@ def tag_zipsr_param_groups(
         profile=prof,
     )  # fmt: skip
     param_module_map, conv_ids, adaln_ids = _collect_module_maps(model, prof)
-    exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats) | adaln_ids
+    exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats)
     id_to_name = {id(p): str(n) for n, p in model.named_parameters(remove_duplicate=False)}
     tagged: list[dict[str, Any]] = []
     for raw_grp in raw_groups:
@@ -727,23 +776,11 @@ def tag_zipsr_param_groups(
 
 
 __all__ = [
-    "ArchProfile",
-    "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS",
-    "GroupingPolicy",
-    "ParamOverrideRule",
-    "get_arch_profile",
-    "is_1d_norm_module",
-    "is_adaln_module",
-    "is_embedding_module",
-    "is_modality_fp32_param_name",
-    "is_moe_grouped_tensor",
-    "list_arch_profiles",
-    "match_exempt_cautious_names",
-    "match_exempt_cautious_param_ids",
-    "match_exempt_cautious_param_names",
-    "promote_embeddings_and_norms_to_fp32",
-    "register_arch_profile",
-    "split_zipsr_named_params",
-    "split_zipsr_param_groups",
+    "ArchProfile", "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS", "GroupingPolicy", "ParamOverrideRule",
+    "get_arch_profile", "is_1d_norm_module", "is_adaln_module", "is_embedding_module",
+    "is_modality_fp32_param_name", "is_moe_grouped_tensor", "list_arch_profiles",
+    "match_exempt_cautious_names", "match_exempt_cautious_param_ids",
+    "match_exempt_cautious_param_names", "promote_embeddings_and_norms_to_fp32",
+    "register_arch_profile", "split_zipsr_named_params", "split_zipsr_param_groups",
     "tag_zipsr_param_groups",
-]
+]  # fmt: skip

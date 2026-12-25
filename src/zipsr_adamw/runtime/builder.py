@@ -26,6 +26,8 @@ import torch.nn as nn
 
 from .._dtensor import unwrap_local
 from ..controller import DEFAULT_TRANSIENT_FP32_MIN_GA, ZipsrEmb32StepController
+from ..core.config import KernelConfig, MoEConfig, PrecisionConfig, resolve_optimizer_configs
+from ..core.grouping_policy import is_inside_repeating_block as _is_inside_repeating_block
 from ..distributed.ddp_controller import DDPTransientFP32GradController
 from ..grouping import (
     _SSM_FP32_TOKENS,
@@ -33,7 +35,6 @@ from ..grouping import (
     ParamOverrideRule,
     _collect_module_maps,
     _is_conv_param_name,
-    _is_inside_repeating_block,
     _name_matches_patterns,
     is_modality_fp32_param_name,
     match_exempt_cautious_param_ids,
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from ..optim import ZipSRAdamW
 
 _GROUPING_LOGGER = logging.getLogger("zipsr_adamw")
+_UNSET: Any = object()
 
 
 @dataclass
@@ -177,32 +179,36 @@ def build_zipsr_adamw(
     model: nn.Module,
     *,
     lr: float = 1e-3,
-    weight_decay: float = 0.1,
+    weight_decay: float = _UNSET,
     betas: tuple[float, float] = (0.9, 0.999),
     eps: float = 1e-8,
+    profile: str | None = None,
+    precision: PrecisionConfig | None = None,
+    kernel: KernelConfig | None = None,
+    moe: MoEConfig | None = None,
     mode: str | None = None,
     use_cautious: bool | None = None,
-    cautious_2d_only: bool = True,
+    cautious_2d_only: bool = _UNSET,
     exempt_cautious_patterns: Sequence[str] | None = None,
     promote_embeddings: bool = True,
     promote_norms: bool = True,
     cast_2d_to_bf16: bool = True,
-    m_nf4_sr: bool = False,
-    m_codebook: str = "nf4",
+    m_nf4_sr: bool = _UNSET,
+    m_codebook: str = _UNSET,
     emb_state_fp32: bool = False,
     emb_state_mode: str | None = None,
     preset: str | None = None,
     eco_ef_gain: float | None = None,
-    eco_ef_cap: float = 0.15,
-    use_triton: bool = True,
-    use_l1_lut: bool = True,
+    eco_ef_cap: float = _UNSET,
+    use_triton: bool = _UNSET,
+    use_l1_lut: bool = _UNSET,
     triton_num_warps: int | None = None,
     triton_num_stages: int | None = None,
     triton_maxnreg: int | None = None,
     triton_waves_per_eu: int | None = None,
     blocks_per_program: int | None = None,
     mt_max_numel: int | None = None,
-    capturable: bool = False,
+    capturable: bool = _UNSET,
     grad_accum: int = 1,
     use_transient_fp32_grad: bool | str = "auto",
     transient_fp32_min_grad_accum: int = DEFAULT_TRANSIENT_FP32_MIN_GA,
@@ -221,8 +227,9 @@ def build_zipsr_adamw(
     rank: int = 0,
     state_format: str = "packed",
     create_step_controller: bool = True,
-    expert_chunked_3d: bool = False,
-    lazy_expert_step: bool = False,
+    expert_chunked_3d: bool = _UNSET,
+    lazy_expert_step: bool = _UNSET,
+    cold_wd_policy: str = _UNSET,
     monitor: Any | None = None,
     conv_fp32_max_numel: int | None = 65536,
     adaln_fp32_max_numel: int | None = 1_048_576,
@@ -247,17 +254,41 @@ def build_zipsr_adamw(
     from ..optim import ZipSRAdamW as _ZipSRAdamWCls
     from .kernels import triton_emb_rowv as _emb_rowv_ops  # noqa: F401
 
-    mode_res, use_cautious_res, emb_mode_raw = resolve_preset(
-        preset,
-        mode=mode,
-        use_cautious=use_cautious,
-        emb_state_mode=emb_state_mode,
-    )
-    canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(
-        emb_mode_raw, emb_state_fp32=emb_state_fp32
-    )
-    mode = mode_res
-    use_cautious = use_cautious_res
+    p_cfg: PrecisionConfig | None = None
+    k_cfg: KernelConfig | None = None
+    m_cfg: MoEConfig | None = None
+    prof_name: str | None = preset
+    if profile is not None or precision is not None or kernel is not None or moe is not None:
+        p_cfg, k_cfg, m_cfg, prof_name, eff_wd, eff_emb_fp32 = resolve_optimizer_configs(
+            profile=profile, preset=preset, precision=precision, kernel=kernel, moe=moe,
+            flat={
+                "weight_decay": weight_decay, "mode": mode, "use_cautious": use_cautious,
+                "cautious_2d_only": cautious_2d_only, "m_nf4_sr": m_nf4_sr, "m_codebook": m_codebook,
+                "emb_state_fp32": emb_state_fp32, "emb_state_mode": emb_state_mode,
+                "eco_ef_gain": eco_ef_gain, "eco_ef_cap": eco_ef_cap,
+                "use_triton": use_triton, "use_l1_lut": use_l1_lut,
+                "triton_num_warps": triton_num_warps, "triton_num_stages": triton_num_stages,
+                "triton_maxnreg": triton_maxnreg, "triton_waves_per_eu": triton_waves_per_eu,
+                "blocks_per_program": blocks_per_program, "mt_max_numel": mt_max_numel,
+                "capturable": capturable, "expert_chunked_3d": expert_chunked_3d,
+                "lazy_expert_step": lazy_expert_step, "cold_wd_policy": cold_wd_policy,
+            },
+            unset_token=_UNSET, lr=lr, resolve_legacy_preset=resolve_preset,
+        )  # fmt: skip
+        mode, use_cautious, canon_emb_mode = p_cfg.mode, p_cfg.use_cautious, p_cfg.emb_state_mode
+        weight_decay = eff_wd
+    else:
+        mode_res, use_cautious_res, emb_mode_raw = resolve_preset(
+            preset,
+            mode=mode,
+            use_cautious=use_cautious,
+            emb_state_mode=emb_state_mode,
+        )
+        canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(
+            emb_mode_raw, emb_state_fp32=emb_state_fp32
+        )
+        mode, use_cautious = mode_res, use_cautious_res
+        weight_decay = 0.1 if weight_decay is _UNSET else float(weight_decay)
 
     pats = (
         DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
@@ -387,40 +418,63 @@ def build_zipsr_adamw(
             stacklevel=2,
         )
 
-    optimizer = _ZipSRAdamWCls(
-        all_groups,
-        lr=lr,
-        betas=betas,
-        eps=eps,
-        weight_decay=weight_decay,
-        mode=mode,
-        use_cautious=use_cautious,
-        cautious_2d_only=cautious_2d_only,
-        exempt_cautious_param_ids=exempt_ids,
-        m_nf4_sr=m_nf4_sr,
-        m_codebook=m_codebook,
-        emb_state_fp32=eff_emb_fp32,
-        emb_state_mode=canon_emb_mode,
-        eco_ef_gain=eco_ef_gain,
-        eco_ef_cap=eco_ef_cap,
-        use_triton=use_triton,
-        use_l1_lut=use_l1_lut,
-        triton_num_warps=triton_num_warps,
-        triton_num_stages=triton_num_stages,
-        triton_maxnreg=triton_maxnreg,
-        triton_waves_per_eu=triton_waves_per_eu,
-        blocks_per_program=blocks_per_program,
-        mt_max_numel=mt_max_numel,
-        capturable=capturable,
-        global_seed=global_seed,
-        sharded_optimizer=sharded_optimizer,
-        rank=rank,
-        state_format=state_format,
-        expert_chunked_3d=expert_chunked_3d,
-        lazy_expert_step=lazy_expert_step,
-        monitor=monitor,
-        warn_non_multiple=warn_non_multiple,
-    )
+    if p_cfg is not None and k_cfg is not None and m_cfg is not None:
+        optimizer = _ZipSRAdamWCls(
+            all_groups,
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            precision=p_cfg,
+            kernel=k_cfg,
+            moe=m_cfg,
+            exempt_cautious_param_ids=exempt_ids,
+            global_seed=global_seed,
+            sharded_optimizer=sharded_optimizer,
+            rank=rank,
+            state_format=state_format,
+            monitor=monitor,
+            warn_non_multiple=warn_non_multiple,
+            quiet_startup_summary=True,
+        )
+        optimizer.profile_name = prof_name
+    else:
+        optimizer = _ZipSRAdamWCls(
+            all_groups,
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            mode=mode,
+            use_cautious=use_cautious,
+            cautious_2d_only=True if cautious_2d_only is _UNSET else cautious_2d_only,
+            exempt_cautious_param_ids=exempt_ids,
+            m_nf4_sr=False if m_nf4_sr is _UNSET else m_nf4_sr,
+            m_codebook="nf4" if m_codebook is _UNSET else m_codebook,
+            emb_state_fp32=eff_emb_fp32,
+            emb_state_mode=canon_emb_mode,
+            eco_ef_gain=eco_ef_gain,
+            eco_ef_cap=0.15 if eco_ef_cap is _UNSET else eco_ef_cap,
+            use_triton=True if use_triton is _UNSET else use_triton,
+            use_l1_lut=True if use_l1_lut is _UNSET else use_l1_lut,
+            triton_num_warps=triton_num_warps,
+            triton_num_stages=triton_num_stages,
+            triton_maxnreg=triton_maxnreg,
+            triton_waves_per_eu=triton_waves_per_eu,
+            blocks_per_program=blocks_per_program,
+            mt_max_numel=mt_max_numel,
+            capturable=False if capturable is _UNSET else capturable,
+            global_seed=global_seed,
+            sharded_optimizer=sharded_optimizer,
+            rank=rank,
+            state_format=state_format,
+            expert_chunked_3d=False if expert_chunked_3d is _UNSET else expert_chunked_3d,
+            lazy_expert_step=False if lazy_expert_step is _UNSET else lazy_expert_step,
+            cold_wd_policy="lazy_exact" if cold_wd_policy is _UNSET else cold_wd_policy,
+            monitor=monitor,
+            warn_non_multiple=warn_non_multiple,
+            quiet_startup_summary=True,
+        )
 
     ddp_ctl: DDPTransientFP32GradController | None = None
     if use_ddp_transient_hook:

@@ -650,6 +650,8 @@ class WeightedSWAAggregator(_BaseShadowAggregator):
         shadow_flat = self.shadows[name].view(-1)
         total_n = int(sample_1d.numel())
         eff_w = self.effective_weight(update_idx, sample_weight)
+        if eff_w == 0.0:
+            return
         spans = self.ensure_spans(name, full_numel)
         for _end_idx, cw_v in spans:
             if not math.isfinite(cw_v + eff_w):

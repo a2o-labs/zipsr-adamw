@@ -3,6 +3,7 @@
 - **Status**: Draft RFC GitHub Issue (for human review BEFORE opening on `pytorch/ao`; **Day-1 RFC Issue only — zero Day-1 code PR**)
 - **Upstream Target**: `pytorch/ao` (audited ref `3e2683f61744f8de`, `2026-12-14`, `BSD-3`; files: `torchao/optim/{__init__.py,adam.py,subclass_4bit.py}`, `test/test_low_bit_optim.py`, `benchmarks/benchmark_low_bit_adam.py`)
 - **Reference Implementation & Paper**: `a2o-labs/zipsr-adamw` (`Apache-2.0`, `zipsr-adamw==0.2.5`, `arXiv:2612.32866` [`cs.LG`])
+- **Sync Note (2026-12-26)**: Current codebase baseline is `v0.2.8` patch `5` (`arXiv:2612.32866` `v2`; historical benchmarks below measured on `v0.2.5`). Upstream status: draft RFC Issue (unsubmitted; `v0.2.7` addendum retained below). `profile=` (`llm_pretrain` / `llm_sft` / `vla_continuous` / `rlvr_colocated` / `moe_sparse`) and `Keep-7-Default` (`philox_rounds=7`) landed in `v0.2.8` patch `5`; update API examples to `profile=` before opening.
 
 ## Pre-Submission Compliance Gates (`pytorch/ao` `CONTRIBUTING.md:92-96` & `torchao/optim/README.md`)
 

@@ -1,0 +1,109 @@
+{
+  "llm_dense": {
+    "name": "llm_dense",
+    "embed_module_tokens": [
+      "wte", "wpe", "embed_tokens", "embeddings", "embed_tokens_per_layer",
+      "ngram_embedding", "position_embedding_table", "tok_embeddings", "tok_emb",
+      "word_embeddings", "position_embeddings", "token_embedding", "pos_embedding", "pos_emb"
+    ],
+    "direct_embed_param_tokens": [
+      "wte", "wpe", "embed_tokens", "embeddings", "embed_tokens_per_layer",
+      "ngram_embedding", "position_embedding_table", "tok_embeddings", "tok_emb",
+      "word_embeddings", "position_embeddings", "token_embedding", "pos_embedding", "pos_emb"
+    ],
+    "norm_class_names": [
+      "LayerNorm", "RMSNorm", "GroupNorm", "BatchNorm1d", "BatchNorm2d", "BatchNorm3d",
+      "InstanceNorm1d", "InstanceNorm2d", "InstanceNorm3d",
+      "LlamaRMSNorm", "GemmaRMSNorm", "Gemma2RMSNorm", "Gemma3RMSNorm",
+      "Qwen2RMSNorm", "Qwen3RMSNorm", "MochiRMSNorm"
+    ],
+    "norm_name_tokens": [
+      "norm", "norm1", "norm2", "ln_1", "ln_2", "ln_f", "ln1", "ln2", "lnf",
+      "layernorm", "layer_norm", "rmsnorm", "rms_norm", "input_layernorm",
+      "post_attention_layernorm", "final_layernorm", "pre_feedforward_layernorm",
+      "post_feedforward_layernorm", "post_feedforward_layernorm_1",
+      "post_feedforward_layernorm_2", "pre_norm", "post_norm", "hc_norm",
+      "norm_conv", "norm_key", "norm_query", "operator_norm", "post_operator_norm",
+      "post_ffn_norm", "embedding_norm", "q_layernorm", "k_layernorm", "q_a_layernorm",
+      "kv_a_layernorm", "norm_f", "enorm", "hnorm", "q_norm", "k_norm", "qk_norm",
+      "o_norm", "g_norm", "attn_norm", "ffn_norm", "vlln", "per_layer_projection_norm",
+      "pre_fc_norm_embedding", "pre_fc_norm_hidden"
+    ],
+    "modality_fp32_tokens": ["block_inject_weight", "index_qk_proj"],
+    "repeating_block_tokens": ["blocks", "layers", "decoder_layers", "encoder_layers"],
+    "cautious_exempt_tokens": [
+      "lm_head", "embed_tokens", "embeddings", "embed_tokens_per_layer",
+      "ngram_embedding", "position_embedding_table", "wte", "wpe", "tok_embeddings",
+      "word_embeddings", "position_embeddings", "per_layer_input_gate",
+      "block_inject_weight", "input_mix_weight_down", "input_mix_weight_up",
+      "index_qk_proj", "o_norm", "g_norm"
+    ]
+  },
+  "vlm": {
+    "name": "vlm",
+    "direct_embed_param_tokens": [
+      "pos_embed", "cls_token", "register_tokens", "mask_token", "mask_tokens",
+      "spatial_pos_embed", "temporal_pos_embed", "predictor_pos_embed",
+      "encoder_1d_feature_pos_embed", "decoder_pos_embed", "img_mod_embed",
+      "video_mod_embed", "position_embedding", "storage_tokens"
+    ],
+    "patch_embed_tokens": ["patch_embed", "patch_embedder", "patch_embedding", "patch_embed_img"],
+    "always_fp32_conv_tokens": ["patch_embed", "patch_embedder", "patch_embedding", "patch_embed_img"],
+    "modality_fp32_tokens": ["deepstack_merger_list"],
+    "non_moe_3d_reject_tokens": [
+      "patch_embed", "patch_embedder", "patch_embedding", "patch_embed_img",
+      "position_embedding_table", "ngram_embedding", "attn", "self_attn"
+    ]
+  },
+  "dit_diffusion": {
+    "name": "dit_diffusion",
+    "modality_fp32_tokens": [
+      "t_embedder", "time_embed", "timestep_embedder", "timestep_encoder",
+      "diffusion_step_encoder", "time_text_embed", "condition_embedder",
+      "time_mlp_in", "time_mlp_out", "adaln_modulation", "sigma_embed",
+      "guidance_in", "guidance_embedder", "scale_shift_table", "time_guidance_embed",
+      "double_stream_modulation_img", "double_stream_modulation_txt", "single_stream_modulation"
+    ],
+    "head_only_modality_fp32_tokens": ["proj_out", "proj_out_1", "proj_out_2", "norm_out"],
+    "always_fp32_conv_tokens": ["final_conv"],
+    "repeating_block_tokens": [
+      "double_blocks", "single_blocks", "joint_blocks", "down_blocks", "up_blocks",
+      "mid_block", "transformer_blocks", "single_transformer_blocks"
+    ],
+    "adaln_class_prefixes": [
+      "AdaLayerNorm", "AdaRMSNorm", "AdaGroupNorm",
+      "LayerNormZero", "RMSNormZero", "LayerNormContinuous"
+    ]
+  },
+  "vla_robotics": {
+    "name": "vla_robotics",
+    "direct_embed_param_tokens": ["action_queries"],
+    "modality_fp32_tokens": [
+      "action_in_proj", "action_out_proj", "action_head", "action_encoder",
+      "action_decoder", "action_time_mlp_in", "action_time_mlp_out", "state_proj",
+      "state_encoder", "proprio_proj", "final_layer",
+      "encoder_robot_state_input_proj", "encoder_env_state_input_proj",
+      "encoder_latent_input_proj", "vae_encoder_robot_state_input_proj",
+      "vae_encoder_action_input_proj", "vae_encoder_latent_output_proj"
+    ]
+  },
+  "moe": {
+    "name": "moe",
+    "moe_grouped_name_tokens": ["experts", "routed_experts", "moe_experts", "moe"],
+    "moe_grouped_prefixes": ["expert_", "experts_"],
+    "moe_grouped_leaf_tokens": ["w13", "w2", "gate_up_proj", "down_proj"],
+    "cautious_exempt_tokens": ["router", "mlp.gate", "gate", "shared_expert_gate"]
+  },
+  "ssm": {
+    "name": "ssm",
+    "conv_name_tokens": ["conv", "conv1d", "short_conv", "dconv", "causal_conv"],
+    "conv_suffixes": ["_conv", "_conv1d", "_short_conv", "_dconv", "_causal_conv"],
+    "always_fp32_conv_tokens": ["short_conv", "causal_conv", "dconv"],
+    "non_moe_3d_reject_tokens": ["conv1d", "conv", "short_conv", "dconv", "causal_conv"],
+    "ssm_fp32_tokens": ["a_log", "dt_bias"],
+    "cautious_exempt_tokens": [
+      "conv", "conv1d", "q_conv1d", "k_conv1d", "v_conv1d", "short_conv",
+      "dconv", "causal_conv", "a_log", "dt_bias", "in_proj_a", "in_proj_b", "a_proj", "b_proj"
+    ]
+  }
+}

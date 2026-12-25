@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import contextlib
-import math
 import threading
 import warnings
 import weakref
@@ -45,11 +44,14 @@ from .aggregators import (
 from .dcp import _HostEMADCPStateful, build_ema_state_dict, load_ema_state_dict
 from .schedules import (
     _DEFAULT_UPDATE_EVERY,
+    _TAIL_SWA_MODES,
     DecaySchedule,
     EMAMode,
     SWAWeightMode,
     _validate_hparams,
+    check_host_ram_for_ema,
     effective_ema_decay,
+    resolve_update_weight,
 )
 
 _WARN_LARGE_MODEL_BYTES: int = 2 * (1024**3)  # 2 GiB
@@ -132,6 +134,8 @@ class HostPolyakEMA:
         self._active_swap_backups: dict[str, torch.Tensor] | None = None
 
         seen_ids: set[int] = set()
+        req_shadow_b = sum(int(_unwrap_live_local(p).numel()) * 4 for p in {id(p): p for p in model.parameters() if p.is_floating_point() and (not self.trainable_only or p.requires_grad)}.values())  # fmt: skip
+        check_host_ram_for_ema(req_shadow_b)
         for name, p in model.named_parameters():
             if not p.is_floating_point() or (self.trainable_only and not p.requires_grad) or id(p) in seen_ids:  # fmt: skip
                 continue
@@ -456,21 +460,13 @@ class HostPolyakEMA:
         if last_ev is not None:
             cur_stream.wait_event(last_ev)
 
-    def update(self, step: int | None = None, *, weight: float | None = None) -> bool:
+    def update(self, step: int | None = None, *, weight: float | None = None, progress: float | None = None, lr: float | None = None, lr_max: float | None = None) -> bool:  # fmt: skip
         """Sample live parameters into host FP32 shadow state with 0 B GPU VRAM allocation."""
         if self._closed:
             raise RuntimeError("HostPolyakEMA.update() called after close().")
         if self._swapped_depth > 0:
             raise RuntimeError("HostPolyakEMA.update() cannot be called inside swap_for_eval().")
-        w_f: float | None = None
-        if weight is not None:
-            if isinstance(weight, bool):
-                raise TypeError(f"HostPolyakEMA.update(weight=...) must be a positive finite float, got bool {weight!r}")  # fmt: skip
-            if self.mode != "swa":
-                raise ValueError(f"HostPolyakEMA.update(weight=...) is supported only in mode='swa', got mode={self.mode!r}")  # fmt: skip
-            w_f = float(weight)
-            if not math.isfinite(w_f) or w_f <= 0.0:
-                raise ValueError(f"HostPolyakEMA.update(weight=...) must be finite and > 0.0, got {weight!r}")  # fmt: skip
+        w_f = resolve_update_weight(self.mode, self.swa_weight_mode, weight=weight, progress=progress, lr=lr, lr_max=lr_max, update_idx=self.num_updates + 1)  # fmt: skip
         self._drain_completed_futures()
         if step is not None:
             s_i = int(step)
@@ -481,13 +477,16 @@ class HostPolyakEMA:
             next_call = s_i
         else:
             next_call = self.call_count + 1
-        if isinstance(self._aggregator, WeightedSWAAggregator) and (next_call % self.update_every) == 0:  # fmt: skip
+        if w_f == 0.0 or (next_call % self.update_every) != 0:
+            if step is not None:
+                self._last_step = next_call
+            self.call_count = next_call
+            return False
+        if isinstance(self._aggregator, WeightedSWAAggregator):
             self._aggregator.check_overflow(self.num_updates + 1, w_f)
         if step is not None:
             self._last_step = next_call
         self.call_count = next_call
-        if (self.call_count % self.update_every) != 0:
-            return False
 
         self.num_updates += 1
         u_idx, step_snap = self.num_updates, self.call_count
@@ -607,7 +606,10 @@ class HostPolyakEMA:
             "num_tracked_tensors": len(self._aggregator.shadows),
         }  # fmt: skip
 
-    def on_attach(self, optimizer: Any) -> None: del optimizer  # noqa: E701  # fmt: skip
+    def on_attach(self, optimizer: Any) -> None:
+        del optimizer
+        if self.mode == "swa" and self.swa_weight_mode in _TAIL_SWA_MODES:
+            raise ValueError(f"HostPolyakEMA(swa_weight_mode={self.swa_weight_mode!r}) has no progress/lr source as an optimizer plugin; call ema.update(progress=..., lr=..., lr_max=...) directly.")  # fmt: skip
 
     def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None: del optimizer, step_ctx  # noqa: E701  # fmt: skip
 

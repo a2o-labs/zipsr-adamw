@@ -154,7 +154,7 @@ def test_overwrite_and_xor_reconstruction_plus_vllm_sglang_bridges() -> None:
     assert torch.equal(m.weight.data.view(-1), w0)
 
     # Fail closed on FP32 master weight mode and overflow.
-    with pytest.raises(NotImplementedError, match="BF16 weight modes"):
+    with pytest.raises(ValueError, match="BF16 weight modes"):
         launch_zipsr_delta_epilogue_step(
             w0.clone(),
             g0,
