@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
 # Hardened TLC model-checking gate for formal/*.tla specs.
-# Runs 2 positive proofs + 7 unshadowed paired negative-control mutants (9/9 checks).
+# Runs 3 positive proofs + 9 unshadowed paired negative-control mutants (12/12 checks).
 set -euo pipefail
 
 TLA_VERSION="v1.7.4"
@@ -115,9 +115,12 @@ run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_safe.cfg" "pass" "" || FAILS=$((FAI
 run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_bug_gap.cfg" "cex" "^Error: Invariant ExactWeightParity is violated\.$" || FAILS=$((FAILS + 1))
 run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_bug_layout.cfg" "cex" "^Error: Invariant NoLayoutCorruption is violated\.$" || FAILS=$((FAILS + 1))
 run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_bug_xor_double.cfg" "cex" "^Error: Invariant ExactWeightParity is violated\.$" || FAILS=$((FAILS + 1))
+run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_eplb_safe.cfg" "pass" "" || FAILS=$((FAILS + 1))
+run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_bug_eplb_nofence.cfg" "cex" "^Error: Invariant LinearizableSliceInvariant is violated\.$" || FAILS=$((FAILS + 1))
+run_tlc "AsyncDeltaSync.tla" "AsyncDeltaSync_bug_eplb_stale_epoch.cfg" "cex" "^Error: Invariant LinearizableSliceInvariant is violated\.$" || FAILS=$((FAILS + 1))
 
 if [ "$FAILS" -ne 0 ]; then
   echo "[formal] FAILED (${FAILS} check(s))" >&2
   exit 1
 fi
-echo "[formal] ALL 9 TLC CHECKS PASSED (2 proofs + 7 unshadowed negative controls)"
+echo "[formal] ALL 12 TLC CHECKS PASSED (3 proofs + 9 unshadowed negative controls)"

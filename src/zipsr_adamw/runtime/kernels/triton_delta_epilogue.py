@@ -49,6 +49,7 @@ from ...seed import to_signed_i64
 
 DELTA_MODE_OVERWRITE_U16: int = 0
 DELTA_MODE_XOR_U16: int = 1
+DELTA_MODE_MONO_TRIT_1ULP: int = 2
 _I32_MAX: int = (1 << 31) - 1
 _VALID_DELTA_MODES: frozenset[int] = frozenset({DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16})
 
@@ -62,10 +63,14 @@ class DeltaBuffers:
     cursor_i32: torch.Tensor
     overflow_i32: torch.Tensor
     max_entries: int
+    cnt_b_u8: torch.Tensor | None = None
+    e_base: int = 120
 
     def reset(self) -> None:
         self.cursor_i32.zero_()
         self.overflow_i32.zero_()
+        if self.cnt_b_u8 is not None:
+            self.cnt_b_u8.zero_()
 
     def read_count_and_overflow(self) -> tuple[int, bool]:
         return int(self.cursor_i32.item()), int(self.overflow_i32.item()) != 0
@@ -147,17 +152,33 @@ class MultiTensorDeltaBuffers:
         return self.idx_slab_i32[off : off + take], self.val_slab_u16[off : off + take], ovf
 
 
-def allocate_delta_buffers(max_entries: int, device: torch.device | str) -> DeltaBuffers:
+def allocate_delta_buffers(
+    max_entries: int,
+    device: torch.device | str,
+    *,
+    delta_mode: int = DELTA_MODE_OVERWRITE_U16,
+    num_blocks: int | None = None,
+    e_base: int = 120,
+) -> DeltaBuffers:
     cap = int(max_entries)
     if cap < 0 or cap > _I32_MAX:
         raise ValueError(f"max_entries must be in [0, {_I32_MAX}], got {max_entries}")
     dev = torch.device(device)
+    idx_dtype = torch.int64 if int(delta_mode) == DELTA_MODE_MONO_TRIT_1ULP else torch.int32
+    cnt_b: torch.Tensor | None = None
+    if int(delta_mode) == DELTA_MODE_MONO_TRIT_1ULP and num_blocks is not None:
+        nb = int(num_blocks)
+        if nb < 0:
+            raise ValueError(f"num_blocks must be >= 0, got {num_blocks}")
+        cnt_b = torch.zeros(nb * 8, dtype=torch.uint8, device=dev)
     return DeltaBuffers(
-        torch.empty(cap, dtype=torch.int32, device=dev),
+        torch.empty(cap, dtype=idx_dtype, device=dev),
         torch.empty(cap, dtype=torch.uint16, device=dev),
         torch.zeros((), dtype=torch.int32, device=dev),
         torch.zeros((), dtype=torch.int32, device=dev),
         cap,
+        cnt_b_u8=cnt_b,
+        e_base=int(e_base),
     )
 
 
@@ -480,6 +501,7 @@ def launch_zipsr_multitensor_delta_epilogue_step(
 register_delta_epilogue_launcher(launch_zipsr_delta_epilogue_step)
 
 __all__ = [
+    "DELTA_MODE_MONO_TRIT_1ULP",
     "DELTA_MODE_OVERWRITE_U16",
     "DELTA_MODE_XOR_U16",
     "DeltaBuffers",

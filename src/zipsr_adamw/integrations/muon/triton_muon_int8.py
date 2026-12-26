@@ -39,10 +39,27 @@ from ...kernels.philox_sr import (
     _philox4x32_scalar_hi,
 )
 from ...quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
+from ...runtime.delta_sync import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16
+from ...runtime.kernels.triton_delta_epilogue import (
+    DELTA_MODE_MONO_TRIT_1ULP,
+    DELTA_MODE_OVERWRITE_U16,
+    DELTA_MODE_XOR_U16,
+    DeltaBuffers,
+)
 from ...seed import to_signed_i64
 
 MUON_INT8_BLOCK_SIZE: int = 128
+_I32_MAX: int = (1 << 31) - 1
 _VALID_SCALE_DTYPES: tuple[str, ...] = ("fp32", "e8m0")
+_VALID_MUON_EPILOGUES: frozenset[int] = frozenset({0, 4})
+_VALID_MUON_DELTA_MODES: frozenset[int] = frozenset(
+    {
+        DELTA_MODE_OVERWRITE_U16,
+        DELTA_MODE_XOR_U16,
+        DELTA_MODE_MONO_TRIT_1ULP,
+        DELTA_MODE_SIGNED_ULP_MOD16,
+    }
+)
 
 
 def _validate_scale_dtype(scale_dtype: str) -> str:
@@ -159,6 +176,197 @@ def _muon_int8_prepare_ref(
     return out_bf16
 
 
+def _validate_muon_epilogue(
+    epilogue: int,
+    delta_mode: int,
+    delta_buffers: DeltaBuffers | None,
+    p: torch.Tensor,
+    ortho: torch.Tensor,
+    block_size: int = MUON_INT8_BLOCK_SIZE,
+) -> tuple[int, int]:
+    """Validate Muon writeback shape/device and `epilogue=4` delta buffer contracts.
+
+    Delta mode contracts:
+      - `DELTA_MODE_OVERWRITE_U16 (0)`: flat `int32` index + absolute `uint16` BF16 bits.
+      - `DELTA_MODE_XOR_U16 (1)`: flat `int32` index + `w_old ^ w_new` `uint16`.
+      - `DELTA_MODE_MONO_TRIT_1ULP (2)`: **ZDR1 absolute-on-escape** (`int64` packed
+        `blk_id_64 << 11 | esc << 7 | bk << 8 | local_rank`; emits `du + 16` when
+        `|du| < 16`, or absolute `w_new_u16` when `|du| >= 16`). Not invertible without
+        `w_old` on escape slots.
+      - `DELTA_MODE_SIGNED_ULP_MOD16 (3)`: flat `int32` index + Abelian `Z/65536Z`
+        invertible `(mono(w_new) - mono(w_old)) & 0xFFFF` matching `zdr2_abelian_codec.py`.
+    """
+    if p.shape != ortho.shape:
+        raise ValueError(f"Shape mismatch: p={tuple(p.shape)}, ortho={tuple(ortho.shape)}")
+    if p.device != ortho.device:
+        raise ValueError(f"Device mismatch: p={p.device} vs ortho={ortho.device}")
+    ep = int(epilogue)
+    dm = int(delta_mode)
+    if ep not in _VALID_MUON_EPILOGUES:
+        raise ValueError(f"Unsupported Muon epilogue={ep}; expected {sorted(_VALID_MUON_EPILOGUES)}.")
+    if dm not in _VALID_MUON_DELTA_MODES:
+        raise ValueError(
+            f"Unsupported Muon delta_mode={dm}; expected {sorted(_VALID_MUON_DELTA_MODES)}."
+        )
+    if ep == 4:
+        if delta_buffers is None:
+            raise ValueError("delta_buffers is required when epilogue=4.")
+        if p.dtype != torch.bfloat16:
+            raise TypeError(f"Muon epilogue=4 requires bfloat16 param, got {p.dtype}.")
+        cap = int(delta_buffers.max_entries)
+        if cap < 0 or cap > _I32_MAX:
+            raise ValueError(f"delta_buffers.max_entries={cap} outside [0, {_I32_MAX}].")
+        if dm != DELTA_MODE_MONO_TRIT_1ULP and p.numel() > _I32_MAX:
+            raise ValueError(
+                f"delta_mode={dm} emits int32 flat indices; numel={p.numel()} exceeds {_I32_MAX}."
+            )
+        dev = p.device
+        for nm, buf, exp_dt, min_ne, exact_ne in (
+            (
+                "idx_i32",
+                delta_buffers.idx_i32,
+                torch.int64 if dm == DELTA_MODE_MONO_TRIT_1ULP else torch.int32,
+                cap,
+                None,
+            ),
+            ("val_u16", delta_buffers.val_u16, torch.uint16, cap, None),
+            ("cursor_i32", delta_buffers.cursor_i32, torch.int32, 1, 1),
+            ("overflow_i32", delta_buffers.overflow_i32, torch.int32, 1, 1),
+        ):
+            if buf.device != dev:
+                raise ValueError(f"delta_buffers.{nm} device mismatch: {buf.device} vs {dev}.")
+            if not buf.is_contiguous():
+                raise ValueError(f"delta_buffers.{nm} must be contiguous.")
+            if buf.dtype != exp_dt:
+                raise TypeError(
+                    f"delta_buffers.{nm} requires dtype {exp_dt} for delta_mode={dm}, got {buf.dtype}."
+                )
+            if exact_ne is not None and buf.numel() != exact_ne:
+                raise ValueError(
+                    f"delta_buffers.{nm} numel must be {exact_ne}, got {buf.numel()}."
+                )
+            if buf.numel() < min_ne:
+                raise ValueError(
+                    f"delta_buffers.{nm} too small: numel={buf.numel()}, need >= {min_ne}."
+                )
+        if dm == DELTA_MODE_MONO_TRIT_1ULP:
+            cnt_b = delta_buffers.cnt_b_u8
+            if cnt_b is None:
+                raise ValueError("DELTA_MODE_MONO_TRIT_1ULP requires delta_buffers.cnt_b_u8.")
+            if cnt_b.device != dev:
+                raise ValueError(
+                    f"delta_buffers.cnt_b_u8 device mismatch: {cnt_b.device} vs {dev}."
+                )
+            if not cnt_b.is_contiguous():
+                raise ValueError("delta_buffers.cnt_b_u8 must be contiguous.")
+            if cnt_b.dtype != torch.uint8:
+                raise TypeError(
+                    f"delta_buffers.cnt_b_u8 requires dtype uint8, got {cnt_b.dtype}."
+                )
+            n_blk = (p.numel() + block_size - 1) // block_size
+            if cnt_b.numel() < n_blk * 8:
+                raise ValueError(
+                    f"cnt_b_u8 too small: got {cnt_b.numel()}, need >= {n_blk * 8}."
+                )
+    return ep, dm
+
+
+def _emit_muon_delta_ref(
+    old_u16: torch.Tensor,
+    new_u16: torch.Tensor,
+    delta_buffers: DeltaBuffers,
+    *,
+    delta_mode: int,
+    block_size: int = MUON_INT8_BLOCK_SIZE,
+) -> None:
+    """Bit-exact CPU reference for in-register Muon `EPILOGUE=4` delta modes 0/1/2/3.
+
+    Mode 2 emits ZDR1 absolute-on-escape (`w_new_u16` when `|du| >= 16`); mode 3 emits
+    Abelian `Z/65536Z` invertible `du_mod16` matching `zdr2_abelian_codec.py`.
+    """
+    n_el = int(old_u16.numel())
+    if n_el == 0:
+        return
+    old_i32 = old_u16.to(torch.int32)
+    new_i32 = new_u16.to(torch.int32)
+    dirty_mask = old_i32 != new_i32
+    cap = int(delta_buffers.max_entries)
+
+    if delta_mode == DELTA_MODE_MONO_TRIT_1ULP:
+        assert delta_buffers.cnt_b_u8 is not None
+        e_base = int(delta_buffers.e_base)
+        n_blk = (n_el + block_size - 1) // block_size
+        cnt_out = delta_buffers.cnt_b_u8
+        idx_list: list[int] = []
+        val_list: list[int] = []
+        # Process strictly per Block-128 matching Triton kernel layout.
+        old_list = old_i32.tolist()
+        new_list = new_i32.tolist()
+        for blk_id in range(n_blk):
+            start = blk_id * block_size
+            end = min(start + block_size, n_el)
+            bucket_counts = [0] * 8
+            for local_i in range(end - start):
+                ov = old_list[start + local_i]
+                nv = new_list[start + local_i]
+                eo = (ov >> 7) & 0xFF
+                bk = min(max(eo - e_base, 0), 7)
+                local_rank = bucket_counts[bk]
+                bucket_counts[bk] = local_rank + 1
+                if ov != nv:
+                    mo = (ov ^ 0x8000) if (ov & 0x8000) == 0 else (ov ^ 0xFFFF)
+                    mn = (nv ^ 0x8000) if (nv & 0x8000) == 0 else (nv ^ 0xFFFF)
+                    du = mn - mo
+                    esc = 1 if abs(du) >= 16 else 0
+                    packed_idx = (blk_id << 11) | (esc << 7) | (bk << 8) | local_rank
+                    emit_val = nv if esc else ((du + 16) & 0xFFFF)
+                    idx_list.append(packed_idx)
+                    val_list.append(emit_val)
+            cnt_base = blk_id * 8
+            for bk in range(8):
+                cnt_out[cnt_base + bk] = bucket_counts[bk]
+        n_new = len(idx_list)
+        if n_new == 0:
+            return
+        base = int(delta_buffers.cursor_i32.item())
+        delta_buffers.cursor_i32.fill_(base + n_new)
+        if base >= 0 and (base + n_new) <= cap:
+            dev = delta_buffers.idx_i32.device
+            delta_buffers.idx_i32[base : base + n_new].copy_(
+                torch.tensor(idx_list, dtype=torch.int64, device=dev)
+            )
+            delta_buffers.val_u16[base : base + n_new].copy_(
+                torch.tensor(val_list, dtype=torch.uint16, device=dev)
+            )
+        else:
+            delta_buffers.overflow_i32.fill_(1)
+        return
+
+    dirty_idx = torch.nonzero(dirty_mask, as_tuple=False).flatten().to(torch.int32)
+    n_new = int(dirty_idx.numel())
+    if n_new == 0:
+        return
+    base = int(delta_buffers.cursor_i32.item())
+    delta_buffers.cursor_i32.fill_(base + n_new)
+    if base >= 0 and (base + n_new) <= cap:
+        d_l = dirty_idx.to(torch.int64)
+        o_sel = old_i32.index_select(0, d_l)
+        n_sel = new_i32.index_select(0, d_l)
+        if delta_mode == DELTA_MODE_SIGNED_ULP_MOD16:
+            emit_u16 = (
+                (bf16_to_mono_u16(n_sel.to(torch.uint16)) - bf16_to_mono_u16(o_sel.to(torch.uint16)))
+                & 0xFFFF
+            ).to(torch.uint16)
+        elif delta_mode == DELTA_MODE_XOR_U16:
+            emit_u16 = (o_sel ^ n_sel).to(torch.uint16)
+        else:
+            emit_u16 = n_sel.to(torch.uint16)
+        delta_buffers.idx_i32[base : base + n_new].copy_(dirty_idx.to(delta_buffers.idx_i32.device))
+        delta_buffers.val_u16[base : base + n_new].copy_(emit_u16.to(delta_buffers.val_u16.device))
+    else:
+        delta_buffers.overflow_i32.fill_(1)
+
+
 def _muon_bf16_sr_writeback_ref(
     p: torch.Tensor,
     ortho: torch.Tensor,
@@ -169,16 +377,35 @@ def _muon_bf16_sr_writeback_ref(
     base_seed: int,
     step_counter: int,
     philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
+    epilogue: int = 0,
+    delta_mode: int = DELTA_MODE_OVERWRITE_U16,
+    delta_buffers: DeltaBuffers | None = None,
+    block_size: int = MUON_INT8_BLOCK_SIZE,
 ) -> torch.Tensor:
     """Pure-PyTorch reference for decoupled WD + Philox-4x32-7 BF16 SR weight writeback."""
-    if p.shape != ortho.shape:
-        raise ValueError(f"Shape mismatch: p={tuple(p.shape)}, ortho={tuple(ortho.shape)}")
+    ep, dm = _validate_muon_epilogue(
+        epilogue, delta_mode, delta_buffers, p, ortho, block_size=block_size
+    )
+    old_u16_copy = (
+        p.detach().reshape(-1).view(torch.uint16).clone()
+        if (ep == 4 and p.dtype == torch.bfloat16)
+        else None
+    )
     p_f32 = p.detach().to(dtype=torch.float32)
     o_f32 = ortho.detach().to(dtype=torch.float32, device=p.device)
     decay = 1.0 - float(lr) * float(weight_decay)
+    if float(eff_lr) == 0.0 and decay == 1.0:
+        if ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP and old_u16_copy is not None:
+            assert delta_buffers is not None
+            _emit_muon_delta_ref(
+                old_u16_copy,
+                old_u16_copy,
+                delta_buffers,
+                delta_mode=dm,
+                block_size=block_size,
+            )
+        return p
     if float(eff_lr) == 0.0:
-        if decay == 1.0:
-            return p
         w_ideal = p_f32 * decay
     else:
         w_ideal = p_f32 * decay - float(eff_lr) * o_f32
@@ -194,6 +421,15 @@ def _muon_bf16_sr_writeback_ref(
         r16 = ctr0 & 0xFFFF
         w_out = fp32_to_bf16_sr_u16(w_ideal.reshape(-1), r16).view(p.shape)
         p.copy_(w_out)
+        if ep == 4 and old_u16_copy is not None:
+            assert delta_buffers is not None
+            _emit_muon_delta_ref(
+                old_u16_copy,
+                w_out.detach().reshape(-1).view(torch.uint16),
+                delta_buffers,
+                delta_mode=dm,
+                block_size=block_size,
+            )
     else:
         p.copy_(w_ideal.to(dtype=p.dtype))
     return p
@@ -288,14 +524,25 @@ def _muon_bf16_sr_writeback_kernel(
     seed_u64,
     step_lo,
     step_hi,
-    N_ROUNDS: tl.constexpr,
-    BLOCK: tl.constexpr,
+    delta_idx_ptr=None,
+    delta_val_ptr=None,
+    delta_cursor_ptr=None,
+    delta_ovf_ptr=None,
+    delta_max_entries=0,
+    delta_cnt_b_ptr=None,
+    delta_e_base=120,
+    N_ROUNDS: tl.constexpr = 7,
+    BLOCK: tl.constexpr = 256,
+    EPILOGUE: tl.constexpr = 0,
+    DELTA_MODE: tl.constexpr = 0,
 ):
     pid = tl.program_id(0).to(tl.int64)
     tile_base = pid * BLOCK
     offs = tile_base + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < (tl.zeros((), dtype=tl.int64) + numel)
-    p_f32 = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    # Single raw BF16 load kept in registers for zero-W_old HBM read delta emission.
+    p_raw = tl.load(p_ptr + offs, mask=mask, other=0.0)
+    p_f32 = p_raw.to(tl.float32)
     o_f32 = tl.load(o_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     upd = tl.where(eff_lr == 0.0, tl.zeros([BLOCK], dtype=tl.float32), eff_lr * o_f32)
     w_ideal = p_f32 * decay - upd
@@ -316,6 +563,54 @@ def _muon_bf16_sr_writeback_kernel(
     r16 = ctr0 & 0xFFFF
     w_bf16 = _fp32_to_bf16_sr_u16_triton(w_ideal, r16)
     tl.store(p_ptr + offs, w_bf16, mask=mask)
+    if EPILOGUE == 4:
+        _w_old_bits = p_raw.to(tl.uint16, bitcast=True)
+        _w_new_bits = w_bf16.to(tl.uint16, bitcast=True)
+        _dm = ((_w_old_bits ^ _w_new_bits) != 0) & mask
+        _di = _dm.to(tl.int32)
+        _bc = tl.sum(_di, axis=0)
+        if DELTA_MODE == 2:
+            _eo = (_w_old_bits.to(tl.int32) >> 7) & 0xFF
+            _bklrk = tl.zeros([BLOCK], dtype=tl.int32)
+            for _k in tl.static_range(8):
+                _bm = tl.minimum(tl.maximum(_eo - delta_e_base, 0), 7) == _k
+                _ik = (_bm & mask).to(tl.int32)
+                tl.store(delta_cnt_b_ptr + pid * 8 + _k, tl.sum(_ik, axis=0).to(tl.uint8))
+                _bklrk = tl.where(_ik != 0, (_k << 8) | (tl.cumsum(_ik, axis=0) - 1), _bklrk)
+        if _bc > 0:
+            _bd = tl.atomic_add(delta_cursor_ptr, _bc)
+            _max_e = tl.zeros((), dtype=tl.int64) + delta_max_entries
+            if (_bd.to(tl.int64) >= 0) & (_bd.to(tl.int64) + _bc.to(tl.int64) <= _max_e):
+                _lp = tl.maximum(tl.cumsum(_di, axis=0) - 1, 0)
+                _out_off = _bd.to(tl.int64) + _lp.to(tl.int64)
+                if DELTA_MODE == 2:
+                    # ZDR1 absolute-on-escape payload (w_new_bits when |du| >= 16); use mode 3 for Z/65536Z invertible deltas.
+                    _ou = _w_old_bits.to(tl.uint32)
+                    _nu = _w_new_bits.to(tl.uint32)
+                    _mo = tl.where((_ou & 0x8000) == 0, _ou ^ 0x8000, _ou ^ 0xFFFF).to(tl.int32)
+                    _mn = tl.where((_nu & 0x8000) == 0, _nu ^ 0x8000, _nu ^ 0xFFFF).to(tl.int32)
+                    _du = _mn - _mo
+                    _esc = (tl.abs(_du) >= 16).to(tl.int64)
+                    _idx = (pid << 11) | (_esc << 7) | _bklrk.to(tl.int64)
+                    _emit = tl.where(_esc != 0, _w_new_bits, (_du + 16).to(tl.uint16))
+                    tl.store(delta_idx_ptr + _out_off, _idx, mask=_dm)
+                elif DELTA_MODE == 3:
+                    # Abelian Z/65536Z invertible signed ULP delta matching zdr2_abelian_codec.py.
+                    _ou = _w_old_bits.to(tl.uint32)
+                    _nu = _w_new_bits.to(tl.uint32)
+                    _mo = tl.where((_ou & 0x8000) == 0, _ou ^ 0x8000, _ou ^ 0xFFFF).to(tl.int32)
+                    _mn = tl.where((_nu & 0x8000) == 0, _nu ^ 0x8000, _nu ^ 0xFFFF).to(tl.int32)
+                    _emit = ((_mn - _mo) & 0xFFFF).to(tl.uint16)
+                    tl.store(delta_idx_ptr + _out_off, offs.to(tl.int32), mask=_dm)
+                elif DELTA_MODE == 1:
+                    _emit = _w_old_bits ^ _w_new_bits
+                    tl.store(delta_idx_ptr + _out_off, offs.to(tl.int32), mask=_dm)
+                else:
+                    _emit = _w_new_bits
+                    tl.store(delta_idx_ptr + _out_off, offs.to(tl.int32), mask=_dm)
+                tl.store(delta_val_ptr + _out_off, _emit.to(tl.uint16), mask=_dm)
+            else:
+                tl.atomic_or(delta_ovf_ptr, 1)
 
 
 def launch_muon_int8_prepare(
@@ -384,9 +679,17 @@ def launch_muon_bf16_sr_writeback(
     step_counter: int,
     philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
     use_triton: bool = True,
+    epilogue: int = 0,
+    delta_mode: int = DELTA_MODE_OVERWRITE_U16,
+    delta_buffers: DeltaBuffers | None = None,
 ) -> torch.Tensor:
     """Launch fused Triton Philox-7 BF16 SR writeback on GPU, or exact CPU reference fallback."""
-    if float(eff_lr) == 0.0 and float(lr) * float(weight_decay) == 0.0:
+    ep, dm = _validate_muon_epilogue(epilogue, delta_mode, delta_buffers, p, ortho)
+    if (
+        float(eff_lr) == 0.0
+        and float(lr) * float(weight_decay) == 0.0
+        and not (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP)
+    ):
         return p
     if (
         use_triton
@@ -399,26 +702,53 @@ def launch_muon_bf16_sr_writeback(
         numel = p.numel()
         if numel == 0:
             return p
-        block = 256
+        block = MUON_INT8_BLOCK_SIZE if (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP) else 256
         grid = (triton.cdiv(numel, block),)
         seed_i64 = to_signed_i64(int(base_seed))
         st_u64 = int(step_counter) & 0xFFFFFFFFFFFFFFFF
         step_lo = st_u64 & 0xFFFFFFFF
         step_hi = (st_u64 >> 32) & 0xFFFFFFFF
         lk = triton_launch_kwargs(p.device, kernel_fn=_muon_bf16_sr_writeback_kernel)
-        _muon_bf16_sr_writeback_kernel[grid](
-            p,
-            ortho,
-            numel,
-            1.0 - float(lr) * float(weight_decay),
-            float(eff_lr),
-            seed_i64,
-            step_lo,
-            step_hi,
-            N_ROUNDS=int(philox_rounds),
-            BLOCK=block,
-            **lk,
-        )
+        if ep == 4:
+            assert delta_buffers is not None
+            _muon_bf16_sr_writeback_kernel[grid](
+                p,
+                ortho,
+                numel,
+                1.0 - float(lr) * float(weight_decay),
+                float(eff_lr),
+                seed_i64,
+                step_lo,
+                step_hi,
+                delta_buffers.idx_i32,
+                delta_buffers.val_u16,
+                delta_buffers.cursor_i32,
+                delta_buffers.overflow_i32,
+                int(delta_buffers.max_entries),
+                delta_buffers.cnt_b_u8,
+                int(delta_buffers.e_base),
+                N_ROUNDS=int(philox_rounds),
+                BLOCK=block,
+                EPILOGUE=ep,
+                DELTA_MODE=dm,
+                **lk,
+            )
+        else:
+            _muon_bf16_sr_writeback_kernel[grid](
+                p,
+                ortho,
+                numel,
+                1.0 - float(lr) * float(weight_decay),
+                float(eff_lr),
+                seed_i64,
+                step_lo,
+                step_hi,
+                N_ROUNDS=int(philox_rounds),
+                BLOCK=block,
+                EPILOGUE=0,
+                DELTA_MODE=0,
+                **lk,
+            )
         return p
     return _muon_bf16_sr_writeback_ref(
         p,
@@ -429,6 +759,9 @@ def launch_muon_bf16_sr_writeback(
         base_seed=base_seed,
         step_counter=step_counter,
         philox_rounds=philox_rounds,
+        epilogue=ep,
+        delta_mode=dm,
+        delta_buffers=delta_buffers,
     )
 
 

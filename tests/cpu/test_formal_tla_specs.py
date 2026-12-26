@@ -32,6 +32,9 @@ _CFG_SPECS = {
     "AsyncDeltaSync_bug_gap.cfg": "SPECIFICATION SpecBugGap",
     "AsyncDeltaSync_bug_layout.cfg": "SPECIFICATION SpecBugLayout",
     "AsyncDeltaSync_bug_xor_double.cfg": "SPECIFICATION SpecBugXorDouble",
+    "AsyncDeltaSync_eplb_safe.cfg": "SPECIFICATION SpecEplbSafe",
+    "AsyncDeltaSync_bug_eplb_nofence.cfg": "SPECIFICATION SpecBugEplbNoFence",
+    "AsyncDeltaSync_bug_eplb_stale_epoch.cfg": "SPECIFICATION SpecBugEplbStaleEpoch",
 }
 
 

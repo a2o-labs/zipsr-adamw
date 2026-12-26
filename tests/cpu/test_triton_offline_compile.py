@@ -126,8 +126,15 @@ def test_offline_compile_philox_veclen_and_muon_kernels() -> None:
                 "seed_u64": "i64",
                 "step_lo": "u32",
                 "step_hi": "u32",
+                "delta_idx_ptr": "*i32",
+                "delta_val_ptr": "*u16",
+                "delta_cursor_ptr": "*i32",
+                "delta_ovf_ptr": "*i32",
+                "delta_max_entries": "i64",
+                "delta_cnt_b_ptr": "*u8",
+                "delta_e_base": "i32",
             },
-            constexprs={"N_ROUNDS": 7, "BLOCK": 256},
+            constexprs={"N_ROUNDS": 7, "BLOCK": 256, "EPILOGUE": 0, "DELTA_MODE": 0},
         )
         comp_wb = triton.compile(src_wb, target=target, options={"num_warps": 1, "num_stages": 1})
         assert comp_wb is not None
