@@ -29,7 +29,7 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 # Or RLVR preset (row-FP32 v + INT8 m embeddings): build_zipsr_adamw(model, preset="rlvr", lr=5e-6)
 ```
 
-> **Typed Config & `profile=` API (`v0.2.8.5`)**: Configure via `5` modality profiles — `llm_pretrain`, `llm_sft`, `vla_continuous`, `rlvr_colocated`, and `moe_sparse` — e.g. `build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4)`, or typed `PrecisionConfig` / `KernelConfig` / `MoEConfig` objects (all legacy kwargs stay supported until `v0.4`). Global PRNG default stays **`Keep-7-Default`** (`philox_rounds=7`; `philox_rounds=5` fails strict avalanche by `+43.02` sigma on `w3` low bits).
+> **Typed Config & `profile=` API (`v0.2.8.6`)**: Configure via `5` modality profiles — `llm_pretrain`, `llm_sft`, `vla_continuous`, `rlvr_colocated`, and `moe_sparse` — e.g. `build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4)`, or typed `PrecisionConfig` / `KernelConfig` / `MoEConfig` objects (all legacy kwargs stay supported until `v0.4`). Global PRNG default stays **`Keep-7-Default`** (`philox_rounds=7`; `philox_rounds=5` fails strict avalanche by `+43.02` sigma on `w3` low bits).
 
 > **ROCm / Intel XPU**: On ROCm, keep the Triton wheel bundled with ROCm PyTorch (upstream MIOpen BF16 `Conv1d` limitations apply outside ZipSR's optimizer kernels). On Intel XPU (`torch>=2.10+xpu`), install `triton-xpu` from the PyTorch `/whl/xpu` index.
 
@@ -41,7 +41,7 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 
 ## Benchmarks
 
-Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1` through `v0.2.8.5`; defaults unchanged with `DEFAULT_PHILOX_ROUNDS=7` and `cold_wd_policy="lazy_exact"`):
+Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1` through `v0.2.8.6`; defaults unchanged with `DEFAULT_PHILOX_ROUNDS=7` and `cold_wd_policy="lazy_exact"`):
 
 | Optimizer | 2D Persistent `B/p` | A100 1.5B (VRAM / Step) | A100 3.5B (VRAM / Step) | OLMoE 6.92B (A100) | RX 7800 XT ROCm 6.4 (`124M`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -70,7 +70,13 @@ On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K d
 
 </details>
 
-## Latest Release (`v0.2.8.5`)
+## Latest Release (`v0.2.8.6`)
+
+`v0.2.8.6` consolidates Wave B r2 (IEEE-754 `rint` + FTZ-safe `E8M0` `RCEIL`, `ZipSRTailSwitchCallback`, `Qwen3.5-0.8B` Phase 2A `10/10` parity sync), adaptive NVMe FDP `io_alignment_bytes` (capped at `4 MiB`), opt-in `NonFiniteGradGuard` (`dist.all_reduce(MAX)` sync + `(device, dtype)` bucketing), Blackwell `sm_100` env overrides & `D >= 2048` MXFP8 warning, abelian mod-65536 reversible RL deltas (`ZDR1`/`ZDR2`) + `zipsr-calc rl-fleet` v2, `CTRL-EPLB` `SliceGuardTable` (`zdr_layout_v3`, `12/12` TLC TLA+ checks), `ZeroDiff-Muon` `EPILOGUE=4`, and clean-room 3-perspective Red-Team hardening (`647 passed, 3 skipped, 0 failed`; `core_total_loc = 11,919 / 13,000`, `core_non_kernels_loc = 7,999 / 8,000`, `ema_engine_loc = 650`).
+
+See [`RELEASE_NOTES_v0.2.8.6.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/RELEASE_NOTES_v0.2.8.6.md) and [`CHANGELOG.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md).
+
+### Previous Release (`v0.2.8.5`)
 
 `v0.2.8.5` is the API & reliability de-roughening release (`core_total_loc = 11,813 / 12,200`, `core_non_kernels_loc = 7,971 / 8,000`, `NotImplementedError` sites `16 -> 7`): it adds frozen/slotted `PrecisionConfig` / `KernelConfig` / `MoEConfig` + `5` modality `profile=` presets (`Keep-7-Default` `philox_rounds=7`, `rlvr_colocated` banning `row_v_int8_m` default), fixes PyTorch `2.6` `weights_only=True` and DCP `flatten_optimizer_state_dict=True` (`param_shape` moved to `zipsr_meta["param_shapes"]`), hardens `grouping_policy` (`nn.RMSNorm`, `FSDP2` MRO unwrapping, full `diffusers` AdaLN, 2D MoE router FP32 + cautious exemption, `fp32_non_emb_2d_ratio <= 0.05` guard, Rank-0 `3`-line startup summary), adds streaming FP64 + HMT `rSVD` delta spectrum diagnostics (`rho_r`, `stable_rank`, labeled `erank_top_r` + flat-tail upper bound), adds `1x` Host RAM tail-weighted `HostPolyakEMA` (`tail_uniform` / `poly_suffix` / `inv_lr`) + Host RAM precheck, relocates `triton_delta_epilogue.py` to `runtime/kernels/`, and fixes MoE3D negative/overflow Tensor `lr` + `triton_op` `fullgraph` wrapping + `_KwMultiTensorBridge` Kahan passthrough + `lazy_exact` `state_dict()` auto-flush.
 

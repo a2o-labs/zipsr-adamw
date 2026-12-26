@@ -3,6 +3,26 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.8.6] - 2026-12-26
+
+### Added
+- **Wave B r2 — IEEE-754 `rint` + FTZ-safe `E8M0` `RCEIL`, `ZipSRTailSwitchCallback`, and `Qwen3.5` Phase 2A sync (`68106b5`)**: aligned `triton_muon_int8.py` and `integrations/muon/__init__.py` to IEEE-754 `rint` (round-to-nearest-even) with exact bit-level FTZ-safe `E8M0` `RCEIL`, added `ZipSRTailSwitchCallback` (`integrations/tail_switch.py`) for WSD cooldown mode switching and tail-weighted `HostPolyakEMA`, and synced verified `A100` `Qwen/Qwen3.5-0.8B-Base` `400`-step WSD parity (`10/10` endpoints beat FP32 on `LAMBADA` and `WT-103`).
+- **Adaptive NVMe FDP IO alignment, `NonFiniteGradGuard`, & Blackwell env overrides (`17ea0be`)**: added `io_alignment_bytes` (`4096`, `16384`, `32768`, or `"auto"` sysfs probe persisted in zero-pickle JSON `.metadata`, capped at `MAX_IO_ALIGNMENT_BYTES = 4 MiB`), opt-in `NonFiniteGradGuard` / `attach_nonfinite_grad_guard` (`runtime/grad_guard.py`), validated `ZIPSR_TRITON_NUM_WARPS` / `NUM_STAGES` / `BPP` overrides (keeping `sm_100` defaults `num_warps=1, num_stages=1`), and `D >= 2048` MXFP8 `warn_small_dim`.
+- **Abelian mod-65536 reversible rollback/coalescing & `zipsr-calc rl-fleet` v2 (`4fcbe16`)**: added `ZDR1`/`ZDR2` signed ULP delta rollback, multi-step coalescing, and updated RL Fleet v2 sizing CLI/calculator.
+- **`CTRL-EPLB` `SliceGuardTable` (`zdr_layout_v3`), TLA+ `12/12` proofs & `ZeroDiff-Muon` epilogue (`20df47d`, `c88a2ce`)**: added fine-grained EPLB epoch/slot slice guards, extended `formal/AsyncDeltaSync.tla` to `12/12` TLC checks (`3` proofs + `9` unshadowed negative controls), and wired `DELTA_MODE_MONO_TRIT_1ULP` into `EPILOGUE=4` Muon BF16-SR writeback.
+
+### Fixed
+- **vLLM `v0.36.0` MoE backend normalization & `#73265` `None`-success check (`d126895`)**: hardened delimiter normalization and fail-closed `sglang_zipsr_sparse_weight_loader` handling.
+- **`world_size=1` DCP hangs, norm cautious exemption & offload device tracking (`10f818a`)**: prevented single-rank DCP deadlocks, exempted norms from cautious masking, and tracked persistent device vs host state accurately.
+- **Clean-room red-team hardening (`RT-1`/`RT-2`/`RT-3`, `f4d5499`, `14` new regression tests in `tests/cpu/test_v028_6_rt_fixes.py`)**:
+  - `runtime/grad_guard.py` & `controller.py`: `dist.all_reduce(MAX)` cross-rank skip synchronization, `(device, dtype)` `_foreach_norm` bucketing, strict mutual exclusion with `step_in_backward` (both attachment orders) and active CUDA Graph capture.
+  - `integrations/muon/`: exact bit-level `encode_f32_to_e8m0` `RCEIL` (`eff >= s`), dtype/shape/empty-grid checks in `launch_muon_int8_prepare`, `uint8 <-> float32` `m_scale` conversion on DCP-stripped loads, `block_size <= 128` guard for `DELTA_MODE_MONO_TRIT_1ULP`, `_I32_MAX` guard in `_emit_muon_delta_ref`.
+  - `core/step_cpu.py`, `runtime/kernels/triton_delta_epilogue.py`, `kernels/backend.py`, `delta/apply.py`: `skip_kahan` gated on `catchup == 1.0`, `dyn_signed` zero-`v` floor guard, `v_sc` shape normalization, `strict_step_t=bool(capturable)`, upper bounds on Triton env overrides + `maxnreg <= 0` guard, RFC 8259 `_json_safe` `delta_manifest.json` (`allow_nan=False`).
+  - `runtime/delta_sync.py` & `formal/AsyncDeltaSync.tla`: regex delimiter backend normalization, atomic `_validate_index_bounds`, `int32` numel cap, duplicate-index `scatter_add_` folding (keeping zero-`.item()` in `_coalesce_name_patches`), strict `SliceGuardTable` transition ordering (`replayed_epoch_token_mutation` prioritized), `schema_ver` check (`SCHEMA_VER_ZDR_V3` only), `slice_table_hash` verification, `allow_rocm_bf16x3_router_gemm` rejection, and `DropRejectedSlicePkt` stale-version handling in TLA+.
+  - `distributed/` & `integrations/tail_switch.py`: `async_dcp` host-offload CPU placement, `cpu_offload.py` `try/finally` + `switch_mode` import fix (`core.step_dispatch.should_use_emb_rowv`), `expert_pager.py` `switch_mode` RAM precheck, `_unwrap_zipsr_optimizer` wrapper walk, `dcp_fdp_writer.py` FD leak guard on `open_stream_file()` error + writer-only `_caps_probed` reset, `iouring_fdp.py` `MAX_IO_ALIGNMENT_BYTES = 4 MiB` + ring close on submit failure.
+  - `tests/cpu/test_v020_moat_core.py`: added missing `M_CODEBOOK: 0` constexpr to offline HIP `gfx1101` MoE3D compile check.
+  - Byte-synced `docs/llms.txt` with `llms.txt`.
+
 ## [0.2.8.5] - 2026-12-26
 
 ### Added
