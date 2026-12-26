@@ -1060,6 +1060,70 @@ RL_SYNC_BYTES_PER_CHANGED: dict[str, float] = {
     "full_bf16": 2.0,
     "sparse_xor_raw": 6.0,
     "sparse_xor_zstd": 2.0,
+    "zdr1_ulp1_expcond": 0.06705 / 8.0,
+}
+
+# Fixed full-model wire rate (bits/param) for entropy-coded 1-ULP modes (independent of flip_ratio).
+RL_SYNC_BITS_PER_PARAM: dict[str, float] = {
+    "zdr1_ulp1_expcond": 0.06705,
+}
+
+# Per-framework W_old shadow copy and HBM diff scan accounting (bytes per BF16 parameter).
+RL_SYNC_FRAMEWORKS: dict[str, dict[str, Any]] = {
+    "zipsr": {
+        "display_name": "ZipSR Epilogue (Zero W_old)",
+        "role": "trainer_emitter",
+        "requires_w_old_shadow": False,
+        "w_old_shadow_host_bpp": 0.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 0.0,
+        "notes": "Single-pass register epilogue emits deltas directly without a W_old copy or HBM diff pass.",
+    },
+    "verl": {
+        "display_name": "verl (delta_sync sparse_gather)",
+        "role": "rl_trainer",
+        "requires_w_old_shadow": True,
+        "w_old_shadow_host_bpp": 2.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 2.0,
+        "notes": "Maintains 1x pinned CPU W_old shard snapshot and performs full-shard bytewise diff per step.",
+    },
+    "slime": {
+        "display_name": "slime (UpdateWeightFromDiskDelta)",
+        "role": "rl_trainer",
+        "requires_w_old_shadow": True,
+        "w_old_shadow_host_bpp": 2.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 2.0,
+        "notes": "Maintains 1x CPU W_old snapshot on PP-src and diffs after full HF tensor gather.",
+    },
+    "prime-rl": {
+        "display_name": "prime-rl (sparse delta PR series)",
+        "role": "rl_trainer",
+        "requires_w_old_shadow": True,
+        "w_old_shadow_host_bpp": 2.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 4.0,
+        "notes": "Requires 1x pinned host W_old snapshot or pre-step chunk capture / dual quantization diff.",
+    },
+    "vllm": {
+        "display_name": "vLLM (SparseNCCLWeightTransferEngine)",
+        "role": "rollout_receiver",
+        "requires_w_old_shadow": False,
+        "w_old_shadow_host_bpp": 0.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 0.0,
+        "notes": "Pure receiver accepting (indices, values) SparseWeightPatch payloads; stores zero W_old copy.",
+    },
+    "sglang": {
+        "display_name": "SGLang (--custom-weight-loader)",
+        "role": "rollout_receiver",
+        "requires_w_old_shadow": False,
+        "w_old_shadow_host_bpp": 0.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 0.0,
+        "notes": "Pure receiver applying sparse payloads in-place via custom weight loader; stores zero W_old copy.",
+    },
 }
 
 RL_PRESETS: dict[str, dict[str, Any]] = {
@@ -1091,6 +1155,34 @@ RL_PRESETS: dict[str, dict[str, Any]] = {
         "async_overlap_eff": 0.61,
         "source": "Kimi K3 arXiv:2607.24653 (2.8T total / 104.2B active; analytical rollout throughput scaled by active params)",
     },
+    "qwen3-1.7b": {
+        "display_name": "Qwen3-1.7B (1.72B dense RLVR)",
+        "total_params_b": 1.72,
+        "active_params_b": 1.72,
+        "is_moe": False,
+        "rollout_seq_len": 4096,
+        "rollout_steps_per_ep": 100,
+        "rollouts_per_step": 64,
+        "target_step_wall_s": 30.0,
+        "prefill_tps_per_gpu": 60_000.0,
+        "decode_tps_per_gpu": 4_500.0,
+        "async_overlap_eff": 0.5,
+        "source": "Dense 1.72B RLVR calibration preset (0.06705 b/p -> ~14.4 MB/step)",
+    },
+    "qwen2.5-7b": {
+        "display_name": "Qwen2.5-7B (7.0B dense RLVR)",
+        "total_params_b": 7.0,
+        "active_params_b": 7.0,
+        "is_moe": False,
+        "rollout_seq_len": 4096,
+        "rollout_steps_per_ep": 100,
+        "rollouts_per_step": 64,
+        "target_step_wall_s": 45.0,
+        "prefill_tps_per_gpu": 28_000.0,
+        "decode_tps_per_gpu": 2_200.0,
+        "async_overlap_eff": 0.5,
+        "source": "Dense 7.0B RLVR analytical preset (0.06705 b/p -> ~58.7 MB/step)",
+    },
 }
 
 
@@ -1107,6 +1199,7 @@ class RLFleetInput:
     gpu_sku: str = "B200_192GB"
     optimizer_mode: str = "zipsr_kahan"
     sync_mode: str = "sparse_xor_zstd"
+    sync_framework: str = "zipsr"
     flip_ratio: float = 0.02
     async_overlap_eff: float = 0.61
     headroom_factor: float = 1.4
@@ -1145,6 +1238,13 @@ class RLFleetOutput:
     headroom_factor: float
     provenance: str
     notes: str
+    delta_sync_mb: float = 0.0
+    sync_framework: str = "zipsr"
+    framework_w_old_host_gb: float = 0.0
+    framework_w_old_hbm_gb: float = 0.0
+    framework_hbm_diff_scan_gb: float = 0.0
+    saved_w_old_host_gb_vs_verl: float = 0.0
+    framework_comparison: dict[str, dict[str, float | bool]] = None  # type: ignore[assignment]
 
 
 def rl_fleet_input_from_preset(preset_id: str, **overrides: Any) -> RLFleetInput:
@@ -1200,6 +1300,11 @@ def size_rl_fleet(inp: RLFleetInput) -> RLFleetOutput:
         raise ValueError(
             f"Unknown sync_mode {inp.sync_mode!r}; choose from {tuple(RL_SYNC_BYTES_PER_CHANGED)}"
         )
+    fw_key = inp.sync_framework.strip().lower()
+    if fw_key not in RL_SYNC_FRAMEWORKS:
+        raise ValueError(
+            f"Unknown sync_framework {inp.sync_framework!r}; choose from {tuple(RL_SYNC_FRAMEWORKS)}"
+        )
 
     sku = RL_GPU_SKUS[inp.gpu_sku]
     usable_gb = sku["usable_gb"]
@@ -1220,15 +1325,33 @@ def size_rl_fleet(inp: RLFleetInput) -> RLFleetOutput:
     full_sync_gb = inp.total_params_b * 2.0
     if inp.sync_mode == "full_bf16":
         delta_sync_gb = full_sync_gb
+    elif inp.sync_mode in RL_SYNC_BITS_PER_PARAM:
+        delta_sync_gb = inp.total_params_b * (RL_SYNC_BITS_PER_PARAM[inp.sync_mode] / 8.0)
     else:
         delta_sync_gb = (
             inp.total_params_b * inp.flip_ratio * RL_SYNC_BYTES_PER_CHANGED[inp.sync_mode]
         )
+    delta_sync_mb = delta_sync_gb * 1000.0
     full_sync_s = (full_sync_gb * 8.0) / inp.inter_island_bw_gbps
     delta_sync_s = (delta_sync_gb * 8.0) / inp.inter_island_bw_gbps
     full_sync_pct = 100.0 * full_sync_s / inp.target_step_wall_s
     sync_pct = 100.0 * delta_sync_s / inp.target_step_wall_s
     baseline_mirror_host_gb = full_sync_gb if inp.optimizer_mode == "fp32_adamw" else 0.0
+
+    fw_spec = RL_SYNC_FRAMEWORKS[fw_key]
+    fw_w_old_host_gb = inp.total_params_b * float(fw_spec["w_old_shadow_host_bpp"])
+    fw_w_old_hbm_gb = inp.total_params_b * float(fw_spec["w_old_shadow_hbm_bpp"])
+    fw_hbm_diff_gb = inp.total_params_b * float(fw_spec["hbm_diff_read_bpp"])
+    verl_host_gb = inp.total_params_b * float(RL_SYNC_FRAMEWORKS["verl"]["w_old_shadow_host_bpp"])
+    saved_vs_verl_gb = verl_host_gb - fw_w_old_host_gb
+    fw_comp: dict[str, dict[str, float | bool]] = {}
+    for fk, fv in RL_SYNC_FRAMEWORKS.items():
+        fw_comp[fk] = {
+            "requires_w_old_shadow": bool(fv["requires_w_old_shadow"]),
+            "w_old_host_gb": round(inp.total_params_b * float(fv["w_old_shadow_host_bpp"]), 3),
+            "w_old_hbm_gb": round(inp.total_params_b * float(fv["w_old_shadow_hbm_bpp"]), 3),
+            "hbm_diff_scan_gb": round(inp.total_params_b * float(fv["hbm_diff_read_bpp"]), 3),
+        }
 
     src_note = (
         RL_PRESETS[inp.preset_id]["source"]
@@ -1259,7 +1382,7 @@ def size_rl_fleet(inp: RLFleetInput) -> RLFleetOutput:
         total_gpus=total_gpus,
         total_gpus_async=total_gpus_async,
         full_sync_gb=round(full_sync_gb, 3),
-        delta_sync_gb=round(delta_sync_gb, 3),
+        delta_sync_gb=round(delta_sync_gb, 6),
         full_sync_s=round(full_sync_s, 3),
         delta_sync_s=round(delta_sync_s, 3),
         full_sync_pct_of_step=round(full_sync_pct, 3),
@@ -1268,17 +1391,26 @@ def size_rl_fleet(inp: RLFleetInput) -> RLFleetOutput:
         headroom_factor=eff_headroom,
         provenance="analytical",
         notes=notes,
+        delta_sync_mb=round(delta_sync_mb, 2),
+        sync_framework=fw_key,
+        framework_w_old_host_gb=round(fw_w_old_host_gb, 3),
+        framework_w_old_hbm_gb=round(fw_w_old_hbm_gb, 3),
+        framework_hbm_diff_scan_gb=round(fw_hbm_diff_gb, 3),
+        saved_w_old_host_gb_vs_verl=round(saved_vs_verl_gb, 3),
+        framework_comparison=fw_comp,
     )
 
 
 def export_rl_fleet_spec() -> dict[str, Any]:
     return {
-        "schema_version": "zipsr_calc.rl_fleet.v1",
+        "schema_version": "zipsr_calc.rl_fleet.v2",
         "presets": RL_PRESETS,
         "gpu_skus": RL_GPU_SKUS,
         "bw_presets_gbps": list(RL_BW_PRESETS_GBPS),
         "optimizer_bpp": RL_OPTIMIZER_BPP,
         "sync_bytes_per_changed": RL_SYNC_BYTES_PER_CHANGED,
+        "sync_bits_per_param": RL_SYNC_BITS_PER_PARAM,
+        "sync_frameworks": RL_SYNC_FRAMEWORKS,
         "default_flip_ratio": 0.02,
         "default_headroom_factor": 1.4,
     }

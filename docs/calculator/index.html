@@ -531,7 +531,12 @@
               <option value="full_bf16">full_bf16 (2 B/param)</option>
               <option value="sparse_xor_raw">sparse_xor_raw (6 B/changed)</option>
               <option value="sparse_xor_zstd" selected>sparse_xor_zstd (2 B/changed)</option>
+              <option value="zdr1_ulp1_expcond">zdr1_ulp1_expcond (0.06705 b/p)</option>
             </select>
+          </div>
+          <div class="field">
+            <label for="rl-fw">Sync Framework (W_old Shadow)</label>
+            <select id="rl-fw"></select>
           </div>
           <div class="row-2">
             <div class="field">
@@ -2204,7 +2209,7 @@
     }
   ],
   "rl_fleet": {
-    "schema_version": "zipsr_calc.rl_fleet.v1",
+    "schema_version": "zipsr_calc.rl_fleet.v2",
     "presets": {
       "glm53-750b": {
         "display_name": "GLM-5.3 (~750B MoE, Baseten Ep #1)",
@@ -2233,6 +2238,34 @@
         "decode_tps_per_gpu": 327.6,
         "async_overlap_eff": 0.61,
         "source": "Kimi K3 arXiv:2607.24653 (2.8T total / 104.2B active; analytical rollout throughput scaled by active params)"
+      },
+      "qwen3-1.7b": {
+        "display_name": "Qwen3-1.7B (1.72B dense RLVR)",
+        "total_params_b": 1.72,
+        "active_params_b": 1.72,
+        "is_moe": false,
+        "rollout_seq_len": 4096,
+        "rollout_steps_per_ep": 100,
+        "rollouts_per_step": 64,
+        "target_step_wall_s": 30.0,
+        "prefill_tps_per_gpu": 60000.0,
+        "decode_tps_per_gpu": 4500.0,
+        "async_overlap_eff": 0.5,
+        "source": "Dense 1.72B RLVR calibration preset (0.06705 b/p -> ~14.4 MB/step)"
+      },
+      "qwen2.5-7b": {
+        "display_name": "Qwen2.5-7B (7.0B dense RLVR)",
+        "total_params_b": 7.0,
+        "active_params_b": 7.0,
+        "is_moe": false,
+        "rollout_seq_len": 4096,
+        "rollout_steps_per_ep": 100,
+        "rollouts_per_step": 64,
+        "target_step_wall_s": 45.0,
+        "prefill_tps_per_gpu": 28000.0,
+        "decode_tps_per_gpu": 2200.0,
+        "async_overlap_eff": 0.5,
+        "source": "Dense 7.0B RLVR analytical preset (0.06705 b/p -> ~58.7 MB/step)"
       }
     },
     "gpu_skus": {
@@ -2271,7 +2304,67 @@
     "sync_bytes_per_changed": {
       "full_bf16": 2.0,
       "sparse_xor_raw": 6.0,
-      "sparse_xor_zstd": 2.0
+      "sparse_xor_zstd": 2.0,
+      "zdr1_ulp1_expcond": 0.00838125
+    },
+    "sync_bits_per_param": {
+      "zdr1_ulp1_expcond": 0.06705
+    },
+    "sync_frameworks": {
+      "zipsr": {
+        "display_name": "ZipSR Epilogue (Zero W_old)",
+        "role": "trainer_emitter",
+        "requires_w_old_shadow": false,
+        "w_old_shadow_host_bpp": 0.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 0.0,
+        "notes": "Single-pass register epilogue emits deltas directly without a W_old copy or HBM diff pass."
+      },
+      "verl": {
+        "display_name": "verl (delta_sync sparse_gather)",
+        "role": "rl_trainer",
+        "requires_w_old_shadow": true,
+        "w_old_shadow_host_bpp": 2.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 2.0,
+        "notes": "Maintains 1x pinned CPU W_old shard snapshot and performs full-shard bytewise diff per step."
+      },
+      "slime": {
+        "display_name": "slime (UpdateWeightFromDiskDelta)",
+        "role": "rl_trainer",
+        "requires_w_old_shadow": true,
+        "w_old_shadow_host_bpp": 2.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 2.0,
+        "notes": "Maintains 1x CPU W_old snapshot on PP-src and diffs after full HF tensor gather."
+      },
+      "prime-rl": {
+        "display_name": "prime-rl (sparse delta PR series)",
+        "role": "rl_trainer",
+        "requires_w_old_shadow": true,
+        "w_old_shadow_host_bpp": 2.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 4.0,
+        "notes": "Requires 1x pinned host W_old snapshot or pre-step chunk capture / dual quantization diff."
+      },
+      "vllm": {
+        "display_name": "vLLM (SparseNCCLWeightTransferEngine)",
+        "role": "rollout_receiver",
+        "requires_w_old_shadow": false,
+        "w_old_shadow_host_bpp": 0.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 0.0,
+        "notes": "Pure receiver accepting (indices, values) SparseWeightPatch payloads; stores zero W_old copy."
+      },
+      "sglang": {
+        "display_name": "SGLang (--custom-weight-loader)",
+        "role": "rollout_receiver",
+        "requires_w_old_shadow": false,
+        "w_old_shadow_host_bpp": 0.0,
+        "w_old_shadow_hbm_bpp": 0.0,
+        "hbm_diff_read_bpp": 0.0,
+        "notes": "Pure receiver applying sparse payloads in-place via custom weight loader; stores zero W_old copy."
+      }
     },
     "default_flip_ratio": 0.02,
     "default_headroom_factor": 1.4
@@ -2869,6 +2962,13 @@
           if (bw === 100) o.selected = true;
           bSel.appendChild(o);
         });
+        var fwSel = document.getElementById("rl-fw");
+        Object.keys(RL.sync_frameworks || {}).forEach(function (k) {
+          var o = document.createElement("option");
+          o.value = k;
+          o.textContent = RL.sync_frameworks[k].display_name;
+          fwSel.appendChild(o);
+        });
 
         function renderRl() {
           var p = RL.presets[pSel.value];
@@ -2876,6 +2976,8 @@
           var usableGb = RL.gpu_skus[skuName].usable_gb;
           var optMode = document.getElementById("rl-opt").value;
           var syncMode = document.getElementById("rl-sync").value;
+          var fwKey = fwSel.value || "zipsr";
+          var fw = (RL.sync_frameworks || {})[fwKey] || { w_old_shadow_host_bpp: 0, hbm_diff_read_bpp: 0 };
           var flipPct = Math.max(0, Math.min(100, Number(document.getElementById("rl-flip").value) || 0));
           var flipRatio = flipPct / 100.0;
           var bwGbps = Number(bSel.value) || 100;
@@ -2890,12 +2992,19 @@
           var syncTot = tGpus + prefG + decG;
           var asyncTot = Math.ceil(syncTot * (1.0 - p.async_overlap_eff));
           var fullGb = p.total_params_b * 2.0;
-          var deltaGb = syncMode === "full_bf16" ? fullGb : p.total_params_b * flipRatio * RL.sync_bytes_per_changed[syncMode];
+          var bpMap = RL.sync_bits_per_param || {};
+          var deltaGb = syncMode === "full_bf16"
+            ? fullGb
+            : (bpMap[syncMode] !== undefined
+              ? p.total_params_b * (bpMap[syncMode] / 8.0)
+              : p.total_params_b * flipRatio * RL.sync_bytes_per_changed[syncMode]);
           var deltaS = (deltaGb * 8.0) / bwGbps;
           var mirrorGb = optMode === "fp32_adamw" ? fullGb : 0.0;
+          var fwHostGb = p.total_params_b * fw.w_old_shadow_host_bpp;
+          var fwDiffGb = p.total_params_b * fw.hbm_diff_read_bpp;
 
           document.getElementById("rl-kpi-mem").textContent = (memGb / 1000.0).toFixed(3) + " TB";
-          document.getElementById("rl-kpi-mirror").textContent = "mirror: " + mirrorGb.toFixed(0) + " GB host";
+          document.getElementById("rl-kpi-mirror").textContent = "mirror: " + mirrorGb.toFixed(0) + " GB | W_old: " + fwHostGb.toFixed(1) + " GB";
           document.getElementById("rl-kpi-tgpu").textContent = tGpus + " " + skuName.split("_")[0];
           document.getElementById("rl-kpi-tfloor").textContent = "floor " + floorG + " (hdr " + hdr.toFixed(2) + "x)";
           document.getElementById("rl-kpi-fleet").textContent = syncTot + " / ~" + asyncTot;
@@ -2904,21 +3013,25 @@
           document.getElementById("rl-kpi-sync-pct").textContent = (100.0 * deltaS / p.target_step_wall_s).toFixed(2) + "% of " + p.target_step_wall_s + "s";
           document.getElementById("rl-source-line").textContent = "Source: " + p.source;
           document.getElementById("rl-note-box").textContent =
-            "ANALYTICAL: full BF16 = " + fullGb.toFixed(1) + " GB, active delta = " + deltaGb.toFixed(2) +
-            " GB @ " + flipPct.toFixed(2) + "% flip. Target rollout rate: " + Math.round(tps).toLocaleString() + " tok/s.";
+            "ANALYTICAL: full BF16 = " + fullGb.toFixed(1) + " GB, active delta = " + (deltaGb * 1000.0).toFixed(2) +
+            " MB (" + deltaGb.toFixed(4) + " GB), framework " + fwKey + " W_old host = " + fwHostGb.toFixed(1) +
+            " GB, HBM diff scan = " + fwDiffGb.toFixed(1) + " GB. Target rollout rate: " + Math.round(tps).toLocaleString() + " tok/s.";
 
-          var tbl = "<thead><tr><th>Link BW</th><th>Full BF16 (s)</th><th>Sparse Raw 6B (s)</th><th>Sparse zstd 2B (s)</th><th>zstd % of Step</th></tr></thead><tbody>";
+          var expcondBpp = bpMap.zdr1_ulp1_expcond || 0;
+          var expcondGb = p.total_params_b * (expcondBpp / 8.0);
+          var tbl = "<thead><tr><th>Link BW</th><th>Full BF16 (s)</th><th>Sparse Raw 6B (s)</th><th>Sparse zstd 2B (s)</th><th>zdr1_ulp1_expcond (s)</th><th>ExpCond % of Step</th></tr></thead><tbody>";
           RL.bw_presets_gbps.forEach(function (bw) {
             var sFull = (fullGb * 8.0) / bw;
             var sRaw = (p.total_params_b * flipRatio * RL.sync_bytes_per_changed.sparse_xor_raw * 8.0) / bw;
             var sZstd = (p.total_params_b * flipRatio * RL.sync_bytes_per_changed.sparse_xor_zstd * 8.0) / bw;
-            tbl += "<tr><td>" + bw + " Gbps</td><td>" + sFull.toFixed(1) + " s</td><td>" + sRaw.toFixed(2) + " s</td><td>" + sZstd.toFixed(2) + " s</td><td>" + (100.0 * sZstd / p.target_step_wall_s).toFixed(2) + "%</td></tr>";
+            var sExp = (expcondGb * 8.0) / bw;
+            tbl += "<tr><td>" + bw + " Gbps</td><td>" + sFull.toFixed(1) + " s</td><td>" + sRaw.toFixed(2) + " s</td><td>" + sZstd.toFixed(2) + " s</td><td>" + sExp.toFixed(3) + " s</td><td>" + (100.0 * sExp / p.target_step_wall_s).toFixed(3) + "%</td></tr>";
           });
           tbl += "</tbody>";
           document.getElementById("rl-bw-table").innerHTML = tbl;
         }
 
-        ["rl-preset", "rl-sku", "rl-opt", "rl-sync", "rl-flip", "rl-bw"].forEach(function (id) {
+        ["rl-preset", "rl-sku", "rl-opt", "rl-sync", "rl-fw", "rl-flip", "rl-bw"].forEach(function (id) {
           document.getElementById(id).addEventListener("input", renderRl);
           document.getElementById(id).addEventListener("change", renderRl);
         });

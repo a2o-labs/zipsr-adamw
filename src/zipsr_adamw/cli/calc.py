@@ -44,7 +44,9 @@ if __package__ in (None, ""):
         RL_GPU_SKUS,
         RL_OPTIMIZER_BPP,
         RL_PRESETS,
+        RL_SYNC_BITS_PER_PARAM,
         RL_SYNC_BYTES_PER_CHANGED,
+        RL_SYNC_FRAMEWORKS,
         ZIPSR_VERSION,
         CrossoverRow,
         ModelSpec,
@@ -75,7 +77,9 @@ else:
         RL_GPU_SKUS,
         RL_OPTIMIZER_BPP,
         RL_PRESETS,
+        RL_SYNC_BITS_PER_PARAM,
         RL_SYNC_BYTES_PER_CHANGED,
+        RL_SYNC_FRAMEWORKS,
         ZIPSR_VERSION,
         CrossoverRow,
         ModelSpec,
@@ -106,7 +110,9 @@ __all__ = [
     "RL_GPU_SKUS",
     "RL_OPTIMIZER_BPP",
     "RL_PRESETS",
+    "RL_SYNC_BITS_PER_PARAM",
     "RL_SYNC_BYTES_PER_CHANGED",
+    "RL_SYNC_FRAMEWORKS",
     "ZIPSR_VERSION",
     "CrossoverRow",
     "ModelSpec",
@@ -898,9 +904,10 @@ def format_rl_fleet_report(out: RLFleetOutput) -> str:
         f"Trainer Memory  : {out.trainer_mem_tb:.4f} TB ({out.trainer_mem_gib:,.1f} GiB) | baseline host mirror={out.baseline_mirror_host_gb:,.1f} GB",
         f"GPU Breakdown   : trainer={out.trainer_gpus_mem_floor} floor / {out.trainer_gpus_with_headroom} w/ headroom | prefill={out.prefill_gpus} | decode={out.decode_gpus}",
         f"Fleet Totals    : sync={out.total_gpus} GPUs | async~={out.total_gpus_async} GPUs",
-        f"Weight Sync     : mode={out.sync_mode} | flip={out.flip_ratio * 100.0:.2f}% | bw={out.inter_island_bw_gbps:.0f} Gbps",
+        f"Weight Sync     : mode={out.sync_mode} | fw={out.sync_framework} | flip={out.flip_ratio * 100.0:.2f}% | bw={out.inter_island_bw_gbps:.0f} Gbps",
         f"  Full BF16     : {out.full_sync_gb:,.2f} GB -> {out.full_sync_s:,.2f} s ({out.full_sync_pct_of_step:.2f}% of step)",
-        f"  Delta Payload : {out.delta_sync_gb:,.2f} GB -> {out.delta_sync_s:,.2f} s ({out.sync_pct_of_step:.2f}% of step)",
+        f"  Delta Payload : {out.delta_sync_gb:,.4f} GB ({out.delta_sync_mb:,.2f} MB) -> {out.delta_sync_s:,.3f} s ({out.sync_pct_of_step:.2f}% of step)",
+        f"  W_old Shadow  : host={out.framework_w_old_host_gb:,.2f} GB | hbm={out.framework_w_old_hbm_gb:,.2f} GB | hbm_diff_scan={out.framework_hbm_diff_scan_gb:,.2f} GB | saved_vs_verl={out.saved_w_old_host_gb_vs_verl:,.2f} GB",
         f"Notes           : {out.notes}",
     ]
     return "\n".join(lines)
@@ -949,6 +956,12 @@ def build_rl_fleet_parser() -> argparse.ArgumentParser:
         help="Weight sync encoding (default: sparse_xor_zstd).",
     )
     parser.add_argument(
+        "--sync-framework",
+        choices=tuple(RL_SYNC_FRAMEWORKS.keys()),
+        default="zipsr",
+        help="RL/inference framework W_old shadow accounting (default: zipsr).",
+    )
+    parser.add_argument(
         "--flip-ratio",
         type=float,
         default=0.02,
@@ -991,6 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
                 gpu_sku=rl_args.gpu_sku,
                 optimizer_mode=rl_args.optimizer_mode,
                 sync_mode=rl_args.sync_mode,
+                sync_framework=rl_args.sync_framework,
                 flip_ratio=rl_args.flip_ratio,
                 async_overlap_eff=rl_args.async_overlap_eff,
                 headroom_factor=rl_args.headroom_factor,

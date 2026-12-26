@@ -31,7 +31,7 @@ import time
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import torch
 import torch.nn as nn
@@ -126,7 +126,175 @@ def _is_blocked_moe_backend(norm: str) -> bool:
     )
 
 
-_VALID_DELTA_MODES: frozenset[int] = frozenset({DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16})
+DELTA_MODE_SIGNED_ULP_MOD16: int = 3
+_MOD16_MASK: int = 0xFFFF
+_DeltaValT = TypeVar("_DeltaValT", int, torch.Tensor)
+_SGLANG_DELTA_MODES: frozenset[int] = frozenset({DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16})
+_VALID_DELTA_MODES: frozenset[int] = frozenset(
+    {DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16, DELTA_MODE_SIGNED_ULP_MOD16}
+)
+
+
+def bf16_to_mono_u16(values: torch.Tensor) -> torch.Tensor:
+    """Map BF16 (or uint16 bit pattern) tensor to order-preserving ordinals in `[0, 65535]`."""
+    x = (values.view(torch.uint16) if values.dtype == torch.bfloat16 else values).to(torch.int32)
+    return torch.where((x & 0x8000) == 0, x ^ 0x8000, x ^ _MOD16_MASK)
+
+
+def mono_u16_to_bf16_u16(ordinals: torch.Tensor) -> torch.Tensor:
+    """Exact inverse mapping `[0, 65535]` ordinals back to BF16 `uint16` bit patterns."""
+    m = ordinals.to(torch.int32) & _MOD16_MASK
+    return torch.where(m >= 0x8000, m ^ 0x8000, m ^ _MOD16_MASK).to(torch.uint16)
+
+
+def invert_signed_delta_mod16(du_mod16: _DeltaValT) -> _DeltaValT:
+    """Additive inverse in the Abelian group Z/65536Z (`(-du) & 0xFFFF`)."""
+    if isinstance(du_mod16, torch.Tensor):
+        return ((-du_mod16.to(torch.int64)) & _MOD16_MASK).to(torch.uint16)
+    return (-int(du_mod16)) & _MOD16_MASK
+
+
+def compute_signed_ulp_delta(
+    name: str, w_old: torch.Tensor, w_new: torch.Tensor
+) -> SparseTensorDelta:
+    """Build a reversible `DELTA_MODE_SIGNED_ULP_MOD16` sparse delta from BF16 `(w_old, w_new)`."""
+    _validate_target_bf16_contig(w_old, name)
+    _validate_target_bf16_contig(w_new, name)
+    if w_old.shape != w_new.shape:
+        raise ValueError(
+            f"Shape mismatch for {name!r}: {tuple(w_old.shape)} vs {tuple(w_new.shape)}."
+        )
+    with torch.no_grad():
+        old_u16 = w_old.view(-1).view(torch.uint16)
+        new_u16 = w_new.view(-1).view(torch.uint16)
+        du_i32 = (bf16_to_mono_u16(new_u16) - bf16_to_mono_u16(old_u16)) & _MOD16_MASK
+        idx = torch.nonzero(du_i32 != 0, as_tuple=False).flatten().to(torch.int32)
+        vals = du_i32.index_select(0, idx.to(torch.int64)).to(torch.uint16)
+    return SparseTensorDelta(name, idx, vals, DELTA_MODE_SIGNED_ULP_MOD16)
+
+
+def apply_signed_ulp_delta_inplace(target: torch.Tensor, patch: SparseTensorDelta) -> int:
+    """Apply a `DELTA_MODE_SIGNED_ULP_MOD16` patch in-place onto a BF16 tensor (0-ULP exact)."""
+    if patch.delta_mode != DELTA_MODE_SIGNED_ULP_MOD16:
+        raise ValueError(
+            f"Expected delta_mode={DELTA_MODE_SIGNED_ULP_MOD16}, got {patch.delta_mode}."
+        )
+    _validate_target_bf16_contig(target, patch.name)
+    _validate_sparse_pair(
+        patch.indices_i32, patch.values_u16, name=patch.name, expected_val_dtype=torch.uint16
+    )
+    if patch.indices_i32.numel() == 0:
+        return 0
+    with torch.no_grad():
+        idx64 = patch.indices_i32.to(device=target.device, dtype=torch.int64)
+        du_i32 = patch.values_u16.to(device=target.device, dtype=torch.uint16).to(torch.int32)
+        flat_i16 = target.view(-1).view(torch.int16)
+        old_u16 = flat_i16.index_select(0, idx64).view(torch.uint16)
+        new_i16 = mono_u16_to_bf16_u16((bf16_to_mono_u16(old_u16) + du_i32) & _MOD16_MASK).view(
+            torch.int16
+        )
+        flat_i16.index_copy_(0, idx64, new_i16)
+    return int(idx64.numel())
+
+
+def invert_sparse_delta(patch: SparseTensorDelta) -> SparseTensorDelta:
+    """Return the exact inverse patch (fail-closed on non-invertible `OVERWRITE_U16`)."""
+    _validate_sparse_pair(
+        patch.indices_i32, patch.values_u16, name=patch.name, expected_val_dtype=torch.uint16
+    )
+    if patch.delta_mode == DELTA_MODE_SIGNED_ULP_MOD16:
+        return SparseTensorDelta(
+            patch.name,
+            patch.indices_i32.detach().clone(),
+            invert_signed_delta_mod16(patch.values_u16.detach()),
+            DELTA_MODE_SIGNED_ULP_MOD16,
+        )
+    if patch.delta_mode == DELTA_MODE_XOR_U16:
+        return SparseTensorDelta(
+            patch.name,
+            patch.indices_i32.detach().clone(),
+            patch.values_u16.detach().clone(),
+            DELTA_MODE_XOR_U16,
+        )
+    raise ValueError(
+        f"Cannot invert non-reversible delta_mode={patch.delta_mode} for {patch.name!r}."
+    )
+
+
+@dataclass(frozen=True)
+class CoalescedSignedDeltaResult:
+    """Result of W_old-free signed Z/65536Z delta coalescing over `[from_ver, to_ver]`."""
+
+    from_ver: int
+    to_ver: int
+    patches: tuple[SparseTensorDelta, ...]
+    input_entries: int
+    unique_entries: int
+    cancelled_count: int
+    surviving_count: int
+    cancellation_rate: float
+
+
+def coalesce_signed_delta_patches(
+    patches: Iterable[SparseTensorDelta],
+    *,
+    from_ver: int = 0,
+    to_ver: int = 0,
+) -> CoalescedSignedDeltaResult:
+    """Accumulate `DELTA_MODE_SIGNED_ULP_MOD16` patches mod 65536 and drop zero cancellations."""
+    grouped: dict[str, list[SparseTensorDelta]] = {}
+    for p in patches:
+        if p.delta_mode != DELTA_MODE_SIGNED_ULP_MOD16:
+            raise ValueError(
+                f"coalesce_signed_delta_patches requires DELTA_MODE_SIGNED_ULP_MOD16 "
+                f"({DELTA_MODE_SIGNED_ULP_MOD16}), got {p.delta_mode} for {p.name!r}."
+            )
+        _validate_sparse_pair(
+            p.indices_i32, p.values_u16, name=p.name, expected_val_dtype=torch.uint16
+        )
+        grouped.setdefault(p.name, []).append(p)
+
+    merged: list[SparseTensorDelta] = []
+    input_entries = 0
+    unique_entries = 0
+    surviving_count = 0
+    for name, grp in grouped.items():
+        dev = grp[-1].indices_i32.device
+        idx_parts = [p.indices_i32.detach().to(device=dev, dtype=torch.int64) for p in grp]
+        du_parts = [
+            p.values_u16.detach().to(device=dev, dtype=torch.uint16).to(torch.int64) for p in grp
+        ]
+        all_idx = torch.cat(idx_parts, dim=0)
+        all_du = torch.cat(du_parts, dim=0)
+        if all_idx.numel() == 0:
+            continue
+        input_entries += int(all_idx.numel())
+        uniq_idx, inv = torch.unique(all_idx, sorted=True, return_inverse=True)
+        n_uniq = int(uniq_idx.numel())
+        unique_entries += n_uniq
+        acc = torch.zeros(n_uniq, dtype=torch.int64, device=dev)
+        acc.scatter_add_(0, inv, all_du)
+        net_i64 = acc & _MOD16_MASK
+        nz = net_i64 != 0
+        surv_idx = uniq_idx[nz].to(torch.int32)
+        surv_du = net_i64[nz].to(torch.uint16)
+        n_surv = int(surv_idx.numel())
+        surviving_count += n_surv
+        if n_surv > 0:
+            merged.append(SparseTensorDelta(name, surv_idx, surv_du, DELTA_MODE_SIGNED_ULP_MOD16))
+
+    cancelled_count = unique_entries - surviving_count
+    cancellation_rate = (cancelled_count / unique_entries) if unique_entries > 0 else 0.0
+    return CoalescedSignedDeltaResult(
+        from_ver=int(from_ver),
+        to_ver=int(to_ver),
+        patches=tuple(merged),
+        input_entries=input_entries,
+        unique_entries=unique_entries,
+        cancelled_count=cancelled_count,
+        surviving_count=surviving_count,
+        cancellation_rate=cancellation_rate,
+    )
 
 
 def _fnv1a64_hex(items: Iterable[str]) -> str:
@@ -427,6 +595,74 @@ class VersionedDeltaRing:
             return "anchor_full_sync", ()
         return "sparse_deltas", tuple(seq)
 
+    def _collect_contiguous_span(self, v_from: int, v_to: int) -> tuple[DeltaRecord, ...]:
+        vf = int(v_from)
+        vt = int(v_to)
+        if vf < 0 or vt < 0 or vf > vt or vt > self.train_ver:
+            raise ValueError(
+                f"Invalid delta ring version span [{vf}, {vt}] for train_ver={self.train_ver}."
+            )
+        if vf == vt:
+            return ()
+        if not self._ring or self._ring[0].from_ver > vf:
+            raise AnchorFullSyncRequired("ring_evicted", worker_ver=vf, target_ver=vt)
+        seq: list[DeltaRecord] = []
+        cursor = vf
+        for rec in self._ring:
+            if rec.from_ver < cursor:
+                continue
+            if rec.to_ver > vt:
+                break
+            if rec.from_ver != cursor or rec.overflow:
+                raise AnchorFullSyncRequired(
+                    "ring_gap_or_overflow", worker_ver=cursor, target_ver=vt
+                )
+            seq.append(rec)
+            cursor = rec.to_ver
+        if cursor != vt:
+            raise AnchorFullSyncRequired("ring_incomplete", worker_ver=cursor, target_ver=vt)
+        return tuple(seq)
+
+    def rollback_to(
+        self,
+        target_version: int,
+        *,
+        current_version: int | None = None,
+        target_params: Mapping[str, torch.Tensor] | None = None,
+    ) -> tuple[SparseTensorDelta, ...]:
+        """Return reverse-ordered inverse patches rolling `current_version -> target_version`."""
+        cur_v = self.train_ver if current_version is None else int(current_version)
+        tgt_v = int(target_version)
+        if tgt_v < 0 or cur_v < 0 or tgt_v > cur_v or cur_v > self.train_ver:
+            raise ValueError(
+                f"Invalid rollback request [{cur_v} -> {tgt_v}] for train_ver={self.train_ver}."
+            )
+        if tgt_v == cur_v:
+            return ()
+        span = self._collect_contiguous_span(tgt_v, cur_v)
+        inv_patches: list[SparseTensorDelta] = []
+        for rec in reversed(span):
+            for p in reversed(rec.patches):
+                inv_patches.append(invert_sparse_delta(p))
+        if target_params is not None:
+            for p in inv_patches:
+                if p.name not in target_params:
+                    raise KeyError(f"Missing target parameter {p.name!r} for rollback.")
+                _validate_target_bf16_contig(target_params[p.name], p.name)
+            for p in inv_patches:
+                tgt = target_params[p.name]
+                if p.delta_mode == DELTA_MODE_SIGNED_ULP_MOD16:
+                    apply_signed_ulp_delta_inplace(tgt, p)
+                else:
+                    apply_xor_delta_inplace(tgt, p)
+        return tuple(inv_patches)
+
+    def coalesce_signed_deltas(self, v_from: int, v_to: int) -> CoalescedSignedDeltaResult:
+        """Merge contiguous signed Z/65536Z deltas `[v_from, v_to]` without `W_old`."""
+        span = self._collect_contiguous_span(v_from, v_to)
+        all_patches = [p for rec in span for p in rec.patches]
+        return coalesce_signed_delta_patches(all_patches, from_ver=v_from, to_ver=v_to)
+
 
 def _coalesce_name_patches(
     name: str,
@@ -464,6 +700,13 @@ def _coalesce_name_patches(
             vals_i16 = p.values_u16.detach().to(device=dev, dtype=torch.uint16).view(torch.int16)
             if p.delta_mode == DELTA_MODE_OVERWRITE_U16:
                 cur.index_copy_(0, p_inv, vals_i16)
+            elif p.delta_mode == DELTA_MODE_SIGNED_ULP_MOD16:
+                cur_u16 = cur.index_select(0, p_inv).view(torch.uint16)
+                du_i32 = vals_i16.view(torch.uint16).to(torch.int32)
+                nxt_i16 = mono_u16_to_bf16_u16(
+                    (bf16_to_mono_u16(cur_u16) + du_i32) & _MOD16_MASK
+                ).view(torch.int16)
+                cur.index_copy_(0, p_inv, nxt_i16)
             else:
                 cur.index_copy_(0, p_inv, cur.index_select(0, p_inv) ^ vals_i16)
         return uniq_idx.to(torch.int32), cur.view(torch.bfloat16)
@@ -471,7 +714,7 @@ def _coalesce_name_patches(
     mode = next(iter(modes))
     if mode != DELTA_MODE_OVERWRITE_U16:
         raise ValueError(
-            f"XOR_U16 patch {name!r} requires base_weights to materialize OVERWRITE values."
+            f"Relative delta patch {name!r} (mode={mode}) requires base_weights to materialize OVERWRITE values."
         )
     if len(group) == 1:
         p0 = group[0]
@@ -652,7 +895,7 @@ def apply_vllm_sparse_patch(
 @torch.no_grad()
 def apply_xor_delta_inplace(target: torch.Tensor, patch: SparseTensorDelta) -> int:
     """Apply `XOR_U16` or `OVERWRITE_U16` sparse patch directly onto a BF16 tensor in-place."""
-    if patch.delta_mode not in _VALID_DELTA_MODES:
+    if patch.delta_mode not in _SGLANG_DELTA_MODES:
         raise ValueError(f"Unsupported delta_mode={patch.delta_mode}")
     _validate_target_bf16_contig(target, patch.name)
     _validate_sparse_pair(
@@ -677,7 +920,7 @@ def encode_sglang_sparse_named_tensors(
     """Encode sparse deltas as plain `(name, torch.Tensor)` pairs for SGLang `_unwrap_tensor`."""
     out: list[tuple[str, torch.Tensor]] = []
     for p in patches:
-        if p.delta_mode not in _VALID_DELTA_MODES:
+        if p.delta_mode not in _SGLANG_DELTA_MODES:
             raise ValueError(f"Unsupported delta_mode={p.delta_mode} for {p.name!r}")
         _validate_sparse_pair(
             p.indices_i32, p.values_u16, name=p.name, expected_val_dtype=torch.uint16
@@ -781,7 +1024,7 @@ def sglang_zipsr_sparse_weight_loader(
         if tgt is None:
             raise KeyError(f"Parameter/buffer {name!r} not found in model.")
         if isinstance(item, SparseTensorDelta):
-            if item.delta_mode not in _VALID_DELTA_MODES:
+            if item.delta_mode not in _SGLANG_DELTA_MODES:
                 raise ValueError(f"Unsupported delta_mode={item.delta_mode} for {name!r}")
             _validate_target_bf16_contig(tgt, name)
             _validate_sparse_pair(
@@ -791,7 +1034,7 @@ def sglang_zipsr_sparse_weight_loader(
         elif isinstance(item, tuple) and len(item) in (2, 3):
             idx_i32, vals = item[0], item[1]
             mode = int(item[2]) if len(item) == 3 else DELTA_MODE_OVERWRITE_U16
-            if mode not in _VALID_DELTA_MODES:
+            if mode not in _SGLANG_DELTA_MODES:
                 raise ValueError(f"Unsupported delta_mode={mode} for {name!r}")
             _validate_target_bf16_contig(tgt, name)
             if not isinstance(idx_i32, torch.Tensor) or not isinstance(vals, torch.Tensor):
@@ -938,7 +1181,9 @@ def decompress_delta_zstd1(
 __all__ = [
     "AnchorFullSyncRequired",
     "CHECKPOINT_LAYOUT",
+    "CoalescedSignedDeltaResult",
     "DELTA_MODE_OVERWRITE_U16",
+    "DELTA_MODE_SIGNED_ULP_MOD16",
     "DELTA_MODE_XOR_U16",
     "DeltaRecord",
     "REPACKED_MOE_BACKENDS",
@@ -950,15 +1195,22 @@ __all__ = [
     "VersionedDeltaRing",
     "ZipSRSparseWeightPatch",
     "_UNSAFE_REPACKED_MOE_BACKENDS",
+    "apply_signed_ulp_delta_inplace",
     "apply_vllm_sparse_patch",
     "apply_xor_delta_inplace",
+    "bf16_to_mono_u16",
     "build_vllm_sparse_patch_payload",
     "build_vllm_sparse_weight_patches",
     "check_sparse_plannable",
+    "coalesce_signed_delta_patches",
     "compress_delta_zstd1",
     "compute_layout_signature",
+    "compute_signed_ulp_delta",
     "decompress_delta_zstd1",
     "encode_sglang_sparse_named_tensors",
+    "invert_signed_delta_mod16",
+    "invert_sparse_delta",
+    "mono_u16_to_bf16_u16",
     "sglang_zipsr_sparse_weight_loader",
     "validate_sparse_delta_layout",
 ]
