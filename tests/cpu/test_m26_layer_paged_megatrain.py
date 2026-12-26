@@ -105,7 +105,7 @@ class _MockCPUMasterModel:
 
 
 def test_top_level_lazy_exports_and_version() -> None:
-    assert zipsr_adamw.__version__ == "0.2.8.5"
+    assert zipsr_adamw.__version__ == "0.2.8.6"
     assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     assert "LayerPagedZipSR" in zipsr_adamw.__all__
     assert zipsr_adamw.LayerPagedZipSR is not None

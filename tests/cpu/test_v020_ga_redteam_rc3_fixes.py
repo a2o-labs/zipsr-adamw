@@ -630,7 +630,7 @@ def test_rt20rc3_09_trl_axolotl_calc_dual_page_wiring(capsys: pytest.CaptureFixt
 
 
 def test_rt20rc3_10_ga_version_and_zero_stale_markers() -> None:
-    assert zipsr_adamw.__version__ == "0.2.8.5"
+    assert zipsr_adamw.__version__ == "0.2.8.6"
     pat = re.compile(r"0\.2\.0rc|PENDING LIVE G4 JSON|zipsr-adamw==0\.1\.3")
     scan_targets = [
         REPO_ROOT / "pyproject.toml",
