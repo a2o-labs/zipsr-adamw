@@ -203,7 +203,9 @@ def _validate_muon_epilogue(
     ep = int(epilogue)
     dm = int(delta_mode)
     if ep not in _VALID_MUON_EPILOGUES:
-        raise ValueError(f"Unsupported Muon epilogue={ep}; expected {sorted(_VALID_MUON_EPILOGUES)}.")
+        raise ValueError(
+            f"Unsupported Muon epilogue={ep}; expected {sorted(_VALID_MUON_EPILOGUES)}."
+        )
     if dm not in _VALID_MUON_DELTA_MODES:
         raise ValueError(
             f"Unsupported Muon delta_mode={dm}; expected {sorted(_VALID_MUON_DELTA_MODES)}."
@@ -242,9 +244,7 @@ def _validate_muon_epilogue(
                     f"delta_buffers.{nm} requires dtype {exp_dt} for delta_mode={dm}, got {buf.dtype}."
                 )
             if exact_ne is not None and buf.numel() != exact_ne:
-                raise ValueError(
-                    f"delta_buffers.{nm} numel must be {exact_ne}, got {buf.numel()}."
-                )
+                raise ValueError(f"delta_buffers.{nm} numel must be {exact_ne}, got {buf.numel()}.")
             if buf.numel() < min_ne:
                 raise ValueError(
                     f"delta_buffers.{nm} too small: numel={buf.numel()}, need >= {min_ne}."
@@ -260,14 +260,10 @@ def _validate_muon_epilogue(
             if not cnt_b.is_contiguous():
                 raise ValueError("delta_buffers.cnt_b_u8 must be contiguous.")
             if cnt_b.dtype != torch.uint8:
-                raise TypeError(
-                    f"delta_buffers.cnt_b_u8 requires dtype uint8, got {cnt_b.dtype}."
-                )
+                raise TypeError(f"delta_buffers.cnt_b_u8 requires dtype uint8, got {cnt_b.dtype}.")
             n_blk = (p.numel() + block_size - 1) // block_size
             if cnt_b.numel() < n_blk * 8:
-                raise ValueError(
-                    f"cnt_b_u8 too small: got {cnt_b.numel()}, need >= {n_blk * 8}."
-                )
+                raise ValueError(f"cnt_b_u8 too small: got {cnt_b.numel()}, need >= {n_blk * 8}.")
     return ep, dm
 
 
@@ -354,7 +350,10 @@ def _emit_muon_delta_ref(
         n_sel = new_i32.index_select(0, d_l)
         if delta_mode == DELTA_MODE_SIGNED_ULP_MOD16:
             emit_u16 = (
-                (bf16_to_mono_u16(n_sel.to(torch.uint16)) - bf16_to_mono_u16(o_sel.to(torch.uint16)))
+                (
+                    bf16_to_mono_u16(n_sel.to(torch.uint16))
+                    - bf16_to_mono_u16(o_sel.to(torch.uint16))
+                )
                 & 0xFFFF
             ).to(torch.uint16)
         elif delta_mode == DELTA_MODE_XOR_U16:

@@ -384,7 +384,9 @@ def test_muon_writeback_ref_all_delta_modes_exact_parity_and_overflow() -> None:
             assert coal.patches == ()
 
     # Mode 2 with eff_lr=0, wd=0 still populates cnt_b_u8 bucket counts cleanly.
-    bufs_noop = allocate_delta_buffers(numel, "cpu", delta_mode=DELTA_MODE_MONO_TRIT_1ULP, num_blocks=n_blk)
+    bufs_noop = allocate_delta_buffers(
+        numel, "cpu", delta_mode=DELTA_MODE_MONO_TRIT_1ULP, num_blocks=n_blk
+    )
     w_noop = w_init.clone()
     launch_muon_bf16_sr_writeback(
         w_noop,
@@ -579,7 +581,9 @@ def test_r2_slice_guard_hardening_and_atomicity() -> None:
             epoch_token=1,
             data_ptr=0x2000,
         )
-        assert alt.compute_layout_signature_v3(moe_backend="TRITON")["slice_table_hash"] != base_hash
+        assert (
+            alt.compute_layout_signature_v3(moe_backend="TRITON")["slice_table_hash"] != base_hash
+        )
 
     # locked_slice_apply: failure leaves version unchanged; success advances cleanly.
     with pytest.raises(RuntimeError, match="boom"):
@@ -604,74 +608,187 @@ def test_r2_muon_epilogue_validation_rejects_bad_inputs() -> None:
     # Shape & device mismatch.
     with pytest.raises(ValueError, match="Shape mismatch"):
         launch_muon_bf16_sr_writeback(
-            p, torch.zeros(64, dtype=torch.bfloat16), lr=0.01, eff_lr=0.01, weight_decay=0.0,
-            base_seed=1, step_counter=1, use_triton=False,
+            p,
+            torch.zeros(64, dtype=torch.bfloat16),
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
         )
     with pytest.raises(ValueError, match="Device mismatch"):
         launch_muon_bf16_sr_writeback(
-            p, torch.zeros(128, dtype=torch.bfloat16, device="meta"), lr=0.01, eff_lr=0.01,
-            weight_decay=0.0, base_seed=1, step_counter=1, use_triton=False,
+            p,
+            torch.zeros(128, dtype=torch.bfloat16, device="meta"),
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
         )
 
     # Wrong idx dtype for mode 2 (reject int32).
     with pytest.raises(TypeError, match="int64"):
         launch_muon_bf16_sr_writeback(
-            p, o, lr=0.01, eff_lr=0.01, weight_decay=0.0, base_seed=1, step_counter=1,
-            use_triton=False, epilogue=4, delta_mode=DELTA_MODE_MONO_TRIT_1ULP, delta_buffers=good_m3,
+            p,
+            o,
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
+            epilogue=4,
+            delta_mode=DELTA_MODE_MONO_TRIT_1ULP,
+            delta_buffers=good_m3,
         )
     # Missing / undersized cnt_b_u8.
-    no_cnt = DeltaBuffers(good_m2.idx_i32, good_m2.val_u16, good_m2.cursor_i32, good_m2.overflow_i32, 128, cnt_b_u8=None)
+    no_cnt = DeltaBuffers(
+        good_m2.idx_i32,
+        good_m2.val_u16,
+        good_m2.cursor_i32,
+        good_m2.overflow_i32,
+        128,
+        cnt_b_u8=None,
+    )
     with pytest.raises(ValueError, match="cnt_b_u8"):
         launch_muon_bf16_sr_writeback(
-            p, o, lr=0.01, eff_lr=0.01, weight_decay=0.0, base_seed=1, step_counter=1,
-            use_triton=False, epilogue=4, delta_mode=DELTA_MODE_MONO_TRIT_1ULP, delta_buffers=no_cnt,
+            p,
+            o,
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
+            epilogue=4,
+            delta_mode=DELTA_MODE_MONO_TRIT_1ULP,
+            delta_buffers=no_cnt,
         )
     small_cnt = DeltaBuffers(
-        good_m2.idx_i32, good_m2.val_u16, good_m2.cursor_i32, good_m2.overflow_i32, 128,
+        good_m2.idx_i32,
+        good_m2.val_u16,
+        good_m2.cursor_i32,
+        good_m2.overflow_i32,
+        128,
         cnt_b_u8=torch.zeros(4, dtype=torch.uint8),
     )
     with pytest.raises(ValueError, match="cnt_b_u8 too small"):
         launch_muon_bf16_sr_writeback(
-            p, o, lr=0.01, eff_lr=0.01, weight_decay=0.0, base_seed=1, step_counter=1,
-            use_triton=False, epilogue=4, delta_mode=DELTA_MODE_MONO_TRIT_1ULP, delta_buffers=small_cnt,
+            p,
+            o,
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
+            epilogue=4,
+            delta_mode=DELTA_MODE_MONO_TRIT_1ULP,
+            delta_buffers=small_cnt,
         )
     # Undersized val_u16 / non-contiguous idx / wrong val dtype / device mismatch / bad cursor numel.
     with pytest.raises(ValueError, match="too small"):
-        bad = DeltaBuffers(good_m3.idx_i32, torch.empty(16, dtype=torch.uint16), good_m3.cursor_i32, good_m3.overflow_i32, 128)
+        bad = DeltaBuffers(
+            good_m3.idx_i32,
+            torch.empty(16, dtype=torch.uint16),
+            good_m3.cursor_i32,
+            good_m3.overflow_i32,
+            128,
+        )
         launch_muon_bf16_sr_writeback(
-            p, o, lr=0.01, eff_lr=0.01, weight_decay=0.0, base_seed=1, step_counter=1,
-            use_triton=False, epilogue=4, delta_mode=DELTA_MODE_SIGNED_ULP_MOD16, delta_buffers=bad,
+            p,
+            o,
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
+            epilogue=4,
+            delta_mode=DELTA_MODE_SIGNED_ULP_MOD16,
+            delta_buffers=bad,
         )
     with pytest.raises(ValueError, match="contiguous"):
         nc_idx = torch.zeros(256, dtype=torch.int32)[::2]
         bad = DeltaBuffers(nc_idx, good_m3.val_u16, good_m3.cursor_i32, good_m3.overflow_i32, 128)
         launch_muon_bf16_sr_writeback(
-            p, o, lr=0.01, eff_lr=0.01, weight_decay=0.0, base_seed=1, step_counter=1,
-            use_triton=False, epilogue=4, delta_mode=DELTA_MODE_SIGNED_ULP_MOD16, delta_buffers=bad,
+            p,
+            o,
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
+            epilogue=4,
+            delta_mode=DELTA_MODE_SIGNED_ULP_MOD16,
+            delta_buffers=bad,
         )
     with pytest.raises(TypeError, match="uint16"):
-        bad = DeltaBuffers(good_m3.idx_i32, torch.empty(128, dtype=torch.int16), good_m3.cursor_i32, good_m3.overflow_i32, 128)
+        bad = DeltaBuffers(
+            good_m3.idx_i32,
+            torch.empty(128, dtype=torch.int16),
+            good_m3.cursor_i32,
+            good_m3.overflow_i32,
+            128,
+        )
         launch_muon_bf16_sr_writeback(
-            p, o, lr=0.01, eff_lr=0.01, weight_decay=0.0, base_seed=1, step_counter=1,
-            use_triton=False, epilogue=4, delta_mode=DELTA_MODE_SIGNED_ULP_MOD16, delta_buffers=bad,
+            p,
+            o,
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
+            epilogue=4,
+            delta_mode=DELTA_MODE_SIGNED_ULP_MOD16,
+            delta_buffers=bad,
         )
     with pytest.raises(ValueError, match="device mismatch"):
         bad = DeltaBuffers(
-            torch.empty(128, dtype=torch.int32, device="meta"), good_m3.val_u16,
-            good_m3.cursor_i32, good_m3.overflow_i32, 128,
+            torch.empty(128, dtype=torch.int32, device="meta"),
+            good_m3.val_u16,
+            good_m3.cursor_i32,
+            good_m3.overflow_i32,
+            128,
         )
         launch_muon_bf16_sr_writeback(
-            p, o, lr=0.01, eff_lr=0.01, weight_decay=0.0, base_seed=1, step_counter=1,
-            use_triton=False, epilogue=4, delta_mode=DELTA_MODE_SIGNED_ULP_MOD16, delta_buffers=bad,
+            p,
+            o,
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
+            epilogue=4,
+            delta_mode=DELTA_MODE_SIGNED_ULP_MOD16,
+            delta_buffers=bad,
         )
     with pytest.raises(ValueError, match="cursor_i32 numel"):
         bad = DeltaBuffers(
-            good_m3.idx_i32, good_m3.val_u16, torch.zeros(2, dtype=torch.int32),
-            good_m3.overflow_i32, 128,
+            good_m3.idx_i32,
+            good_m3.val_u16,
+            torch.zeros(2, dtype=torch.int32),
+            good_m3.overflow_i32,
+            128,
         )
         launch_muon_bf16_sr_writeback(
-            p, o, lr=0.01, eff_lr=0.01, weight_decay=0.0, base_seed=1, step_counter=1,
-            use_triton=False, epilogue=4, delta_mode=DELTA_MODE_SIGNED_ULP_MOD16, delta_buffers=bad,
+            p,
+            o,
+            lr=0.01,
+            eff_lr=0.01,
+            weight_decay=0.0,
+            base_seed=1,
+            step_counter=1,
+            use_triton=False,
+            epilogue=4,
+            delta_mode=DELTA_MODE_SIGNED_ULP_MOD16,
+            delta_buffers=bad,
         )
 
 

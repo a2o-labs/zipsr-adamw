@@ -735,9 +735,7 @@ class SliceGuardTable:
                 keys = sorted({str(k) for k in slice_keys})
             guard_entries = [self._guards[k].to_dict() for k in keys if k in self._guards]
             names = (
-                layer_names
-                if layer_names is not None
-                else (g["layer_name"] for g in guard_entries)
+                layer_names if layer_names is not None else (g["layer_name"] for g in guard_entries)
             )
             base_sig = compute_layout_signature(
                 names,
