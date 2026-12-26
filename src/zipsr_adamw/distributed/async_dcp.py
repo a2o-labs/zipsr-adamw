@@ -52,6 +52,7 @@ from ..runtime.host_dma import (
     PinnedSlabArena,
     create_device_event,
     create_device_stream,
+    safe_pin_memory,
 )
 from ..runtime.host_dma import SlabSlot as _SlabSlot
 from ..runtime.host_dma import align_up as _align_up
@@ -965,6 +966,8 @@ class AsyncZipSRCheckpointAdapter:
             base_opt._rebuild_param_index_cache()
             idx_cache = getattr(base_opt, "_param_index_cache", {})
         state_map = _resolve_opt_state_map(self.optimizer)
+        is_host_offload = isinstance(getattr(self.optimizer, "host_state", None), dict)
+        use_pin = bool(getattr(self.optimizer, "use_pin_memory", False))
         hw_map = getattr(self.optimizer, "host_weights", None)
         present_names = self._load_present_opt_names
         for name, p in self._param_names:
@@ -981,14 +984,36 @@ class AsyncZipSRCheckpointAdapter:
                 if (unwrap_local(p).numel() == 0 and isinstance(hw_map, dict) and p in hw_map)
                 else p
             )
-            cap = bool(group.get("capturable", getattr(base_opt, "capturable", False)))
+            init_ref_loc = unwrap_local(init_ref)
+            if is_host_offload and init_ref_loc.device.type != "cpu":
+                init_arg: Any = torch.empty(
+                    init_ref_loc.shape, dtype=init_ref_loc.dtype, device="cpu"
+                )
+                cap = False
+            else:
+                init_arg = init_ref
+                cap = bool(group.get("capturable", getattr(base_opt, "capturable", False)))
             if name in self._load_fp32_names:
                 use_fp32 = True
             elif name in self._load_packed_names:
                 use_fp32 = False
             else:
-                use_fp32 = bool(use_fp32_fn(init_ref, group))
-            state_map[p] = init_fn(init_ref, group, use_fp32_state=use_fp32, capturable=cap)
+                use_fp32 = bool(use_fp32_fn(init_arg, group))
+            new_st = init_fn(init_arg, group, use_fp32_state=use_fp32, capturable=cap)
+            if is_host_offload and use_pin:
+                for sk, sv in list(new_st.items()):
+                    if isinstance(sv, ZipSRState4Bit):
+                        new_st[sk] = ZipSRState4Bit(
+                            safe_pin_memory(sv.codes, device=init_ref_loc.device, enabled=True),
+                            safe_pin_memory(sv.scale, device=init_ref_loc.device, enabled=True),
+                            kind=sv.kind,
+                            shape=sv._shape,
+                            block_size=sv.block_size,
+                            dtype=sv.dtype,
+                        )
+                    elif isinstance(sv, torch.Tensor) and sv.device.type == "cpu":
+                        new_st[sk] = safe_pin_memory(sv, device=init_ref_loc.device, enabled=True)
+            state_map[p] = new_st
 
     def state_dict(self) -> dict[str, Any]:
         """`Stateful` protocol returning destination templates for `dcp.load` / `dcp.save`."""
@@ -1226,7 +1251,12 @@ class AsyncZipSRCheckpointAdapter:
                 p_meta = meta_in.get(name, {})
                 sub_meta = p_meta.get("subclasses", {})
                 st = state_map.setdefault(p, {})
-                dst_dev = pl_live.device
+                is_host_offload = isinstance(getattr(self.optimizer, "host_state", None), dict)
+                use_pin_load = is_host_offload and bool(
+                    getattr(self.optimizer, "use_pin_memory", False)
+                )
+                dst_dev = torch.device("cpu") if is_host_offload else pl_live.device
+                pin_tgt_dev = pl_live.device if pl_live.device.type != "cpu" else None
                 info = idx_cache.get(id(p))
                 live_group = info[0] if info is not None else {}
                 want_cap = bool(
@@ -1237,7 +1267,12 @@ class AsyncZipSRCheckpointAdapter:
                     raw_s = unwrap_local(entry["step"])
                     s_int = int(raw_s.item() if isinstance(raw_s, torch.Tensor) else raw_s)
                     if want_cap:
-                        st["step"] = torch.tensor(float(s_int), dtype=torch.float32, device=dst_dev)
+                        st_t = torch.tensor(float(s_int), dtype=torch.float32, device=dst_dev)
+                        st["step"] = (
+                            safe_pin_memory(st_t, device=pin_tgt_dev, enabled=True)
+                            if use_pin_load
+                            else st_t
+                        )
                     else:
                         st["step"] = s_int
                     for opt_obj in (self.optimizer, base_opt):
@@ -1260,6 +1295,9 @@ class AsyncZipSRCheckpointAdapter:
                     scale_loc = unwrap_local(entry[s_key]).detach().contiguous().reshape(-1)
                     codes_dev = codes_loc.to(device=dst_dev, dtype=torch.uint8).clone()
                     scale_dev = scale_loc.to(device=dst_dev, dtype=torch.float32).clone()
+                    if use_pin_load:
+                        codes_dev = safe_pin_memory(codes_dev, device=pin_tgt_dev, enabled=True)
+                        scale_dev = safe_pin_memory(scale_dev, device=pin_tgt_dev, enabled=True)
                     dt_str = str(sm.get("dtype", "float32"))
                     app_dt = getattr(torch, dt_str, torch.float32)
                     sub_obj = ZipSRState4Bit(
@@ -1296,9 +1334,22 @@ class AsyncZipSRCheckpointAdapter:
                             if src_t.shape != dst_loc.shape and src_t.numel() == dst_loc.numel()
                             else src_t
                         )
-                        dst_loc.copy_(src_fit.to(device=dst_loc.device, dtype=dst_loc.dtype))
+                        if is_host_offload and dst_loc.device.type != "cpu":
+                            cpu_t = src_fit.detach().to(device="cpu", dtype=dst_loc.dtype).clone()
+                            st[k] = (
+                                safe_pin_memory(cpu_t, device=pin_tgt_dev, enabled=True)
+                                if use_pin_load
+                                else cpu_t
+                            )
+                        else:
+                            dst_loc.copy_(src_fit.to(device=dst_loc.device, dtype=dst_loc.dtype))
                     else:
-                        st[k] = src_t.detach().to(device=dst_dev).clone()
+                        new_t = src_t.detach().to(device=dst_dev).clone()
+                        st[k] = (
+                            safe_pin_memory(new_t, device=pin_tgt_dev, enabled=True)
+                            if use_pin_load
+                            else new_t
+                        )
 
                 # RT030-01: restore ema_grad_norm from metadata (or legacy dict key) with per-param shard degree rescaling.
                 has_ema_meta = p_meta.get("ema_grad_norm") is not None

@@ -365,7 +365,7 @@ def launch_zipsr_delta_epilogue_step(
     adv = advance_step_and_validate_lr(
         state, lr=lr, beta1=beta1, beta2=beta2, dev=dev, lr_scale=lr_scale,
         capturable=bool(capturable or isinstance(state.get("step"), torch.Tensor)),
-        step_t=step_t, step_counter=step_counter, is_first_step=is_first_step, strict_step_t=True,
+        step_t=step_t, step_counter=step_counter, is_first_step=is_first_step, strict_step_t=bool(capturable),
     )  # fmt: skip
     if not adv.ok:
         return "triton"

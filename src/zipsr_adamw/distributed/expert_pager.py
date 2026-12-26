@@ -912,6 +912,13 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
             self.flush_async()
         return loss
 
+    def switch_mode(self, mode: str) -> dict[str, Any]:
+        """Hot-switch mode on host-paged MoE experts and check host RAM budget on Kahan growth."""
+        rep = super().switch_mode(mode)
+        if mode == "bf16_int8_kahan" and rep.get("kahan_allocated", 0) > 0:
+            self._check_host_ram_budget()
+        return rep
+
     def report_expert_paging_stats(self) -> dict[str, Any]:
         """Return cumulative active-vs-cold expert transfer and PCIe savings statistics."""
         total = max(1, self.experts_total_seen)

@@ -624,6 +624,15 @@ def _export_delta_from_sources(
             energy_entries, layer_stats=layer_stats, warn_energy_threshold=warn_energy_threshold
         )
 
+        def _json_safe(obj: Any) -> Any:
+            if isinstance(obj, float):
+                return obj if math.isfinite(obj) else None
+            if isinstance(obj, dict):
+                return {k: _json_safe(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_json_safe(v) for v in obj]
+            return obj
+
         if norm_fmt == "peft-lora":
             # Preserve unique non-colliding module suffixes when leaf names collide across branches.
             all_2d_leaves: dict[str, set[str]] = {}
@@ -670,7 +679,8 @@ def _export_delta_from_sources(
                 "out_path": str(out_p),
             }
             _atomic_write_bytes(
-                out_p / "delta_manifest.json", json.dumps(manifest, indent=2).encode("utf-8")
+                out_p / "delta_manifest.json",
+                json.dumps(_json_safe(manifest), indent=2, allow_nan=False).encode("utf-8"),
             )
             return manifest
 
@@ -699,15 +709,6 @@ def _export_delta_from_sources(
             "layers": layer_stats,
             "out_path": str(saved),
         }
-
-        def _json_safe(obj: Any) -> Any:
-            if isinstance(obj, float):
-                return obj if math.isfinite(obj) else None
-            if isinstance(obj, dict):
-                return {k: _json_safe(v) for k, v in obj.items()}
-            if isinstance(obj, list):
-                return [_json_safe(v) for v in obj]
-            return obj
 
         _atomic_write_bytes(
             saved.with_suffix(saved.suffix + ".spectrum.json"),

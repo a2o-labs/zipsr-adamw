@@ -567,6 +567,9 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
     def _ensure_resources(self) -> None:
         if self._closed:
             self._closed = False
+        if self._ring is not None and getattr(self._ring, "_closed", False):
+            self._ring = None
+            self._caps_probed = False
         if not self._caps_probed:
             self._caps_probed = True
             caps = probe_iouring_fdp_capabilities(self.path, read_only=False)
@@ -860,6 +863,7 @@ class ZipSRIOUringFDPStorageWriter(StorageWriter):
         if self._closed:
             return
         self._closed = True
+        self._caps_probed = False
         if self._ring is not None:
             ring = self._ring
             self._ring = None
@@ -1144,17 +1148,17 @@ class ZipSRIOUringFDPStorageReader(StorageReader):
                     stream_class=FDPStreamClass(entries[0][1].stream_class),
                     prefer_odirect=self.prefer_odirect,
                 )
-                file_size = int(os.fstat(fd).st_size)
-                if buf is None:
-                    buf_align = max(get_system_page_alignment(), self.io_alignment_bytes)
-                    buf = AlignedBuffer(self.chunk_bytes, align=buf_align)
-                if used_odirect and self._ring is not None:
-                    used_backends.add("io_uring_odirect")
-                elif used_odirect:
-                    used_backends.add("pwrite_odirect")
-                else:
-                    used_backends.add("pwrite_buffered")
                 try:
+                    file_size = int(os.fstat(fd).st_size)
+                    if buf is None:
+                        buf_align = max(get_system_page_alignment(), self.io_alignment_bytes)
+                        buf = AlignedBuffer(self.chunk_bytes, align=buf_align)
+                    if used_odirect and self._ring is not None:
+                        used_backends.add("io_uring_odirect")
+                    elif used_odirect:
+                        used_backends.add("pwrite_odirect")
+                    else:
+                        used_backends.add("pwrite_buffered")
                     for req, loc in entries:
                         assert req.type == LoadItemType.TENSOR
                         dt = _STR_TO_DTYPE.get(loc.dtype)

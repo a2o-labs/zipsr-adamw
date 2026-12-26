@@ -314,6 +314,7 @@ def test_triton_moe3d_offline_hip_gfx1101_compile() -> None:
             "LUT_CACHE_MOD": ".ca",
             "CAPTURED_TENSORS": False,
             "EPILOGUE": 0,
+            "M_CODEBOOK": 0,
         },
     )
     compiled = triton.compile(src, target=GPUTarget("hip", "gfx1101", 32))

@@ -50,14 +50,20 @@ def _validate_opt_bound(name: str, val: float | None, *, allow_zero: bool, allow
 
 
 def _unwrap_zipsr_optimizer(optimizer: Any) -> Any | None:
-    """Walk Accelerate / FSDP `.optimizer` wrappers (cycle-safe) to find `ZipSRAdamW`."""
+    """Walk Accelerate / FSDP / offload wrappers (cycle-safe) to find switchable ZipSR optimizer."""
     cur = optimizer
     seen: set[int] = set()
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         if callable(getattr(cur, "switch_mode", None)) and hasattr(cur, "mode"):
             return cur
-        cur = getattr(cur, "optimizer", None)
+        nxt = None
+        for attr in ("optimizer", "base_optimizer", "basic_optimizer"):
+            cand = getattr(cur, attr, None)
+            if cand is not None and cand is not cur:
+                nxt = cand
+                break
+        cur = nxt
     return None
 
 

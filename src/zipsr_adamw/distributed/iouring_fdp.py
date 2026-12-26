@@ -114,12 +114,23 @@ def get_system_page_alignment() -> int:
         return ODIRECT_ALIGNMENT_BYTES
 
 
+MAX_IO_ALIGNMENT_BYTES: int = 4 * 1024 * 1024
+
+
 def validate_io_alignment(align: int) -> int:
-    """Validate an explicit IO alignment is a power-of-2 integer >= 4096 bytes."""
+    """Validate an explicit IO alignment is a power-of-2 integer in [4096, 4 MiB]."""
     if isinstance(align, bool) or not isinstance(align, int):
-        raise ValueError(f"io_align must be a power-of-2 int >= 4096, got {align!r}")
-    if align < ODIRECT_ALIGNMENT_BYTES or (align & (align - 1)) != 0:
-        raise ValueError(f"io_align must be a power-of-2 int >= 4096, got {align!r}")
+        raise ValueError(
+            f"io_align must be a power-of-2 int in [4096, {MAX_IO_ALIGNMENT_BYTES}], got {align!r}"
+        )
+    if (
+        align < ODIRECT_ALIGNMENT_BYTES
+        or align > MAX_IO_ALIGNMENT_BYTES
+        or (align & (align - 1)) != 0
+    ):
+        raise ValueError(
+            f"io_align must be a power-of-2 int in [4096, {MAX_IO_ALIGNMENT_BYTES}], got {align!r}"
+        )
     return int(align)
 
 
@@ -1042,8 +1053,12 @@ class IoUringRing:
                     stats.sqe_count += 1
                     if op == IORING_OP_WRITE and self.allow_sqe_write_stream and ws > 0:
                         stats.sqe_write_stream_applied += 1
-            self._enter(len(wave), len(wave), IORING_ENTER_GETEVENTS)
-            cqes = self._reap_n(len(wave))
+            try:
+                self._enter(len(wave), len(wave), IORING_ENTER_GETEVENTS)
+                cqes = self._reap_n(len(wave))
+            except BaseException:
+                self.close()
+                raise
             for user_data, res in cqes:
                 orig_idx, op, fd, off, addr, length, ws = wave[user_data]
                 if res < 0:

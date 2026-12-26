@@ -19,6 +19,7 @@ import math
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from .._dtensor import unwrap_local
 from ..core.plugin import ParamStepStats, StepContext
@@ -35,7 +36,7 @@ def _is_float8_dtype(dt: torch.dtype) -> bool:
 
 
 def _check_not_capturable(optimizer: Any) -> None:
-    """Fail closed when optimizer or any param group uses CUDAGraph `capturable=True`."""
+    """Fail closed on CUDAGraph `capturable=True`, active stream capture, or `step_in_backward=True`."""
     if bool(getattr(optimizer, "capturable", False)):
         raise ValueError(
             "NonFiniteGradGuard is incompatible with capturable=True "
@@ -46,6 +47,26 @@ def _check_not_capturable(optimizer: Any) -> None:
             raise ValueError(
                 "NonFiniteGradGuard is incompatible with param-group capturable=True "
                 "(CUDA Graph replay cannot branch on host skip_step)."
+            )
+    ctrl = getattr(optimizer, "_step_controller", None)
+    if ctrl is not None and (
+        bool(getattr(ctrl, "step_in_backward", False))
+        or getattr(ctrl, "accum_mode", None) == "step_in_backward"
+        or bool(getattr(getattr(ctrl, "_backend", None), "step_in_backward", False))
+    ):
+        raise ValueError(
+            "NonFiniteGradGuard is incompatible with step_in_backward=True "
+            "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
+        )
+    if torch.cuda.is_available():
+        try:
+            capturing = bool(torch.cuda.is_current_stream_capturing())
+        except Exception:
+            capturing = False
+        if capturing:
+            raise ValueError(
+                "NonFiniteGradGuard cannot run during active CUDA Graph stream capture "
+                "(host .item() sync is forbidden while capturing)."
             )
 
 
@@ -82,10 +103,10 @@ def _loss_is_nonfinite(step_ctx: StepContext) -> bool:
 
 
 def _grads_all_finite(grads: list[torch.Tensor]) -> bool:
-    """Single batched L-inf norm finiteness check per device (handles sparse, complex, FP8)."""
+    """Single batched L-inf norm finiteness check per (device, dtype) (handles sparse, complex, FP8)."""
     if not grads:
         return True
-    by_device: dict[torch.device, list[torch.Tensor]] = {}
+    by_dev_dtype: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
     for g in grads:
         g_loc = unwrap_local(g)
         if g_loc.layout == torch.sparse_coo:
@@ -106,14 +127,37 @@ def _grads_all_finite(grads: list[torch.Tensor]) -> bool:
             if not bool(torch.isfinite(g_chk.detach().to(dtype=torch.float32)).all().item()):
                 return False
             continue
-        by_device.setdefault(g_chk.device, []).append(g_chk.detach())
+        by_dev_dtype.setdefault((g_chk.device, g_chk.dtype), []).append(g_chk.detach())
 
-    for dev_grads in by_device.values():
-        norms = torch._foreach_norm(dev_grads, ord=float("inf"))
+    for bucket_grads in by_dev_dtype.values():
+        norms = torch._foreach_norm(bucket_grads, ord=float("inf"))
         stacked = torch.stack([n.reshape(()).to(dtype=torch.float32) for n in norms])
         if not bool(torch.isfinite(stacked).all().item()):
             return False
     return True
+
+
+def _resolve_sync_device(
+    optimizer: Any, grads: list[torch.Tensor], process_group: Any
+) -> torch.device:
+    try:
+        backend = str(dist.get_backend(process_group)).lower()
+    except Exception:
+        backend = ""
+    if "nccl" in backend and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    for g in grads:
+        g_loc = unwrap_local(g)
+        if g_loc.device.type != "meta":
+            return g_loc.device
+    for group in getattr(optimizer, "param_groups", ()):
+        for p in group.get("params", ()):
+            p_loc = unwrap_local(p)
+            if p_loc.device.type != "meta":
+                return p_loc.device
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
 
 
 def _zero_grads_inplace(grads: list[torch.Tensor]) -> None:
@@ -143,6 +187,8 @@ class NonFiniteGradGuard:
         *,
         zero_poisoned_grads: bool = False,
         max_consecutive_skips: int | None = None,
+        sync_distributed: bool = True,
+        process_group: Any = None,
         name: str = "nonfinite_grad_guard",
     ) -> None:
         if not name or not isinstance(name, str):
@@ -158,6 +204,8 @@ class NonFiniteGradGuard:
         self.name: str = name
         self.zero_poisoned_grads: bool = bool(zero_poisoned_grads)
         self.max_consecutive_skips: int | None = max_consecutive_skips
+        self.sync_distributed: bool = bool(sync_distributed)
+        self.process_group: Any = process_group
         self.checked_steps: int = 0
         self.skipped_steps: int = 0
         self.consecutive_skips: int = 0
@@ -183,7 +231,18 @@ class NonFiniteGradGuard:
         loss_nonfinite = _loss_is_nonfinite(step_ctx)
         grads = _iter_active_grads(optimizer)
         grads_nonfinite = False if loss_nonfinite else (not _grads_all_finite(grads))
-        if loss_nonfinite or grads_nonfinite:
+        any_nonfinite = bool(loss_nonfinite or grads_nonfinite)
+        if (
+            self.sync_distributed
+            and dist.is_available()
+            and dist.is_initialized()
+            and dist.get_world_size(self.process_group) > 1
+        ):
+            sync_dev = _resolve_sync_device(optimizer, grads, self.process_group)
+            flag = torch.tensor([1 if any_nonfinite else 0], dtype=torch.int32, device=sync_dev)
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self.process_group)
+            any_nonfinite = bool(flag.item())
+        if any_nonfinite:
             step_ctx.has_nonfinite = True
             step_ctx.skip_step = True
             self.skipped_steps += 1
@@ -254,6 +313,8 @@ def attach_nonfinite_grad_guard(
     *,
     zero_poisoned_grads: bool = False,
     max_consecutive_skips: int | None = None,
+    sync_distributed: bool = True,
+    process_group: Any = None,
     name: str = "nonfinite_grad_guard",
 ) -> NonFiniteGradGuard:
     """Attach a `NonFiniteGradGuard` plugin to an eager (non-capturable) `ZipSRAdamW` optimizer."""
@@ -261,6 +322,8 @@ def attach_nonfinite_grad_guard(
     guard = NonFiniteGradGuard(
         zero_poisoned_grads=zero_poisoned_grads,
         max_consecutive_skips=max_consecutive_skips,
+        sync_distributed=sync_distributed,
+        process_group=process_group,
         name=name,
     )
     optimizer.register_plugin(guard)

@@ -897,6 +897,51 @@ class MuonWithZipSRAux(Optimizer):
                 out_entry["step"] = int(st_saved["step"])
             return out_entry
 
+        if (
+            self.muon_momentum_mode == "int8_block128"
+            and "m_q" in st_saved
+            and "m_scale" in st_saved
+        ):
+            ms_src = _unwrap_local(st_saved["m_scale"])
+            want_u8 = self.muon_scale_dtype == "e8m0"
+            if want_u8 and ms_src.dtype != torch.uint8:
+                mq_loc = _unwrap_local(st_saved["m_q"]).to(
+                    device=p_live.device, dtype=torch.float32
+                )
+                ms_f32 = ms_src.to(device=p_live.device, dtype=torch.float32)
+                rows, cols = mq_loc.shape
+                n_blk = ms_f32.shape[1]
+                pad = n_blk * MUON_INT8_BLOCK_SIZE - cols
+                mq_pad = torch.nn.functional.pad(mq_loc, (0, pad)) if pad else mq_loc
+                m_blk = mq_pad.view(rows, n_blk, MUON_INT8_BLOCK_SIZE) * ms_f32.view(rows, n_blk, 1)
+                amax = m_blk.abs().amax(dim=-1)
+                is_zero = amax == 0.0
+                s_for_e8 = torch.where(is_zero, torch.ones_like(amax), amax / 127.0)
+                e8_u8, s_eff = encode_f32_to_e8m0(s_for_e8)
+                s_store = torch.where(is_zero, torch.full_like(e8_u8, 127), e8_u8)
+                s_eff = torch.where(is_zero, torch.ones_like(s_eff), s_eff)
+                scaled = torch.clamp(m_blk / s_eff.view(rows, n_blk, 1), -127.0, 127.0)
+                q_blk = torch.clamp(torch.round(scaled), -127.0, 127.0).to(dtype=torch.int8)
+                mq_out = q_blk.reshape(rows, n_blk * MUON_INT8_BLOCK_SIZE)[:, :cols].contiguous()
+                out_conv: dict[str, Any] = {
+                    "m_q": _place(mq_out, is_scale=False),
+                    "m_scale": _place(s_store.contiguous(), is_scale=True),
+                }
+                if "step" in st_saved:
+                    out_conv["step"] = int(st_saved["step"])
+                return out_conv
+            if (not want_u8) and ms_src.dtype == torch.uint8:
+                s_dec = decode_e8m0_to_f32(ms_src.to(device=p_live.device))
+                out_dec: dict[str, Any] = {}
+                for k, v in st_saved.items():
+                    if k == "m_scale":
+                        out_dec[k] = _place(s_dec.contiguous(), is_scale=True)
+                    elif isinstance(v, torch.Tensor):
+                        out_dec[k] = _place(v, is_scale=False)
+                    else:
+                        out_dec[k] = copy.deepcopy(v)
+                return out_dec
+
         out: dict[str, Any] = {}
         for k, v in st_saved.items():
             if isinstance(v, torch.Tensor):

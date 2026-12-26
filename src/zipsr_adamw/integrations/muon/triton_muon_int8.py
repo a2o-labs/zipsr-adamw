@@ -81,13 +81,21 @@ _E8M0_MIN_SCALE: float = 5.877471754111438e-39  # 2^-127 (e8m0 = 0)
 
 
 def encode_f32_to_e8m0(scale_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Encode positive FP32 scales to E8M0 power-of-2 ceil bytes (`uint8`) and effective FP32 scale."""
+    """Encode positive FP32 scales to exact bit-level IEEE-754 RCEIL E8M0 bytes (`uint8`)."""
     s_f32 = scale_f32.to(dtype=torch.float32)
-    safe = torch.clamp(s_f32, min=_F32_MIN_NORMAL)
-    exp_normal = torch.clamp(torch.ceil(torch.log2(safe)) + 127.0, min=0.0, max=254.0)
-    exp_biased = torch.where(s_f32 <= _E8M0_MIN_SCALE, torch.zeros_like(exp_normal), exp_normal).to(
-        dtype=torch.uint8
-    )
+    is_special = (~torch.isfinite(s_f32)) | (s_f32 <= 0.0)
+    is_pos_inf = torch.isposinf(s_f32)
+    safe = torch.where(is_special, torch.ones_like(s_f32), s_f32)
+    u = safe.view(torch.int32)
+    exp_bits = (u >> 23) & 0xFF
+    mant = u & 0x7FFFFF
+    normal_e = exp_bits + (mant != 0).to(dtype=torch.int32)
+    sub_e = (u > 0x00400000).to(dtype=torch.int32)
+    raw_e = torch.where(exp_bits == 0, sub_e, normal_e)
+    raw_e = torch.clamp(raw_e, min=0, max=254)
+    raw_e = torch.where(is_pos_inf, torch.full_like(raw_e, 254), raw_e)
+    raw_e = torch.where(is_special & (~is_pos_inf), torch.zeros_like(raw_e), raw_e)
+    exp_biased = raw_e.to(dtype=torch.uint8)
     eff = decode_e8m0_to_f32(exp_biased)
     return exp_biased, eff
 
@@ -250,6 +258,10 @@ def _validate_muon_epilogue(
                     f"delta_buffers.{nm} too small: numel={buf.numel()}, need >= {min_ne}."
                 )
         if dm == DELTA_MODE_MONO_TRIT_1ULP:
+            if block_size > 128:
+                raise ValueError(
+                    f"DELTA_MODE_MONO_TRIT_1ULP requires block_size <= 128, got {block_size}."
+                )
             cnt_b = delta_buffers.cnt_b_u8
             if cnt_b is None:
                 raise ValueError("DELTA_MODE_MONO_TRIT_1ULP requires delta_buffers.cnt_b_u8.")
@@ -325,7 +337,11 @@ def _emit_muon_delta_ref(
         if n_new == 0:
             return
         base = int(delta_buffers.cursor_i32.item())
-        delta_buffers.cursor_i32.fill_(base + n_new)
+        if base >= 0 and (base + n_new) <= _I32_MAX:
+            delta_buffers.cursor_i32.fill_(base + n_new)
+        else:
+            delta_buffers.overflow_i32.fill_(1)
+            return
         if base >= 0 and (base + n_new) <= cap:
             dev = delta_buffers.idx_i32.device
             delta_buffers.idx_i32[base : base + n_new].copy_(
@@ -343,7 +359,11 @@ def _emit_muon_delta_ref(
     if n_new == 0:
         return
     base = int(delta_buffers.cursor_i32.item())
-    delta_buffers.cursor_i32.fill_(base + n_new)
+    if base >= 0 and (base + n_new) <= _I32_MAX:
+        delta_buffers.cursor_i32.fill_(base + n_new)
+    else:
+        delta_buffers.overflow_i32.fill_(1)
+        return
     if base >= 0 and (base + n_new) <= cap:
         d_l = dirty_idx.to(torch.int64)
         o_sel = old_i32.index_select(0, d_l)
@@ -486,11 +506,18 @@ def _muon_int8_momentum_prepare_kernel(
     is_zero = amax == 0.0
 
     if IS_E8M0:
-        raw_s = amax / 127.0
-        s_normal = tl.maximum(raw_s, 1.1754943508222875e-38)
-        exp_normal = tl.minimum(tl.maximum(tl.ceil(tl.math.log2(s_normal)) + 127.0, 0.0), 254.0)
-        exp_b = tl.where(raw_s <= 5.877471754111438e-39, 0.0, exp_normal)
-        exp_i = tl.where(is_zero, 127, exp_b.to(tl.int32))
+        is_ftz_zero = amax <= (127.0 * 5.877471754111438e-39)
+        raw_s = tl.div_rn(amax, 127.0)
+        safe_s = tl.where(is_zero | is_ftz_zero, 1.0, raw_s)
+        u_s = safe_s.to(tl.uint32, bitcast=True)
+        exp_bits = (u_s >> 23) & 0xFF
+        mant = u_s & 0x7FFFFF
+        normal_e = exp_bits.to(tl.int32) + tl.where(mant != 0, 1, 0)
+        sub_e = tl.where(u_s > 0x00400000, 1, 0)
+        raw_e = tl.where(exp_bits == 0, sub_e, normal_e)
+        raw_e = tl.minimum(tl.maximum(raw_e, 0), 254)
+        exp_b = tl.where(is_ftz_zero, 0, raw_e)
+        exp_i = tl.where(is_zero, 127, exp_b)
         s_safe = tl.where(is_zero | (exp_i == 0), 1.0, tl.math.exp2((exp_i - 127).to(tl.float32)))
         tl.store(ms_ptr + s_idx, exp_i.to(tl.uint8), mask=(r < rows_64) & (bc < n_blk_64))
         # Avoid dividing by subnormal 2^-127 under FTZ: multiply by normal 2^127 (0x7f000000).
@@ -626,6 +653,35 @@ def launch_muon_int8_prepare(
 ) -> torch.Tensor:
     """Launch fused Triton INT8 Muon momentum prepare on GPU, or exact CPU reference fallback."""
     _validate_scale_dtype(scale_dtype)
+    if g.ndim != 2 or m_q.ndim != 2 or m_scale.ndim != 2 or out_bf16.ndim != 2:
+        raise ValueError("muon_int8_prepare expects 2D tensors (g, m_q, m_scale, out_bf16).")
+    rows, cols = g.shape
+    n_blk = (cols + MUON_INT8_BLOCK_SIZE - 1) // MUON_INT8_BLOCK_SIZE
+    if (
+        m_q.shape != (rows, cols)
+        or out_bf16.shape != (rows, cols)
+        or m_scale.shape != (rows, n_blk)
+    ):
+        raise ValueError(
+            f"muon_int8_prepare shape mismatch: g={tuple(g.shape)} m_q={tuple(m_q.shape)} "
+            f"m_scale={tuple(m_scale.shape)} out_bf16={tuple(out_bf16.shape)}"
+        )
+    if not (m_q.device == g.device and m_scale.device == g.device and out_bf16.device == g.device):
+        raise ValueError("muon_int8_prepare requires all tensors on the same device.")
+    exp_ms_dt = torch.uint8 if scale_dtype == "e8m0" else torch.float32
+    if m_q.dtype != torch.int8:
+        raise TypeError(f"muon_int8_prepare requires m_q dtype int8, got {m_q.dtype}.")
+    if m_scale.dtype != exp_ms_dt:
+        raise TypeError(
+            f"muon_int8_prepare requires m_scale dtype {exp_ms_dt} for scale_dtype={scale_dtype!r}, "
+            f"got {m_scale.dtype}."
+        )
+    if out_bf16.dtype != torch.bfloat16:
+        raise TypeError(
+            f"muon_int8_prepare requires out_bf16 dtype bfloat16, got {out_bf16.dtype}."
+        )
+    if rows == 0 or cols == 0:
+        return out_bf16
     if (
         use_triton
         and TRITON_ZIPSR_AVAILABLE
@@ -635,8 +691,6 @@ def launch_muon_int8_prepare(
         and m_scale.is_contiguous()
         and out_bf16.is_contiguous()
     ):
-        rows, cols = g.shape
-        n_blk = (cols + MUON_INT8_BLOCK_SIZE - 1) // MUON_INT8_BLOCK_SIZE
         lk = triton_launch_kwargs(g.device, kernel_fn=_muon_int8_momentum_prepare_kernel)
         _muon_int8_momentum_prepare_kernel[(rows, n_blk)](
             g,

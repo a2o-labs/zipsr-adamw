@@ -815,17 +815,91 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
             _map_device=torch.device("cpu"),
         )
         new_host: defaultdict[torch.Tensor, Any] = defaultdict(dict)
-        for p, st in self.base_optimizer.state.items():
-            p_dev = _unwrap_local(p).device
-            new_host[p] = _state_dict_to_host(
-                st,
-                use_pin_memory=self.use_pin_memory,
-                target_device=p_dev if p_dev.type != "cpu" else None,
-                ref_param=p,
-            )
-        self.host_state = new_host
-        self.base_optimizer.state.clear()
-        self.base_optimizer._mt_cache.clear()
+        try:
+            for p, st in self.base_optimizer.state.items():
+                p_dev = _unwrap_local(p).device
+                new_host[p] = _state_dict_to_host(
+                    st,
+                    use_pin_memory=self.use_pin_memory,
+                    target_device=p_dev if p_dev.type != "cpu" else None,
+                    ref_param=p,
+                )
+            self.host_state = new_host
+        finally:
+            self.base_optimizer.state.clear()
+            self.base_optimizer._mt_cache.clear()
+
+    @property
+    def mode(self) -> str:
+        return str(self.base_optimizer.mode)
+
+    def switch_mode(self, mode: str) -> dict[str, Any]:
+        """Hot-switch quantized BF16 mode directly on persistent `host_state`."""
+        import math
+
+        from ..core.step_dispatch import should_use_emb_rowv
+
+        self.flush_async()
+        allowed = ("bf16_sr_noeco", "bf16_int8_kahan")
+        rep = self.base_optimizer.switch_mode(mode)
+        k_alloc = 0
+        k_freed = 0
+        skipped_fp32 = 0
+        skipped_ovr = 0
+        for g in self.base_optimizer.param_groups:
+            g_ovr = g.get("mode")
+            is_ext_ovr = g_ovr is not None and g_ovr not in allowed
+            for p in g["params"]:
+                st = self.host_state.get(p)
+                if st is None or "step" not in st:
+                    continue
+                if is_ext_ovr:
+                    skipped_ovr += 1
+                    continue
+                p_loc = _unwrap_local(p)
+                hw_map = getattr(self, "host_weights", None)
+                ref_loc = (
+                    _unwrap_local(hw_map[p])
+                    if (isinstance(hw_map, dict) and p in hw_map)
+                    else p_loc
+                )
+                lshape_fn = getattr(self, "_param_logical_shape", None)
+                lshape = (
+                    tuple(int(d) for d in lshape_fn(p))
+                    if callable(lshape_fn)
+                    else tuple(int(d) for d in ref_loc.shape)
+                )
+                if (
+                    should_use_emb_rowv(self.base_optimizer, p, g)
+                    or ref_loc.dtype != torch.bfloat16
+                    or math.prod(lshape) == 0
+                ):
+                    skipped_fp32 += 1
+                    continue
+                if mode == "bf16_int8_kahan" and st.get("kahan_i8") is None:
+                    if "expert_steps" in st:
+                        k_shape: tuple[int, ...] = (
+                            int(lshape[0]),
+                            int(math.prod(lshape[1:])),
+                        )
+                    else:
+                        k_shape = (int(math.prod(lshape)),)
+                    k_cpu = torch.zeros(k_shape, dtype=torch.int8, device="cpu")
+                    k_host = _pin_if_possible(
+                        k_cpu,
+                        use_pin_memory=self.use_pin_memory,
+                        target_device=p_loc.device if p_loc.device.type != "cpu" else None,
+                    )
+                    st["kahan_i8"] = wrap_host_tensor_for_dtensor(k_host, p)
+                    k_alloc += 1
+                elif mode == "bf16_sr_noeco" and "kahan_i8" in st:
+                    st.pop("kahan_i8", None)
+                    k_freed += 1
+        rep["kahan_allocated"] = k_alloc
+        rep["kahan_freed"] = k_freed
+        rep["skipped_fp32"] = skipped_fp32
+        rep["skipped_override"] = skipped_ovr
+        return rep
 
     def report_device_vs_host_bytes(self) -> dict[str, int]:
         """Return exact byte accounting split between device memory and host CPU RAM.
@@ -868,8 +942,34 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
                 if k == "step":
                     if isinstance(v, torch.Tensor):
                         nb, pin = _tensor_bytes_and_pinned(v)
+                        if _unwrap_local(v).device.type == "cpu":
+                            state_host += nb
+                            state_pinned += pin
+                        else:
+                            state_dev += nb
+                    continue
+                if isinstance(v, torch.Tensor):
+                    v_loc = _unwrap_local(v)
+                    if isinstance(v_loc, ZipSRState4Bit):
+                        c_nb = int(v_loc.codes.numel() * v_loc.codes.element_size())
+                        s_nb = int(v_loc.scale.numel() * v_loc.scale.element_size())
+                        if v_loc.codes.device.type == "cpu":
+                            state_host += c_nb
+                            state_pinned += c_nb if v_loc.codes.is_pinned() else 0
+                        else:
+                            state_dev += c_nb
+                        if v_loc.scale.device.type == "cpu":
+                            state_host += s_nb
+                            state_pinned += s_nb if v_loc.scale.is_pinned() else 0
+                        else:
+                            state_dev += s_nb
+                        continue
+                    nb, pin = _tensor_bytes_and_pinned(v)
+                    if v_loc.device.type == "cpu":
                         state_host += nb
                         state_pinned += pin
+                    else:
+                        state_dev += nb
                     continue
                 nb, pin = _tensor_bytes_and_pinned(v)
                 state_host += nb

@@ -594,6 +594,7 @@ def step_quant_cpu_or_eager(
         inv_scale_sqrt_bc2,
         eps,
         uv,
+        v_sc=v_sc_new.view(n_blk, 1),
     )
     if str(m_codebook) == "dyn_signed":
         q_v = torch.where((q_m != 7) & (q_v == 0) & (v_2d > 0.0), torch.ones_like(q_v), q_v)
@@ -940,7 +941,7 @@ def _moe3d_expert_step_math(
             ]
             if is_cap:
                 assert isinstance(lr_f, torch.Tensor) and isinstance(decay_f, torch.Tensor)
-                skip_kahan = (lr_f == 0.0) & (decay_f == 1.0)
+                skip_kahan = (lr_f == 0.0) & (decay_f == 1.0) & (catchup_f == 1.0)
                 w_out = torch.where(
                     skip_kahan, w_raw.to(dtype=out_dtype), w_bf16[:expert_numel].to(dtype=out_dtype)
                 )
@@ -1008,6 +1009,8 @@ def _moe3d_expert_step_math(
         uv,
         v_sc=v_sc_new.view(blocks_per_expert, 1),
     )
+    if str(m_codebook) == "dyn_signed":
+        q_v = torch.where((q_m != 7) & (q_v == 0) & (v_2d > 0.0), torch.ones_like(q_v), q_v)
     valid_u8 = valid_1d.to(dtype=torch.uint8)
     valid_bool = valid_u8 > 0
     q_m = torch.where(valid_bool, q_m.reshape(-1), torch.full_like(valid_u8, 7))
@@ -1165,7 +1168,11 @@ def _run_moe3d_cpu_ref(
         if use_cap:
             assert skip_kahan is not None
             if k_new is not None and kahan_buf is not None:
-                kahan_buf[e_id].copy_(torch.where(upd_e & (~skip_kahan), k_new, kahan_buf[e_id]))
+                kahan_buf[e_id].copy_(
+                    torch.where(
+                        upd_e & (~(skip_kahan & (catchup_e == 1.0))), k_new, kahan_buf[e_id]
+                    )
+                )
             for dst, src in (
                 (p_2d, w_out),
                 (m_q, m_q_new),

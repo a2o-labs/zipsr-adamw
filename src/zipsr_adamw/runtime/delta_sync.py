@@ -108,13 +108,13 @@ _UNSAFE_REPACKED_MOE_BACKENDS: frozenset[str] = frozenset(
 
 
 def _norm_moe_backend(val: Any) -> str:
-    """Normalize MoE backend names (strip, upper, collapse spaces/hyphens to underscores)."""
+    """Normalize MoE backend names (strip, upper, collapse delimiters to underscores)."""
     if val is None:
         return ""
     s = str(val).strip().upper()
     if not s:
         return ""
-    return re.sub(r"[\s-]+", "_", s)
+    return re.sub(r"[\s./:\\-]+", "_", s)
 
 
 def _is_blocked_moe_backend(norm: str) -> bool:
@@ -157,6 +157,19 @@ def invert_signed_delta_mod16(du_mod16: _DeltaValT) -> _DeltaValT:
     return (-int(du_mod16)) & _MOD16_MASK
 
 
+def _validate_index_bounds(idx_i32: torch.Tensor, numel: int, name: str) -> None:
+    if idx_i32.numel() == 0:
+        return
+    if numel <= 0:
+        raise ValueError(f"Sparse patch for {name!r} targets empty tensor (numel={numel}).")
+    min_i = int(idx_i32.min().item())
+    max_i = int(idx_i32.max().item())
+    if min_i < 0 or max_i >= numel:
+        raise ValueError(
+            f"Sparse patch index out of bounds for {name!r}: min={min_i}, max={max_i}, numel={numel}."
+        )
+
+
 def compute_signed_ulp_delta(
     name: str, w_old: torch.Tensor, w_new: torch.Tensor
 ) -> SparseTensorDelta:
@@ -166,6 +179,10 @@ def compute_signed_ulp_delta(
     if w_old.shape != w_new.shape:
         raise ValueError(
             f"Shape mismatch for {name!r}: {tuple(w_old.shape)} vs {tuple(w_new.shape)}."
+        )
+    if w_old.numel() > (1 << 31) - 1:
+        raise ValueError(
+            f"compute_signed_ulp_delta requires numel <= 2^31 - 1 for int32 indices, got {w_old.numel()} for {name!r}."
         )
     with torch.no_grad():
         old_u16 = w_old.view(-1).view(torch.uint16)
@@ -188,16 +205,24 @@ def apply_signed_ulp_delta_inplace(target: torch.Tensor, patch: SparseTensorDelt
     )
     if patch.indices_i32.numel() == 0:
         return 0
+    _validate_index_bounds(patch.indices_i32, target.numel(), patch.name)
     with torch.no_grad():
         idx64 = patch.indices_i32.to(device=target.device, dtype=torch.int64)
         du_i32 = patch.values_u16.to(device=target.device, dtype=torch.uint16).to(torch.int32)
+        n_in = int(idx64.numel())
+        uniq_idx, inv = torch.unique(idx64, sorted=True, return_inverse=True)
+        if int(uniq_idx.numel()) != n_in:
+            acc = torch.zeros(uniq_idx.numel(), dtype=torch.int64, device=target.device)
+            acc.scatter_add_(0, inv, du_i32.to(torch.int64))
+            idx64 = uniq_idx
+            du_i32 = (acc & _MOD16_MASK).to(torch.int32)
         flat_i16 = target.view(-1).view(torch.int16)
         old_u16 = flat_i16.index_select(0, idx64).view(torch.uint16)
         new_i16 = mono_u16_to_bf16_u16((bf16_to_mono_u16(old_u16) + du_i32) & _MOD16_MASK).view(
             torch.int16
         )
         flat_i16.index_copy_(0, idx64, new_i16)
-    return int(idx64.numel())
+    return n_in
 
 
 def invert_sparse_delta(patch: SparseTensorDelta) -> SparseTensorDelta:
@@ -271,6 +296,10 @@ def coalesce_signed_delta_patches(
         all_du = torch.cat(du_parts, dim=0)
         if all_idx.numel() == 0:
             continue
+        if int(all_idx.min().item()) < 0:
+            raise ValueError(
+                f"Negative index in signed delta patch for {name!r}: min={int(all_idx.min().item())}."
+            )
         input_entries += int(all_idx.numel())
         uniq_idx, inv = torch.unique(all_idx, sorted=True, return_inverse=True)
         n_uniq = int(uniq_idx.numel())
@@ -381,12 +410,22 @@ def validate_sparse_delta_layout(
             f"Sparse delta w13_layout_tag mismatch: header={hdr_tag!r} vs target={tgt_tag!r} "
             "(NeMo-RL #5846/#5885: use 'TRITON'/'BATCHED_TRITON' or canonical reload)."
         )
-    if header_sig.get("schema_ver") == SCHEMA_VER_ZDR_V3 and not allow_repack_reload:
+    if header_sig.get("process_weights_applied") and not allow_repack_reload:
+        raise ValueError(
+            "Sparse delta header has process_weights_applied=True; "
+            "refusing unsafe delta sync without canonical reload (allow_repack_reload=True)."
+        )
+    hdr_schema = header_sig.get("schema_ver")
+    if hdr_schema is not None and hdr_schema != SCHEMA_VER_ZDR_V3:
+        raise ValueError(f"Unrecognized sparse delta header schema_ver: {hdr_schema!r}.")
+    if hdr_schema == SCHEMA_VER_ZDR_V3 and not allow_repack_reload:
         guards = header_sig.get("slice_guards")
         if not isinstance(guards, list):
             raise ValueError(
                 "Invalid zdr_layout_v3 sparse delta header: missing or non-list 'slice_guards'."
             )
+        seen_slots: set[tuple[str, int]] = set()
+        digest_items: list[str] = []
         for g in guards:
             if not isinstance(g, Mapping) or g.get("state") != SLICE_GUARD_OPEN:
                 sk = g.get("slice_key") if isinstance(g, Mapping) else None
@@ -395,6 +434,23 @@ def validate_sparse_delta_layout(
                     f"Sparse delta header references non-open slice guard {sk!r} (state={st!r}); "
                     "wait for EPLB rebalance release or enable allow_repack_reload=True."
                 )
+            slot_key = (str(g.get("layer_name", "")), int(g.get("physical_slot_id", -1)))
+            if slot_key in seen_slots:
+                raise ValueError(
+                    f"Duplicate physical_slot_id in zdr_layout_v3 slice_guards: {slot_key!r}."
+                )
+            seen_slots.add(slot_key)
+            digest_items.append(
+                f"{g['slice_key']}:{g['layer_name']}:{g['logical_expert_id']}:"
+                f"{g['physical_slot_id']}:{g['slice_offset']}:{g['slice_numel']}:"
+                f"{g['epoch_token']}:{g['data_ptr']}:{g['state']}"
+            )
+        exp_sth = _fnv1a64_hex(digest_items)
+        hdr_sth = header_sig.get("slice_table_hash")
+        if hdr_sth is not None and hdr_sth != exp_sth:
+            raise ValueError(
+                f"zdr_layout_v3 slice_table_hash mismatch: header={hdr_sth!r} vs computed={exp_sth!r}."
+            )
     return True
 
 
@@ -561,6 +617,8 @@ class SliceGuardTable:
             data_ptr=int(data_ptr),
             state=str(state),
         )
+        if int(slice_ver) < 0:
+            raise ValueError(f"slice_ver must be >= 0, got {slice_ver}.")
         with self._lock:
             if guard.slice_key in self._guards:
                 raise ValueError(
@@ -613,6 +671,8 @@ class SliceGuardTable:
             raise ValueError(f"physical_slot_id must be >= 0, got {physical_slot_id}.")
         if ptr < 0:
             raise ValueError(f"data_ptr must be >= 0, got {data_ptr}.")
+        if slice_ver is not None and int(slice_ver) < 0:
+            raise ValueError(f"slice_ver must be >= 0, got {slice_ver}.")
         with self._lock:
             prev = self._guards.get(key)
             cur_ver = self._slice_vers.get(key, 0)
@@ -635,6 +695,38 @@ class SliceGuardTable:
             ):
                 raise AnchorFullSyncRequired(
                     f"replayed_epoch_token_mutation:{key}:{tok}",
+                    worker_ver=cur_ver,
+                    target_ver=cur_ver,
+                )
+            if (
+                prev is not None
+                and prev.state == SLICE_GUARD_OPEN
+                and fenced
+                and tok <= prev.epoch_token
+            ):
+                raise AnchorFullSyncRequired(
+                    f"replayed_epoch_token_on_fence:{key}:{tok}",
+                    worker_ver=cur_ver,
+                    target_ver=cur_ver,
+                )
+            if (
+                prev is not None
+                and (slot_id != prev.physical_slot_id or ptr != prev.data_ptr)
+                and not fenced
+            ):
+                raise AnchorFullSyncRequired(
+                    f"unfence_slot_mutation_forbidden:{key}",
+                    worker_ver=cur_ver,
+                    target_ver=cur_ver,
+                )
+            if (
+                prev is not None
+                and slice_ver is not None
+                and int(slice_ver) < cur_ver
+                and tok <= prev.epoch_token
+            ):
+                raise AnchorFullSyncRequired(
+                    f"slice_ver_rewind:{key}:{slice_ver}<{cur_ver}",
                     worker_ver=cur_ver,
                     target_ver=cur_ver,
                 )
@@ -693,14 +785,43 @@ class SliceGuardTable:
             prev = self._guards.get(key)
             if prev is None:
                 raise AnchorFullSyncRequired(f"unknown_slice_guard:{key}")
+            cur_ver = self._slice_vers.get(key, 0)
+            if prev.state != SLICE_GUARD_FENCED:
+                raise AnchorFullSyncRequired(
+                    f"slice_not_fenced:{key}",
+                    worker_ver=cur_ver,
+                    target_ver=cur_ver,
+                )
             if tok != prev.epoch_token:
                 raise AnchorFullSyncRequired(
                     f"epoch_token_mismatch_on_release:{key}:{tok}!={prev.epoch_token}",
-                    worker_ver=self._slice_vers.get(key, 0),
-                    target_ver=self._slice_vers.get(key, 0),
+                    worker_ver=cur_ver,
+                    target_ver=cur_ver,
                 )
-            slot_id = prev.physical_slot_id if physical_slot_id is None else int(physical_slot_id)
-            ptr = prev.data_ptr if data_ptr is None else int(data_ptr)
+            if physical_slot_id is not None and int(physical_slot_id) != prev.physical_slot_id:
+                raise AnchorFullSyncRequired(
+                    f"slot_mutation_on_release_forbidden:{key}:{physical_slot_id}!={prev.physical_slot_id}",
+                    worker_ver=cur_ver,
+                    target_ver=cur_ver,
+                )
+            if data_ptr is not None and int(data_ptr) != prev.data_ptr:
+                raise AnchorFullSyncRequired(
+                    f"data_ptr_mutation_on_release_forbidden:{key}:{data_ptr}!={prev.data_ptr}",
+                    worker_ver=cur_ver,
+                    target_ver=cur_ver,
+                )
+            if slice_ver is not None:
+                sv = int(slice_ver)
+                if sv < 0:
+                    raise ValueError(f"slice_ver must be >= 0, got {slice_ver}.")
+                if sv < cur_ver:
+                    raise AnchorFullSyncRequired(
+                        f"slice_ver_rewind_on_release:{key}:{sv}<{cur_ver}",
+                        worker_ver=cur_ver,
+                        target_ver=cur_ver,
+                    )
+            slot_id = prev.physical_slot_id
+            ptr = prev.data_ptr
             self._assert_disjoint_locked(key, physical_slot_id=slot_id, data_ptr=ptr)
             guard = ExpertSliceGuard(
                 slice_key=key,
@@ -733,7 +854,10 @@ class SliceGuardTable:
                 keys = sorted(self._guards)
             else:
                 keys = sorted({str(k) for k in slice_keys})
-            guard_entries = [self._guards[k].to_dict() for k in keys if k in self._guards]
+                missing = [k for k in keys if k not in self._guards]
+                if missing:
+                    raise AnchorFullSyncRequired(f"missing_slice_guard:{missing[0]}")
+            guard_entries = [self._guards[k].to_dict() for k in keys]
             names = (
                 layer_names if layer_names is not None else (g["layer_name"] for g in guard_entries)
             )
@@ -1092,6 +1216,7 @@ class VersionedDeltaRing:
                 if p.name not in target_params:
                     raise KeyError(f"Missing target parameter {p.name!r} for rollback.")
                 _validate_target_bf16_contig(target_params[p.name], p.name)
+                _validate_index_bounds(p.indices_i32, target_params[p.name].numel(), p.name)
             for p in inv_patches:
                 tgt = target_params[p.name]
                 if p.delta_mode == DELTA_MODE_SIGNED_ULP_MOD16:
@@ -1144,14 +1269,26 @@ def _coalesce_name_patches(
             if p.delta_mode == DELTA_MODE_OVERWRITE_U16:
                 cur.index_copy_(0, p_inv, vals_i16)
             elif p.delta_mode == DELTA_MODE_SIGNED_ULP_MOD16:
-                cur_u16 = cur.index_select(0, p_inv).view(torch.uint16)
+                p_uniq, sub_inv = torch.unique(p_inv, sorted=True, return_inverse=True)
                 du_i32 = vals_i16.view(torch.uint16).to(torch.int32)
+                if int(p_uniq.numel()) != ln:
+                    acc = torch.zeros(p_uniq.numel(), dtype=torch.int64, device=dev)
+                    acc.scatter_add_(0, sub_inv, du_i32.to(torch.int64))
+                    p_inv_eff = p_uniq
+                    du_i32 = (acc & _MOD16_MASK).to(torch.int32)
+                else:
+                    p_inv_eff = p_inv
+                cur_u16 = cur.index_select(0, p_inv_eff).view(torch.uint16)
                 nxt_i16 = mono_u16_to_bf16_u16(
                     (bf16_to_mono_u16(cur_u16) + du_i32) & _MOD16_MASK
                 ).view(torch.int16)
-                cur.index_copy_(0, p_inv, nxt_i16)
+                cur.index_copy_(0, p_inv_eff, nxt_i16)
             else:
-                cur.index_copy_(0, p_inv, cur.index_select(0, p_inv) ^ vals_i16)
+                if int(torch.unique(p_inv).numel()) != ln:
+                    for i_pos, v_val in zip(p_inv.tolist(), vals_i16.tolist(), strict=True):
+                        cur[i_pos] = cur[i_pos] ^ v_val
+                else:
+                    cur.index_copy_(0, p_inv, cur.index_select(0, p_inv) ^ vals_i16)
         return uniq_idx.to(torch.int32), cur.view(torch.bfloat16)
     # Pure OVERWRITE_U16 without base_weights: union + last-write-wins (zero host sync).
     mode = next(iter(modes))
@@ -1324,6 +1461,7 @@ def apply_vllm_sparse_patch(
         tgt = target_params[name]
         _validate_target_bf16_contig(tgt, name)
         _validate_sparse_pair(idx_i32, vals_bf16, name=name, expected_val_dtype=torch.bfloat16)
+        _validate_index_bounds(idx_i32, tgt.numel(), name)
         validated.append((tgt, idx_i32, vals_bf16))
     applied = 0
     for tgt, idx_i32, vals_bf16 in validated:
@@ -1346,12 +1484,17 @@ def apply_xor_delta_inplace(target: torch.Tensor, patch: SparseTensorDelta) -> i
     )
     if patch.indices_i32.numel() == 0:
         return 0
+    _validate_index_bounds(patch.indices_i32, target.numel(), patch.name)
     idx64 = patch.indices_i32.to(device=target.device, dtype=torch.int64)
     vals_i16 = patch.values_u16.to(device=target.device, dtype=torch.uint16).view(torch.int16)
     # View as int16 because CUDA/ROCm ATen lacks index/index_copy kernels for uint16.
     flat_i16 = target.view(-1).view(torch.int16)
     if patch.delta_mode == DELTA_MODE_XOR_U16:
-        flat_i16.index_copy_(0, idx64, flat_i16.index_select(0, idx64) ^ vals_i16)
+        if int(torch.unique(idx64).numel()) != int(idx64.numel()):
+            for ii, vv in zip(idx64.tolist(), vals_i16.tolist(), strict=True):
+                flat_i16[ii] = flat_i16[ii] ^ vv
+        else:
+            flat_i16.index_copy_(0, idx64, flat_i16.index_select(0, idx64) ^ vals_i16)
     else:
         flat_i16.index_copy_(0, idx64, vals_i16)
     return int(idx64.numel())
@@ -1420,6 +1563,8 @@ def sglang_zipsr_sparse_weight_loader(
         raise AnchorFullSyncRequired("model_enable_eplb")
     if bool(getattr(model, "quantizes_on_load", False)):
         raise AnchorFullSyncRequired("model_quantizes_on_load")
+    if bool(getattr(model, "allow_rocm_bf16x3_router_gemm", False)):
+        raise AnchorFullSyncRequired("model_allow_rocm_bf16x3_router_gemm")
     params = dict(model.named_parameters())
     buffers = dict(model.named_buffers())
     items = list(named_tensors)
@@ -1473,6 +1618,7 @@ def sglang_zipsr_sparse_weight_loader(
             _validate_sparse_pair(
                 item.indices_i32, item.values_u16, name=name, expected_val_dtype=torch.uint16
             )
+            _validate_index_bounds(item.indices_i32, tgt.numel(), name)
             plan.append((tgt, item))
         elif isinstance(item, tuple) and len(item) in (2, 3):
             idx_i32, vals = item[0], item[1]
@@ -1484,6 +1630,7 @@ def sglang_zipsr_sparse_weight_loader(
                 raise TypeError(f"Sparse tuple for {name!r} must contain Tensor elements.")
             vals_u16 = _coerce_sparse_vals_u16(vals, name)
             _validate_sparse_pair(idx_i32, vals_u16, name=name, expected_val_dtype=torch.uint16)
+            _validate_index_bounds(idx_i32, tgt.numel(), name)
             plan.append((tgt, SparseTensorDelta(name, idx_i32, vals_u16, mode)))
         elif isinstance(item, torch.Tensor):
             if item.shape != tgt.shape:
@@ -1514,6 +1661,7 @@ def sglang_zipsr_sparse_weight_loader(
         vals, mode = pending_val[base]
         vals_u16 = _coerce_sparse_vals_u16(vals, base)
         _validate_sparse_pair(idx_i32, vals_u16, name=base, expected_val_dtype=torch.uint16)
+        _validate_index_bounds(idx_i32, tgt.numel(), base)
         plan.append((tgt, SparseTensorDelta(base, idx_i32, vals_u16, mode)))
     for tgt, payload in plan:
         if isinstance(payload, SparseTensorDelta):

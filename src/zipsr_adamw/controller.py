@@ -118,18 +118,25 @@ class ZipsrEmb32StepController:
         self._has_prev_norm: bool = False
         self._awaiting_step_finalize: bool = False
         self._final_step_touched_pids: set[int] = set()
-        # Attach controller reference onto base optimizer so zero_grad() and dual-controller guards fire.
+        # Validate before attaching _step_controller onto base optimizer.
+        if self.step_in_backward:
+            self._validate_step_in_backward()
         base_opt: Any = getattr(optimizer, "base_optimizer", optimizer)
         base_opt._step_controller = self
 
-        if self.step_in_backward:
-            self._validate_step_in_backward()
-            if self.lagged_global_clip:
-                self._ensure_lagged_clip_buffers()
+        if self.step_in_backward and self.lagged_global_clip:
+            self._ensure_lagged_clip_buffers()
         if self.use_transient_fp32_grad or self.step_in_backward:
             self.install_backward_hooks()
 
     def _validate_step_in_backward(self) -> None:
+        base_opt_chk: Any = getattr(self.optimizer, "base_optimizer", self.optimizer)
+        for pl in (getattr(base_opt_chk, "_plugins", None) or {}).values():
+            if type(pl).__name__ == "NonFiniteGradGuard":
+                raise ValueError(
+                    "step_in_backward=True is incompatible with NonFiniteGradGuard "
+                    "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
+                )
         if self.max_grad_norm is not None and not self.lagged_global_clip:
             raise ValueError(
                 "step_in_backward=True is incompatible with global max_grad_norm; "

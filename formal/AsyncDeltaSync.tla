@@ -255,12 +255,13 @@ ApplySliceDeltaSafe(w, pkt) ==
     /\ UNCHANGED <<train_ver, history, ring, worker_ver, worker_layout, corrupted,
                    slot_map, slice_epoch, guard_state>>
 
-(* Fail-closed discard of fenced, stale-epoch, or slot-mismatched delayed packets. *)
+(* Fail-closed discard of fenced, stale-epoch, stale-version, or slot-mismatched delayed packets. *)
 DropRejectedSlicePkt(pkt) ==
     /\ pkt \in net_inflight
     /\ ( \/ guard_state[pkt.w][pkt.s] = "fenced"
          \/ pkt.epoch < slice_epoch[pkt.w][pkt.s]
-         \/ pkt.slot /= slot_map[pkt.w][pkt.s] )
+         \/ pkt.slot /= slot_map[pkt.w][pkt.s]
+         \/ pkt.from /= slice_ver[pkt.w][pkt.s] )
     /\ net_inflight' = net_inflight \ {pkt}
     /\ UNCHANGED <<legacy_vars, slot_map, slice_epoch, guard_state, slice_ver>>
 

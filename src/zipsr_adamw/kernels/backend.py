@@ -145,7 +145,9 @@ _BACKEND_PROFILE_CACHE: dict[
 ] = {}
 
 
-def _parse_positive_int_env(var_name: str, *, power_of_two: bool = False) -> int | None:
+def _parse_positive_int_env(
+    var_name: str, *, power_of_two: bool = False, max_value: int | None = None
+) -> int | None:
     raw = os.environ.get(var_name)
     if raw is None or not raw.strip():
         return None
@@ -156,6 +158,8 @@ def _parse_positive_int_env(var_name: str, *, power_of_two: bool = False) -> int
         raise ValueError(f"{var_name} must be a positive integer, got {raw!r}") from exc
     if val < 1:
         raise ValueError(f"{var_name} must be >= 1, got {val}")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"{var_name} must be <= {max_value}, got {val}")
     if power_of_two and (val & (val - 1)) != 0:
         raise ValueError(f"{var_name} must be a positive power of 2, got {val}")
     return val
@@ -208,9 +212,20 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
         if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available())
         else dev.index
     )
-    env_warps = _parse_positive_int_env("ZIPSR_TRITON_NUM_WARPS", power_of_two=True)
-    env_stages = _parse_positive_int_env("ZIPSR_TRITON_NUM_STAGES")
-    env_bpp = _parse_positive_int_env("ZIPSR_TRITON_BPP")
+    max_warps = (
+        16
+        if (
+            dev.type == "cuda"
+            and hip_ver is not None
+            and _detect_hip_family(dev) in ("cdna2", "cdna3")
+        )
+        else 32
+    )
+    env_warps = _parse_positive_int_env(
+        "ZIPSR_TRITON_NUM_WARPS", power_of_two=True, max_value=max_warps
+    )
+    env_stages = _parse_positive_int_env("ZIPSR_TRITON_NUM_STAGES", max_value=16)
+    env_bpp = _parse_positive_int_env("ZIPSR_TRITON_BPP", max_value=64)
     key = (
         dev.type,
         eff_idx,
@@ -436,7 +451,9 @@ def triton_launch_kwargs(
             kwargs["waves_per_eu"] = eff_wpe
 
     if maxnreg is not None:
-        if profile.allow_maxnreg and _supports_maxnreg(kernel_fn, available=available):
+        if int(maxnreg) <= 0:
+            pass
+        elif profile.allow_maxnreg and _supports_maxnreg(kernel_fn, available=available):
             kwargs["maxnreg"] = int(maxnreg)
         else:
             reason = (
